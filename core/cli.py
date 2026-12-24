@@ -1199,9 +1199,35 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+_NEG_TZ_OFFSET_ARG_RE = re.compile(r"\A-\d{1,2}:\d{2}\Z")
+
+
+def _normalize_argv(argv: list[str] | None) -> list[str]:
+    """Attach negative ``--tz-offset -HH:MM`` values so Python 3.10-3.12 argparse accepts them."""
+    raw = list(sys.argv[1:] if argv is None else argv)
+    normalized: list[str] = []
+    idx = 0
+    while idx < len(raw):
+        token = raw[idx]
+        if token == "--":
+            normalized.extend(raw[idx:])
+            break
+        if (
+            token == "--tz-offset"
+            and idx + 1 < len(raw)
+            and _NEG_TZ_OFFSET_ARG_RE.fullmatch(raw[idx + 1])
+        ):
+            normalized.append(f"--tz-offset={raw[idx + 1]}")
+            idx += 2
+            continue
+        normalized.append(token)
+        idx += 1
+    return normalized
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(_normalize_argv(argv))
     try:
         return int(args.func(args))
     except (
