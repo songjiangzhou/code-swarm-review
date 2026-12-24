@@ -532,8 +532,9 @@ def _cmd_validate_pass2(args: argparse.Namespace) -> int:
         prior_updates=prior_updates,
         prior_state=prior_state,
         incremental=incremental,
+        strictness=base_config.strictness,
     )
-    score_result = compute_score(updated_findings)
+    score_result = compute_score(updated_findings, strictness=base_config.strictness)
 
     diff_file = Path(preflight.get("full_diff_path") or preflight["diff_path"])
     if not diff_file.is_file():
@@ -550,6 +551,7 @@ def _cmd_validate_pass2(args: argparse.Namespace) -> int:
         config=base_config.auto_approve,
         capabilities=capabilities,
         open_findings=updated_findings,
+        strictness=base_config.strictness,
     )
     new_finding_ids = [
         v.finding_id for v in validated_verdicts if v.verdict == "CONFIRMED" and v.finding_id
@@ -560,6 +562,7 @@ def _cmd_validate_pass2(args: argparse.Namespace) -> int:
         "round": prior_state.round + 1,
         "mode": mode,
         "risk_level": risk_level,
+        "strictness": base_config.strictness,
         "changed_paths": changed_paths,
         "findings": to_dict(updated_findings),
         "validated_verdicts": to_dict(validated_verdicts),
@@ -660,6 +663,7 @@ def _cmd_publish(args: argparse.Namespace) -> int:
         capabilities,
         commit_sha=pr_info.head_sha,
         round_history=round_history,
+        strictness=base_config.strictness,
     )
     inline_comment_ids: list[str] = []
     if capabilities.supports_inline_comments and inline_comments:
@@ -717,6 +721,7 @@ def _cmd_publish(args: argparse.Namespace) -> int:
         addressed_ids=addressed_ids,
         round_history=round_history,
         all_findings=findings,
+        strictness=base_config.strictness,
     )
     summary_comment_id = adapter.post_pr_comment(
         pr_key,
@@ -737,6 +742,7 @@ def _cmd_publish(args: argparse.Namespace) -> int:
         config=base_config.auto_approve,
         capabilities=capabilities,
         open_findings=findings,
+        strictness=base_config.strictness,
     )
     if latest_pr.base_branch != pr_info.base_branch:
         auto_approve_decision = AutoApproveDecision(

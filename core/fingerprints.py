@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
+import json
 import posixpath
 import re
 import urllib.parse
@@ -301,6 +303,56 @@ def parse_state_tag(body: str) -> dict[str, Any] | None:
     return parsed
 
 
+_MAX_DETAIL_TOKEN_LEN = 32768
+
+
+def _encode_finding_detail(
+    *,
+    title: str | None = None,
+    claim: str | None = None,
+    suggested_fix: str | None = None,
+    suggested_fix_code: str | None = None,
+) -> str | None:
+    payload: dict[str, str] = {}
+    if title and title.strip():
+        payload["t"] = title.strip()
+    if claim and claim.strip():
+        payload["c"] = claim.strip()
+    if suggested_fix and suggested_fix.strip():
+        payload["f"] = suggested_fix.strip()
+    if suggested_fix_code and suggested_fix_code.strip():
+        payload["fc"] = suggested_fix_code
+    if not payload:
+        return None
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _decode_finding_detail(token: str) -> dict[str, str]:
+    cleaned = token.strip()
+    if not cleaned or len(cleaned) > _MAX_DETAIL_TOKEN_LEN:
+        return {}
+    padded = cleaned + ("=" * (-len(cleaned) % 4))
+    try:
+        raw = base64.urlsafe_b64decode(padded.encode("ascii"))
+        data = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError, TypeError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    out: dict[str, str] = {}
+    for short_key, full_key in (
+        ("t", "title"),
+        ("c", "claim"),
+        ("f", "suggested_fix"),
+        ("fc", "suggested_fix_code"),
+    ):
+        val = data.get(short_key)
+        if isinstance(val, str) and val.strip():
+            out[full_key] = val
+    return out
+
+
 def encode_finding_tag(
     finding_id: str,
     fp: str,
@@ -313,6 +365,10 @@ def encode_finding_tag(
     file_path: str | None = None,
     start_line: int | None = None,
     end_line: int | None = None,
+    title: str | None = None,
+    claim: str | None = None,
+    suggested_fix: str | None = None,
+    suggested_fix_code: str | None = None,
 ) -> str:
     """Encode a finding's identity metadata as an HTML comment tag."""
     if isinstance(round_num, bool) or not isinstance(round_num, int) or round_num < 0:
@@ -352,6 +408,14 @@ def encode_finding_tag(
             elif e_val < s_val:
                 s_val, e_val = e_val, s_val
             parts.append(f"lines={s_val}-{e_val}")
+    detail_tok = _encode_finding_detail(
+        title=title,
+        claim=claim,
+        suggested_fix=suggested_fix,
+        suggested_fix_code=suggested_fix_code,
+    )
+    if detail_tok:
+        parts.append(f"detail={detail_tok}")
     return f"<!-- {' '.join(parts)} -->"
 
 
@@ -400,6 +464,9 @@ def parse_finding_tags(body: str) -> list[dict[str, Any]]:
             if lines_match:
                 entry["start_line"] = int(lines_match.group(1))
                 entry["end_line"] = int(lines_match.group(2))
+        detail_val = kv.get("detail", "").strip()
+        if detail_val:
+            entry.update(_decode_finding_detail(detail_val))
         results.append(entry)
     return results
 

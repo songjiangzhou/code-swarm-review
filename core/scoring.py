@@ -77,8 +77,35 @@ def _is_critical_p0_category(category: str) -> bool:
     )
 
 
-def compute_score(open_findings: list[TrackedFinding]) -> ScoreResult:
+def _validate_strictness(strictness: int) -> int:
+    if isinstance(strictness, bool) or not isinstance(strictness, int) or strictness not in (1, 2, 3):
+        raise ValueError(f"Expected strictness to be 1, 2, or 3, got {strictness!r}")
+    return strictness
+
+
+def is_blocking_finding(finding: TrackedFinding, strictness: int = 2) -> bool:
+    """Return True if an open finding blocks merge under ``strictness`` (1–3).
+
+    - ``strictness == 1`` (verbose): P0, P1, and ``in_diff`` P2 block merge.
+    - ``strictness >= 2`` (balanced / critical-only): only P0 and P1 block merge;
+      all P2 findings are non-blocking advisory notes.
+    """
+    level = _validate_strictness(strictness)
+    severity = finding.severity.strip().upper()
+    if severity in ("P0", "P1"):
+        return True
+    if severity == "P2":
+        return level == 1 and finding.diff_scope.strip().lower() == "in_diff"
+    return False
+
+
+def compute_score(
+    open_findings: list[TrackedFinding],
+    *,
+    strictness: int = 2,
+) -> ScoreResult:
     """Compute the deterministic 1-5 confidence score from tracked findings."""
+    level = _validate_strictness(strictness)
     blocking_counts = {"P0": 0, "P1": 0, "P2": 0}
     advisory_count = 0
     has_critical_p0 = False
@@ -87,8 +114,7 @@ def compute_score(open_findings: list[TrackedFinding]) -> ScoreResult:
         if finding.status.strip().lower() not in OPEN_STATUSES:
             continue
         severity = finding.severity.strip().upper()
-        scope = finding.diff_scope.strip().lower()
-        if scope == "outside_diff" and severity == "P2":
+        if severity == "P2" and not is_blocking_finding(finding, strictness=level):
             advisory_count += 1
             continue
         if severity in blocking_counts:
@@ -247,8 +273,11 @@ def evaluate_auto_approve(
     config: AutoApproveConfig,
     capabilities: SCMCapabilities,
     open_findings: list[TrackedFinding],
+    *,
+    strictness: int = 2,
 ) -> AutoApproveDecision:
     """Evaluate all security and policy guards before calling ``approve_pr``."""
+    level = _validate_strictness(strictness)
     reasons: list[str] = []
 
     if not config.enabled:
@@ -288,7 +317,7 @@ def evaluate_auto_approve(
         reasons.append(f"unresolved author-disputed P0 findings: {', '.join(disputed_ids)}")
 
     if open_findings:
-        recomputed = compute_score(open_findings)
+        recomputed = compute_score(open_findings, strictness=level)
         if recomputed.score != 5 or not recomputed.merge_allowed:
             if score_result.score == 5 and score_result.merge_allowed:
                 reasons.append(

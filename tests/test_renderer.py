@@ -136,6 +136,7 @@ class RendererTest(unittest.TestCase):
             mermaid_diagram=mermaid,
             capabilities=SCMCapabilities(),
             warnings=["Oversized hunk in src/legacy.py was summarized."],
+            strictness=1,
         )
 
         self.assertIn("### Confidence Score: 2/5", md)
@@ -251,6 +252,7 @@ class RendererTest(unittest.TestCase):
             [in_diff_f, outside_f, addressed_f, backtick_f],
             round_num=1,
             capabilities=SCMCapabilities(supports_inline_comments=True, supports_suggestions=True),
+            strictness=1,
         )
         self.assertEqual(len(supported_comments), 2)
         c1, c2 = supported_comments
@@ -277,12 +279,54 @@ class RendererTest(unittest.TestCase):
             [in_diff_f, backtick_f],
             round_num=1,
             capabilities=SCMCapabilities(supports_inline_comments=True, supports_suggestions=False),
+            strictness=1,
         )
         self.assertEqual(len(degraded_comments), 2)
         self.assertNotIn("```suggestion", degraded_comments[0].body)
         self.assertIn("```\nasync with lock:\n    token = await refresh()\n```", degraded_comments[0].body)
         self.assertNotIn("````suggestion", degraded_comments[1].body)
         self.assertIn("````\ndoc =", degraded_comments[1].body)
+
+        # At default balanced strictness=2, only blocking P0/P1 findings post inline comments;
+        # P2 findings are folded into summary Advisory Notes instead of spamming inline threads.
+        balanced_comments = render_inline_comments(
+            [in_diff_f, outside_f, addressed_f, backtick_f],
+            round_num=1,
+            capabilities=SCMCapabilities(supports_inline_comments=True, supports_suggestions=True),
+            strictness=2,
+        )
+        self.assertEqual([c.path for c in balanced_comments], ["src/auth.py"])
+
+        # Summary separates blocking Findings from collapsed Advisory Notes and preserves P2 tags.
+        summary_md = render_summary_markdown(
+            pr_info=_make_pr(),
+            round_num=1,
+            score_result=ScoreResult(
+                score=3,
+                verdict="Implementation issues — address feedback first",
+                merge_allowed=False,
+                blocking_counts={"P0": 0, "P1": 1, "P2": 0},
+                advisory_count=1,
+            ),
+            open_findings=[in_diff_f, backtick_f],
+            resolved_count=0,
+            total_count=2,
+            pr_summary_text="Balanced rendering check.",
+            checked_slices=[],
+            mermaid_diagram=None,
+            capabilities=SCMCapabilities(supports_inline_comments=True),
+            strictness=2,
+        )
+        self.assertIn("#### Findings", summary_md)
+        self.assertIn("#### Advisory Notes", summary_md)
+        self.assertIn("<summary>Non-blocking P2 advisory notes (1)</summary>", summary_md)
+        self.assertLess(summary_md.index("F-002"), summary_md.index("#### Advisory Notes"))
+        self.assertGreater(summary_md.index("F-005"), summary_md.index("#### Advisory Notes"))
+        # Non-inline in_diff P2 advisory note retains claim, fix code, and dismiss hint.
+        self.assertIn("````\ndoc =", summary_md)
+        self.assertIn("dismiss <ID>: <reason>", summary_md)
+        summary_tags = parse_finding_tags(summary_md)
+        self.assertEqual([t["id"] for t in summary_tags], ["F-005"])
 
     def test_summary_folds_inline_findings_when_supports_inline_comments_false(self) -> None:
         pr = _make_pr()

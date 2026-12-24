@@ -1058,6 +1058,22 @@ class TestGitHubAdapter(unittest.TestCase):
         self.assertEqual(threads[1].line, 15)
         self.assertIsNone(threads[1].start_line)
 
+    def test_review_threads_query_stays_within_github_graphql_node_limit(self) -> None:
+        import re
+        from core.scm.github import _REVIEW_THREADS_QUERY
+
+        threads_match = re.search(r"reviewThreads\(\s*first:\s*(\d+)", _REVIEW_THREADS_QUERY)
+        comments_match = re.search(r"comments\(\s*first:\s*(\d+)", _REVIEW_THREADS_QUERY)
+        reactions_match = re.search(r"reactions\(\s*first:\s*(\d+)", _REVIEW_THREADS_QUERY)
+        self.assertIsNotNone(threads_match)
+        self.assertIsNotNone(comments_match)
+        self.assertIsNotNone(reactions_match)
+        t = int(threads_match.group(1))
+        c = int(comments_match.group(1))
+        r = int(reactions_match.group(1))
+        max_possible_nodes = t + (t * c) + (t * c * r)
+        self.assertLessEqual(max_possible_nodes, 500_000)
+
     def test_build_pr_info_handles_null_is_draft_rest_merged_state_and_missing_number(self) -> None:
         def handler(args: list[str], stdin_text: str | None) -> str:
             if args[:4] == ["gh", "pr", "view", "50"]:

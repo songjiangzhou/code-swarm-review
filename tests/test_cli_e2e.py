@@ -406,7 +406,9 @@ class TestCLIEndToEnd(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr)
             p1_out = json.loads(pub_r1.read_text(encoding="utf-8"))
             self.assertFalse(p1_out["approved"])
-            self.assertEqual(len(p1_out["inline_comment_ids"]), 2)
+            # Under default balanced strictness=2, only blocking P1 (F-001) posts an inline comment;
+            # P2 (F-002) is folded into summary Advisory Notes with its finding tag preserved.
+            self.assertEqual(len(p1_out["inline_comment_ids"]), 1)
             summary_cid_r1 = p1_out["summary_comment_id"]
 
             proc = _run_cli("cleanup", "--preflight", str(preflight_r1))
@@ -519,7 +521,7 @@ class TestCLIEndToEnd(unittest.TestCase):
             self.assertEqual(len(adapter.approvals), 1)
             self.assertEqual(adapter.approvals[0][0], "42")
             self.assertEqual(adapter.approvals[0][1], head_r2)
-            self.assertEqual(len(adapter.list_review_threads("42")), 2)
+            self.assertEqual(len(adapter.list_review_threads("42")), 1)
 
             proc = _run_cli("cleanup", "--preflight", str(preflight_r2))
             self.assertEqual(proc.returncode, 0, proc.stderr)

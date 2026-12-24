@@ -223,6 +223,13 @@ def _require_str_list(value: Any, name: str) -> list[str]:
     return result
 
 
+def _require_strictness(value: Any, name: str = "strictness") -> int:
+    parsed = _require_positive_int(value, name)
+    if parsed not in (1, 2, 3):
+        raise ValueError(f"Expected '{name}' in .csr/config.json to be 1, 2, or 3, got {value!r}")
+    return parsed
+
+
 def load_config(repo_root: str, base_sha: str | None = None) -> CSRConfig:
     """Load ``.csr/config.json`` safely from ``base_sha`` (or disk if ``base_sha`` is None)."""
     raw = read_base_file(repo_root, base_sha, ".csr/config.json")
@@ -280,7 +287,7 @@ def load_config(repo_root: str, base_sha: str | None = None) -> CSRConfig:
         auto_approve=auto_approve,
         memory=memory,
         ignore_patterns=resolved_ignores,
-        strictness=_require_positive_int(data.get("strictness", 2), "strictness"),
+        strictness=_require_strictness(data.get("strictness", 2), "strictness"),
         pass2_model=_require_optional_str(data.get("pass2_model", None), "pass2_model"),
         max_concurrency=_require_positive_int(
             data.get("max_concurrency", 4), "max_concurrency"

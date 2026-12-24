@@ -356,11 +356,20 @@ def sync_review_state(
             start_line = int(tag.get("start_line") or 0)
             end_line = int(tag.get("end_line") or start_line)
         fallback_title = f"{tag['category']} ({finding_id})"
+        tag_title = str(tag.get("title") or "").strip()
         title = (
-            _extract_title_from_body(comment.body, fallback_title)
-            if single_tag_in_comment
-            else fallback_title
+            tag_title
+            if tag_title
+            else (
+                _extract_title_from_body(comment.body, fallback_title)
+                if single_tag_in_comment
+                else fallback_title
+            )
         )
+        claim = str(tag.get("claim") or "")
+        suggested_fix = str(tag.get("suggested_fix") or "")
+        raw_fix_code = tag.get("suggested_fix_code")
+        suggested_fix_code = raw_fix_code if isinstance(raw_fix_code, str) else None
         records_by_id[finding_id] = _FindingRecord(
             finding=TrackedFinding(
                 id=finding_id,
@@ -371,10 +380,12 @@ def sync_review_state(
                 severity=tag["severity"],
                 category=tag["category"],
                 title=title,
-                claim="",
+                claim=claim,
                 diff_scope=tag["scope"],
                 status=status,
                 round_introduced=tag["round"],
+                suggested_fix=suggested_fix,
+                suggested_fix_code=suggested_fix_code,
             ),
             thread=thread,
             root_comment=comment,
@@ -390,7 +401,11 @@ def sync_review_state(
 
     for comment in pr_comments:
         tags = parse_finding_tags(comment.body)
-        single = len(tags) == 1
+        is_container = (
+            parse_state_tag(comment.body) is not None
+            or has_outside_diff_tag(comment.body)
+        )
+        single = len(tags) == 1 and not is_container
         for tag in tags:
             _register_tag(tag, comment, thread=None, single_tag_in_comment=single)
 
@@ -524,8 +539,12 @@ def apply_pass2_verdicts(
     prior_updates: dict[str, str],
     prior_state: ReviewState,
     incremental: bool,
+    *,
+    strictness: int = 2,
 ) -> tuple[list[TrackedFinding], list[Pass2Verdict]]:
     """Apply Pass 2 filter-only verdicts and prior-finding status updates."""
+    if isinstance(strictness, bool) or not isinstance(strictness, int) or strictness not in (1, 2, 3):
+        raise ValueError(f"Expected strictness to be 1, 2, or 3, got {strictness!r}")
     updated_findings: list[TrackedFinding] = [replace(f) for f in prior_state.findings]
     prior_by_id = {f.id: f for f in updated_findings}
 
@@ -573,18 +592,19 @@ def apply_pass2_verdicts(
         if out_v.severity not in _VALID_SEVERITIES:
             out_v.severity = p1_sev if p1_sev in _VALID_SEVERITIES else "P2"
 
-        # P0 never-suppress guard: learned noise rules may never drop a P0 finding.
+        # P0 never-suppress guard: learned noise rules or implausible-edge-case filters may never drop a P0 finding.
         if (
             out_v.verdict == "REJECTED"
-            and out_v.reason_code == "noise_suppressed"
+            and out_v.reason_code in ("noise_suppressed", "implausible_edge_case")
             and (p1_sev == "P0" or out_v.severity == "P0")
         ):
+            reason_label = out_v.reason_code
             out_v.verdict = "CONFIRMED"
             out_v.severity = "P0"
             out_v.reason_code = None
             out_v.rationale = _append_rationale(
                 out_v.rationale,
-                "[P0 guard] noise_suppressed overridden; P0 findings cannot be suppressed.",
+                f"[P0 guard] {reason_label} overridden; P0 findings cannot be suppressed.",
             )
 
         # Incremental lock guard: verified P0 findings break the incremental lock.
@@ -602,6 +622,17 @@ def apply_pass2_verdicts(
             )
 
         if out_v.verdict != "CONFIRMED":
+            continue
+
+        # Critical-only strictness (level 3) suppresses P2 findings deterministically.
+        if strictness >= 3 and out_v.severity == "P2":
+            out_v.verdict = "REJECTED"
+            out_v.reason_code = "below_strictness_threshold"
+            out_v.finding_id = None
+            out_v.rationale = _append_rationale(
+                out_v.rationale,
+                "[strictness=3] P2 finding suppressed under critical-only strictness.",
+            )
             continue
 
         symbol = p1.evidence_symbols[0] if p1.evidence_symbols else ""

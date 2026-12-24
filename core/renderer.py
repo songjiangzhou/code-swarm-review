@@ -12,6 +12,7 @@ from core.models import (
     ScoreResult,
     TrackedFinding,
 )
+from core.scoring import is_blocking_finding
 from core.state import OPEN_STATUSES
 
 _SEVERITY_ORDER: dict[str, int] = {"P0": 0, "P1": 1, "P2": 2}
@@ -102,6 +103,7 @@ def _finding_tag_for(
     *,
     commit_sha: str | None = None,
     round_history: dict[str, str] | None = None,
+    include_detail: bool = False,
 ) -> str:
     tag_round = finding.round_introduced if finding.round_introduced > 0 else round_num
     tag_commit: str | None = None
@@ -123,6 +125,10 @@ def _finding_tag_for(
         file_path=finding.file,
         start_line=start_line,
         end_line=end_line,
+        title=finding.title if include_detail else None,
+        claim=finding.claim if include_detail else None,
+        suggested_fix=finding.suggested_fix if include_detail else None,
+        suggested_fix_code=finding.suggested_fix_code if include_detail else None,
     )
 
 
@@ -276,9 +282,49 @@ def _render_folded_in_diff_section(
                     round_num,
                     commit_sha=commit_sha,
                     round_history=round_history,
+                    include_detail=True,
                 )
             )
 
+    return lines
+
+
+def _render_advisory_notes_section(
+    advisory_open: list[TrackedFinding],
+    *,
+    collapsed: bool,
+    include_in_diff_details: bool,
+) -> list[str]:
+    """Render non-blocking advisory notes, preserving claim/fix details for non-inline in_diff P2s."""
+    lines: list[str] = ["", "#### Advisory Notes", ""]
+    if collapsed:
+        lines.extend(
+            [
+                "<details>",
+                f"<summary>Non-blocking P2 advisory notes ({len(advisory_open)})</summary>",
+                "",
+            ]
+        )
+
+    has_in_diff_details = False
+    for finding in advisory_open:
+        lines.append(_render_finding_summary_line(finding))
+        if include_in_diff_details and finding.diff_scope.strip().lower() == "in_diff":
+            has_in_diff_details = True
+            if finding.claim and finding.claim.strip():
+                lines.append(f"  - {_neutralize_csr_tags(finding.claim.strip())}")
+            for block in _render_fix_blocks(finding, supports_suggestions=False):
+                lines.append("")
+                lines.append(block)
+                lines.append("")
+
+    if has_in_diff_details:
+        lines.append(
+            "_To dismiss an advisory note, reply with `dismiss <ID>: <reason>`._"
+        )
+
+    if collapsed:
+        lines.extend(["", "</details>"])
     return lines
 
 
@@ -298,11 +344,15 @@ def render_summary_markdown(
     addressed_ids: list[str] | None = None,
     round_history: dict[int | str, str] | None = None,
     all_findings: list[TrackedFinding] | None = None,
+    strictness: int = 2,
 ) -> str:
     """Render the Greptile-style top-level PR summary comment."""
     sorted_all = _sort_findings(open_findings)
     tag_source = _sort_findings(all_findings) if all_findings is not None else sorted_all
     active_open = [f for f in sorted_all if _is_open(f)]
+    blocking_open = [f for f in active_open if is_blocking_finding(f, strictness=strictness)]
+    advisory_open = [f for f in active_open if not is_blocking_finding(f, strictness=strictness)]
+    emitted_tag_ids: set[str] = set()
     merged_history = _normalize_round_history(round_history)
     if pr_info.head_sha.strip():
         merged_history[str(round_num)] = pr_info.head_sha.strip()
@@ -336,17 +386,30 @@ def render_summary_markdown(
         else:
             sections.append("- Full diff and graph context checked.")
 
-        if active_open:
-            sections.extend(["", "#### Advisory Notes", ""])
-            for finding in active_open:
-                sections.append(_render_finding_summary_line(finding))
+        if advisory_open:
+            sections.extend(
+                _render_advisory_notes_section(
+                    advisory_open,
+                    collapsed=False,
+                    include_in_diff_details=True,
+                )
+            )
     else:
         sections.extend(["", "#### Findings", ""])
-        if active_open:
-            for finding in active_open:
+        if blocking_open:
+            for finding in blocking_open:
                 sections.append(_render_finding_summary_line(finding))
         else:
             sections.append("- No open blocking findings.")
+
+        if advisory_open:
+            sections.extend(
+                _render_advisory_notes_section(
+                    advisory_open,
+                    collapsed=True,
+                    include_in_diff_details=capabilities.supports_inline_comments,
+                )
+            )
 
         if not capabilities.supports_inline_comments:
             in_diff_open = [
@@ -363,6 +426,7 @@ def render_summary_markdown(
                         round_history=merged_history,
                     )
                 )
+                emitted_tag_ids.update(f.id for f in in_diff_open)
 
     sections.extend(
         [
@@ -393,23 +457,29 @@ def render_summary_markdown(
     )
     sections.extend(["", "---", footer, state_tag])
 
-    # Preserve closed in_diff finding tags when inline comments are unsupported so
-    # in-place edits never erase dismissed/addressed fingerprints or adoption metadata.
-    if not capabilities.supports_inline_comments:
-        closed_in_diff = [
-            f
-            for f in tag_source
-            if not _is_open(f) and f.diff_scope.strip().lower() == "in_diff"
-        ]
-        for finding in closed_in_diff:
-            sections.append(
-                _finding_tag_for(
-                    finding,
-                    round_num,
-                    commit_sha=pr_info.head_sha,
-                    round_history=merged_history,
-                )
+    # Preserve finding tags for in_diff findings that are not posted as inline comments
+    # (either because inline comments are unsupported or because advisory P2s are folded
+    # into the summary at strictness >= 2), so in-place edits never erase fingerprints.
+    for finding in tag_source:
+        if finding.id in emitted_tag_ids:
+            continue
+        if finding.diff_scope.strip().lower() != "in_diff":
+            continue
+        needs_summary_tag = (not capabilities.supports_inline_comments and not _is_open(finding)) or (
+            not is_blocking_finding(finding, strictness=strictness)
+        )
+        if not needs_summary_tag:
+            continue
+        sections.append(
+            _finding_tag_for(
+                finding,
+                round_num,
+                commit_sha=pr_info.head_sha,
+                round_history=merged_history,
+                include_detail=_is_open(finding),
             )
+        )
+        emitted_tag_ids.add(finding.id)
 
     return "\n".join(sections)
 
@@ -421,8 +491,9 @@ def render_inline_comments(
     *,
     commit_sha: str | None = None,
     round_history: dict[int | str, str] | None = None,
+    strictness: int = 2,
 ) -> list[InlineComment]:
-    """Render severity-badged inline comments for open ``in_diff`` findings."""
+    """Render severity-badged inline comments for open blocking ``in_diff`` findings."""
     if not capabilities.supports_inline_comments:
         return []
     normalized_history = _normalize_round_history(round_history)
@@ -431,7 +502,9 @@ def render_inline_comments(
         [
             f
             for f in findings
-            if _is_open(f) and f.diff_scope.strip().lower() == "in_diff"
+            if _is_open(f)
+            and f.diff_scope.strip().lower() == "in_diff"
+            and is_blocking_finding(f, strictness=strictness)
         ]
     )
 
@@ -471,6 +544,7 @@ def render_inline_comments(
                     round_num,
                     commit_sha=commit_sha,
                     round_history=normalized_history,
+                    include_detail=True,
                 ),
             ]
         )
@@ -564,6 +638,7 @@ def render_outside_diff_markdown(
                     round_num,
                     commit_sha=commit_sha,
                     round_history=normalized_history,
+                    include_detail=True,
                 ),
             ]
         )

@@ -1311,6 +1311,285 @@ class TestDedupAndPass2(unittest.TestCase):
 
 
 class TestScoringAndAutoApprove(unittest.TestCase):
+    def test_pass2_strictness_3_suppresses_p2_and_p0_guard_overrides_implausible_edge_case(self) -> None:
+        p1_findings = [
+            Pass1Finding(
+                temp_id="S01-01",
+                slice_id="slice-01",
+                file="src/auth.py",
+                start_line=10,
+                end_line=12,
+                severity="P0",
+                category="security",
+                title="Auth bypass",
+                claim="Missing signature check.",
+                trigger_scenario="Forged header",
+                evidence_symbols=["verify"],
+                suggested_fix="Verify HMAC.",
+            ),
+            Pass1Finding(
+                temp_id="S01-02",
+                slice_id="slice-01",
+                file="src/app.py",
+                start_line=20,
+                end_line=22,
+                severity="P1",
+                category="logic",
+                title="Null deref",
+                claim="Crashes on None.",
+                trigger_scenario="Empty payload",
+                evidence_symbols=["handle"],
+                suggested_fix="Guard None.",
+            ),
+            Pass1Finding(
+                temp_id="S01-03",
+                slice_id="slice-01",
+                file="src/app.py",
+                start_line=40,
+                end_line=42,
+                severity="P2",
+                category="validation",
+                title="Minor edge case",
+                claim="Accepts negative zero.",
+                trigger_scenario="Malformed input",
+                evidence_symbols=["parse"],
+                suggested_fix="Reject negative.",
+            ),
+            Pass1Finding(
+                temp_id="S01-04",
+                slice_id="slice-01",
+                file="src/app.py",
+                start_line=60,
+                end_line=62,
+                severity="P1",
+                category="validation",
+                title="Float PR number from GitHub",
+                claim="GitHub might return 42.9.",
+                trigger_scenario="Broken API",
+                evidence_symbols=["parse_pr"],
+                suggested_fix="Reject float.",
+            ),
+        ]
+        verdicts = [
+            Pass2Verdict(temp_id="S01-01", verdict="REJECTED", severity="P0", reason_code="implausible_edge_case"),
+            Pass2Verdict(temp_id="S01-02", verdict="CONFIRMED", severity="P1"),
+            Pass2Verdict(temp_id="S01-03", verdict="CONFIRMED", severity="P2"),
+            Pass2Verdict(temp_id="S01-04", verdict="REJECTED", severity="P1", reason_code="implausible_edge_case"),
+        ]
+        updated, validated = apply_pass2_verdicts(
+            pass1_findings=p1_findings,
+            verdicts=verdicts,
+            prior_updates={},
+            prior_state=ReviewState(
+                round=0,
+                last_reviewed_commit=None,
+                summary_comment_id=None,
+                outside_diff_comment_id=None,
+                findings=[],
+            ),
+            incremental=False,
+            strictness=3,
+        )
+        by_temp = {v.temp_id: v for v in validated}
+        # P0 never-suppress guard overrides implausible_edge_case on P0
+        self.assertEqual(by_temp["S01-01"].verdict, "CONFIRMED")
+        self.assertEqual(by_temp["S01-01"].severity, "P0")
+        # P1 confirmed stays confirmed
+        self.assertEqual(by_temp["S01-02"].verdict, "CONFIRMED")
+        # P2 deterministically suppressed under strictness=3
+        self.assertEqual(by_temp["S01-03"].verdict, "REJECTED")
+        self.assertEqual(by_temp["S01-03"].reason_code, "below_strictness_threshold")
+        # Non-P0 implausible_edge_case stays rejected
+        self.assertEqual(by_temp["S01-04"].verdict, "REJECTED")
+        self.assertEqual(by_temp["S01-04"].reason_code, "implausible_edge_case")
+        self.assertEqual([f.severity for f in updated], ["P0", "P1"])
+
+        # evaluate_auto_approve validates strictness even when open_findings is empty
+        with self.assertRaises(ValueError):
+            evaluate_auto_approve(
+                compute_score([]),
+                _make_pr(),
+                "sha_head",
+                ["src/app.py"],
+                "LOW",
+                AutoApproveConfig(),
+                SCMCapabilities(),
+                [],
+                strictness=4,
+            )
+
+    def test_sync_review_state_preserves_clean_title_for_single_summary_advisory_p2(self) -> None:
+        from core.renderer import render_summary_markdown
+
+        pr = _make_pr()
+        p2 = TrackedFinding(
+            id="F-001",
+            fp="fp_adv_0001",
+            file="src/app.py",
+            start_line=15,
+            end_line=17,
+            severity="P2",
+            category="validation",
+            title="Check edge input",
+            claim="Negative value is not rejected.",
+            diff_scope="in_diff",
+            status="open",
+            round_introduced=1,
+            suggested_fix="Clamp to zero.",
+            suggested_fix_code="value = max(0, value)",
+        )
+        score = compute_score([p2], strictness=2)
+        self.assertEqual(score.score, 5)
+        summary_md = render_summary_markdown(
+            pr_info=pr,
+            round_num=1,
+            score_result=score,
+            open_findings=[p2],
+            resolved_count=0,
+            total_count=1,
+            pr_summary_text="Round 1 summary.",
+            checked_slices=["slice-01: src/app.py"],
+            mermaid_diagram=None,
+            capabilities=SCMCapabilities(supports_inline_comments=True),
+            strictness=2,
+        )
+        self.assertIn("Negative value is not rejected.", summary_md)
+        self.assertIn("Clamp to zero.", summary_md)
+        self.assertIn("value = max(0, value)", summary_md)
+        self.assertIn("dismiss <ID>: <reason>", summary_md)
+
+        synced = sync_review_state(
+            pr,
+            [PRComment(id="c-sum", author_login="csr-bot", body=summary_md)],
+            [],
+        )
+        self.assertEqual(len(synced.findings), 1)
+        self.assertEqual(synced.findings[0].id, "F-001")
+        self.assertEqual(synced.findings[0].status, "open")
+        self.assertNotIn("Confidence Score", synced.findings[0].title)
+        self.assertEqual(synced.findings[0].title, "Check edge input")
+        self.assertEqual(synced.findings[0].claim, "Negative value is not rejected.")
+        self.assertEqual(synced.findings[0].suggested_fix, "Clamp to zero.")
+        self.assertEqual(synced.findings[0].suggested_fix_code, "value = max(0, value)")
+
+        # Round 2: still_open -> re-render in place must preserve title, claim, and fix
+        findings_r2, _ = apply_pass2_verdicts(
+            [],
+            [],
+            prior_updates={"F-001": "still_open"},
+            prior_state=synced,
+            incremental=True,
+            strictness=2,
+        )
+        summary_r2 = render_summary_markdown(
+            pr_info=pr,
+            round_num=2,
+            score_result=compute_score(findings_r2, strictness=2),
+            open_findings=findings_r2,
+            resolved_count=0,
+            total_count=1,
+            pr_summary_text="Round 2 summary.",
+            checked_slices=["slice-01: src/app.py"],
+            mermaid_diagram=None,
+            capabilities=SCMCapabilities(supports_inline_comments=True),
+            all_findings=findings_r2,
+            strictness=2,
+        )
+        self.assertIn("Check edge input", summary_r2)
+        self.assertIn("Negative value is not rejected.", summary_r2)
+        self.assertIn("Clamp to zero.", summary_r2)
+        self.assertIn("value = max(0, value)", summary_r2)
+
+        # Round 3: once addressed, closed tag omits detail payload
+        findings_r3, _ = apply_pass2_verdicts(
+            [],
+            [],
+            prior_updates={"F-001": "addressed"},
+            prior_state=sync_review_state(
+                pr,
+                [PRComment(id="c-sum", author_login="csr-bot", body=summary_r2)],
+                [],
+            ),
+            incremental=True,
+            strictness=2,
+        )
+        summary_r3 = render_summary_markdown(
+            pr_info=pr,
+            round_num=3,
+            score_result=compute_score(findings_r3, strictness=2),
+            open_findings=findings_r3,
+            resolved_count=1,
+            total_count=1,
+            pr_summary_text="Round 3 summary.",
+            checked_slices=["slice-01: src/app.py"],
+            mermaid_diagram=None,
+            capabilities=SCMCapabilities(supports_inline_comments=True),
+            all_findings=findings_r3,
+            strictness=2,
+        )
+        self.assertNotIn("detail=", summary_r3)
+        self.assertEqual([t["id"] for t in parse_finding_tags(summary_r3)], ["F-001"])
+
+    def test_sync_review_state_legacy_and_malformed_detail_fallback_cleanly(self) -> None:
+        pr = _make_pr()
+        legacy_tag = encode_finding_tag(
+            "F-001", "fp_legacy_1", "P2", "validation", "in_diff", 1, file_path="src/app.py", start_line=10
+        )
+        malformed_tag = (
+            "<!-- csr:finding version=1 id=F-002 fp=fp_bad_2 severity=P2 category=perf "
+            "scope=in_diff round=1 detail=!!!not-valid-b64!!! -->"
+        )
+        state_tag = encode_state_tag(1, pr.head_sha, 5, ["F-001", "F-002"])
+        body = f"### Confidence Score: 5/5\n\n{state_tag}\n{legacy_tag}\n{malformed_tag}"
+        synced = sync_review_state(
+            pr,
+            [PRComment(id="c-sum", author_login="csr-bot", body=body)],
+            [],
+        )
+        by_id = {f.id: f for f in synced.findings}
+        self.assertEqual(by_id["F-001"].title, "validation (F-001)")
+        self.assertEqual(by_id["F-001"].claim, "")
+        self.assertEqual(by_id["F-002"].title, "perf (F-002)")
+        self.assertEqual(by_id["F-002"].claim, "")
+
+    def test_outside_diff_finding_details_preserved_across_resync(self) -> None:
+        from core.renderer import render_outside_diff_markdown
+
+        pr = _make_pr()
+        out_f = TrackedFinding(
+            id="F-001",
+            fp="fp_out_0001",
+            file="src/caller.py",
+            start_line=42,
+            end_line=44,
+            severity="P1",
+            category="contract",
+            title="Caller passes stale arg count",
+            claim="Signature changed but caller still passes 2 args.",
+            diff_scope="outside_diff",
+            status="open",
+            round_introduced=1,
+            suggested_fix="Pass the new strictness parameter.",
+            suggested_fix_code="compute_score(items, strictness=2)",
+        )
+        outside_md = render_outside_diff_markdown([out_f], round_num=1, commit_sha=pr.head_sha)
+        assert outside_md is not None
+        state_tag = encode_state_tag(1, pr.head_sha, 3, ["F-001"])
+        synced = sync_review_state(
+            pr,
+            [
+                PRComment(id="c-sum", author_login="csr-bot", body=f"### Confidence Score: 3/5\n{state_tag}"),
+                PRComment(id="c-out", author_login="csr-bot", body=outside_md),
+            ],
+            [],
+        )
+        self.assertEqual(len(synced.findings), 1)
+        f = synced.findings[0]
+        self.assertEqual(f.title, "Caller passes stale arg count")
+        self.assertEqual(f.claim, "Signature changed but caller still passes 2 args.")
+        self.assertEqual(f.suggested_fix, "Pass the new strictness parameter.")
+        self.assertEqual(f.suggested_fix_code, "compute_score(items, strictness=2)")
+
     def test_outside_diff_p0_p1_block_5_of_5_while_p2_is_advisory(self) -> None:
         p2_out = _make_finding("F-001", severity="P2", diff_scope="outside_diff")
         res_p2 = compute_score([p2_out])
@@ -1372,10 +1651,26 @@ class TestScoringAndAutoApprove(unittest.TestCase):
             3,
         )
 
-        # Tier 4: >= 1 blocking P2 (0 P0, 0 P1)
-        t4 = compute_score([_make_finding("F-1", severity="P2", diff_scope="in_diff")])
+        # Tier 4: >= 1 blocking P2 under strictness=1 (0 P0, 0 P1)
+        t4 = compute_score([_make_finding("F-1", severity="P2", diff_scope="in_diff")], strictness=1)
         self.assertEqual(t4.score, 4)
         self.assertFalse(t4.merge_allowed)
+
+        # Under balanced default strictness=2 (and critical-only strictness=3),
+        # in_diff P2 findings are advisory and do not block 5/5 merge readiness.
+        t5_balanced = compute_score([_make_finding("F-1", severity="P2", diff_scope="in_diff")], strictness=2)
+        self.assertEqual(t5_balanced.score, 5)
+        self.assertTrue(t5_balanced.merge_allowed)
+        self.assertEqual(t5_balanced.blocking_counts, {"P0": 0, "P1": 0, "P2": 0})
+        self.assertEqual(t5_balanced.advisory_count, 1)
+
+        t5_critical = compute_score([_make_finding("F-1", severity="P2", diff_scope="in_diff")], strictness=3)
+        self.assertEqual(t5_critical.score, 5)
+        self.assertTrue(t5_critical.merge_allowed)
+        self.assertEqual(t5_critical.advisory_count, 1)
+
+        with self.assertRaises(ValueError):
+            compute_score([], strictness=4)
 
         # Tier 5: 0 blocking unresolved findings (addressed/dismissed ignored)
         t5 = compute_score([
@@ -1506,11 +1801,19 @@ class TestScoringAndAutoApprove(unittest.TestCase):
             ).should_approve
         )
 
-        # Score below 5
-        score4 = compute_score([_make_finding("F-1", severity="P2")])
+        # Score below 5 (blocking P2 under strictness=1)
+        p2_in_diff = _make_finding("F-1", severity="P2", diff_scope="in_diff")
+        score4 = compute_score([p2_in_diff], strictness=1)
         self.assertFalse(
             evaluate_auto_approve(
-                score4, pr_open, "sha_a", ["src/app.py"], "LOW", cfg, SCMCapabilities(), []
+                score4, pr_open, "sha_a", ["src/app.py"], "LOW", cfg, SCMCapabilities(), [p2_in_diff], strictness=1
+            ).should_approve
+        )
+        # Under balanced strictness=2, an open P2 is advisory so 5/5 auto-approve passes
+        score5_with_p2 = compute_score([p2_in_diff], strictness=2)
+        self.assertTrue(
+            evaluate_auto_approve(
+                score5_with_p2, pr_open, "sha_a", ["src/app.py"], "LOW", cfg, SCMCapabilities(), [p2_in_diff], strictness=2
             ).should_approve
         )
 

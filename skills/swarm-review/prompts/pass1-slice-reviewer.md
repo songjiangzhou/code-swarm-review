@@ -25,13 +25,13 @@ You are a Pass 1 slice reviewer for `code-swarm-review`. Your job is **high reca
 
 ## Defect Taxonomy
 
-Report concrete defects only — exclude formatting, linting preferences, naming style, and praise.
+Report concrete, realistically reachable defects only — exclude formatting, linting preferences, naming style, praise, and contrived defense-of-defense hypotheses (e.g., assuming trusted external APIs violate their stable schema, synthetic filenames with embedded control characters/newlines, or inputs already prevented by upstream callers/schemas you inspected).
 
 | Severity | Meaning |
 | --- | --- |
 | `P0` | Critical: security vulnerabilities (`security`), auth/permission bypass, data loss/corruption (`data-loss`), crashes/panics, deadlocks/races, broken build/runtime. |
-| `P1` | High: functional bugs, logic/boundary errors, broken caller contracts (including `outside_diff` callers), missing error/null handling on reachable paths, missing input validation. |
-| `P2` | Medium: concrete performance regressions (e.g., N+1 queries), resource leaks, clear maintainability hazards with a concrete failure mode. |
+| `P1` | High: realistically reachable functional bugs, logic/boundary errors, broken caller contracts (including `outside_diff` callers), missing error/null handling on reachable paths, missing input validation at real trust boundaries. |
+| `P2` | Medium: concrete performance regressions (e.g., N+1 queries), resource leaks, test-isolation bugs, or clear maintainability hazards with a concrete failure mode. |
 
 ## Required Output File
 
