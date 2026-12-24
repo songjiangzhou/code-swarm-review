@@ -1,0 +1,354 @@
+"""Domain models and serialization helpers for code-swarm-review."""
+
+from __future__ import annotations
+
+import types
+from dataclasses import MISSING, dataclass, field, fields, is_dataclass
+from typing import Any, TypeVar, Union, get_args, get_origin, get_type_hints
+
+T = TypeVar("T")
+
+
+def to_dict(obj: Any) -> Any:
+    """Recursively convert dataclasses and containers into JSON-serializable primitives."""
+    if is_dataclass(obj) and not isinstance(obj, type):
+        return {f.name: to_dict(getattr(obj, f.name)) for f in fields(obj)}
+    if isinstance(obj, dict):
+        return {k: to_dict(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [to_dict(v) for v in obj]
+    return obj
+
+
+def _coerce_value(annotation: Any, value: Any, field_label: str = "value") -> Any:
+    """Coerce and validate a raw JSON value against a dataclass field type annotation."""
+    if annotation is Any:
+        return value
+
+    origin = get_origin(annotation)
+    args = get_args(annotation)
+
+    if origin in (Union, types.UnionType):
+        if value is None:
+            if type(None) in args:
+                return None
+            raise ValueError(f"Expected non-null value for '{field_label}'")
+        non_none = [arg for arg in args if arg is not type(None)]
+        if len(non_none) == 1:
+            return _coerce_value(non_none[0], value, field_label)
+        for candidate in non_none:
+            try:
+                return _coerce_value(candidate, value, field_label)
+            except (ValueError, TypeError):
+                continue
+        raise ValueError(f"Invalid value for '{field_label}': got {type(value).__name__}")
+
+    if value is None:
+        if annotation is type(None):
+            return None
+        raise ValueError(f"Expected non-null value for '{field_label}'")
+
+    if origin is list or annotation is list:
+        if not isinstance(value, list):
+            raise ValueError(f"Expected list for '{field_label}', got {type(value).__name__}")
+        elem_type = args[0] if args else Any
+        return [
+            _coerce_value(elem_type, item, f"{field_label}[{idx}]")
+            for idx, item in enumerate(value)
+        ]
+
+    if origin is dict or annotation is dict:
+        if not isinstance(value, dict):
+            raise ValueError(f"Expected dict for '{field_label}', got {type(value).__name__}")
+        key_type = args[0] if len(args) > 0 else Any
+        val_type = args[1] if len(args) > 1 else Any
+        return {
+            _coerce_value(key_type, k, f"{field_label}.<key>"): _coerce_value(
+                val_type, v, f"{field_label}[{k!r}]"
+            )
+            for k, v in value.items()
+        }
+
+    if isinstance(annotation, type) and is_dataclass(annotation):
+        if isinstance(value, annotation):
+            return value
+        if isinstance(value, dict):
+            return from_dict(annotation, value)
+        raise ValueError(
+            f"Expected dict or {annotation.__name__} for '{field_label}', got {type(value).__name__}"
+        )
+
+    if annotation is bool:
+        if not isinstance(value, bool):
+            raise ValueError(f"Expected bool for '{field_label}', got {type(value).__name__}")
+        return value
+
+    if annotation is int:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(f"Expected int for '{field_label}', got {type(value).__name__}")
+        return value
+
+    if annotation is float:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"Expected float for '{field_label}', got {type(value).__name__}")
+        return float(value)
+
+    if annotation is str:
+        if not isinstance(value, str):
+            raise ValueError(f"Expected str for '{field_label}', got {type(value).__name__}")
+        return value
+
+    return value
+
+
+def from_dict(cls: type[T], data: dict[str, Any]) -> T:
+    """Construct a dataclass instance from a dictionary, coercing nested dataclasses."""
+    if not isinstance(cls, type) or not is_dataclass(cls):
+        raise TypeError(f"{getattr(cls, '__name__', repr(cls))} is not a dataclass")
+    if isinstance(data, cls):
+        return data
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected dict for {cls.__name__}, got {type(data).__name__}")
+
+    hints = get_type_hints(cls)
+    kwargs: dict[str, Any] = {}
+    for f in fields(cls):
+        if f.name in data:
+            kwargs[f.name] = _coerce_value(
+                hints.get(f.name, Any),
+                data[f.name],
+                field_label=f"{cls.__name__}.{f.name}",
+            )
+        elif f.default is MISSING and f.default_factory is MISSING:
+            raise ValueError(f"Missing required field '{f.name}' for {cls.__name__}")
+    return cls(**kwargs)
+
+
+class _SerializableModel:
+    """Mixin providing classmethod ``from_dict`` and instance ``to_dict``."""
+
+    @classmethod
+    def from_dict(cls: type[T], data: dict[str, Any]) -> T:
+        return from_dict(cls, data)
+
+    def to_dict(self) -> dict[str, Any]:
+        return to_dict(self)
+
+
+@dataclass(frozen=True)
+class SCMCapabilities(_SerializableModel):
+    supports_inline_comments: bool = True
+    supports_suggestions: bool = True
+    supports_reactions: bool = True
+    supports_thread_resolution: bool = True
+    supports_comment_edit: bool = True
+    supports_approve: bool = True
+
+
+@dataclass
+class PRInfo(_SerializableModel):
+    id: str
+    number: int
+    title: str
+    body: str
+    url: str
+    state: str
+    is_draft: bool
+    author_login: str
+    base_branch: str
+    head_branch: str
+    base_sha: str
+    head_sha: str
+    merge_commit_sha: str | None = None
+    merged_at: str | None = None
+
+
+@dataclass
+class Reaction(_SerializableModel):
+    content: str
+    user_login: str
+
+
+@dataclass
+class PRComment(_SerializableModel):
+    id: str
+    author_login: str
+    body: str
+    created_at: str = ""
+    reactions: list[Reaction] = field(default_factory=list)
+
+
+@dataclass
+class ReviewThread(_SerializableModel):
+    id: str
+    path: str
+    line: int | None
+    start_line: int | None = None
+    is_resolved: bool = False
+    is_outdated: bool = False
+    comments: list[PRComment] = field(default_factory=list)
+
+
+@dataclass
+class InlineComment(_SerializableModel):
+    path: str
+    line: int
+    body: str
+    start_line: int | None = None
+    side: str = "RIGHT"
+
+
+@dataclass
+class DiffHunk(_SerializableModel):
+    old_start: int
+    old_count: int
+    new_start: int
+    new_count: int
+    header: str
+    lines: list[str]
+    diff_lines: int
+
+
+@dataclass
+class FileDiff(_SerializableModel):
+    path: str
+    old_path: str | None
+    is_binary: bool
+    is_rename: bool
+    hunks: list[DiffHunk]
+    diff_lines: int
+
+
+@dataclass
+class Slice(_SerializableModel):
+    slice_id: str
+    files: list[str]
+    diff_lines: int
+    hunks: list[dict]
+    graph_context: dict
+    oversized_hunk: bool = False
+
+
+@dataclass
+class SliceManifest(_SerializableModel):
+    slices: list[Slice]
+    ignored_files: list[str]
+    binary_files: list[str]
+    total_diff_lines: int
+    warnings: list[str] = field(default_factory=list)
+
+
+@dataclass
+class Pass1Finding(_SerializableModel):
+    temp_id: str
+    slice_id: str
+    file: str
+    start_line: int
+    end_line: int
+    severity: str
+    category: str
+    title: str
+    claim: str
+    trigger_scenario: str
+    evidence_symbols: list[str]
+    suggested_fix: str
+    diff_scope: str = "in_diff"
+    suggested_fix_code: str | None = None
+
+
+@dataclass
+class Pass2Verdict(_SerializableModel):
+    temp_id: str
+    verdict: str
+    severity: str
+    reason_code: str | None = None
+    rationale: str = ""
+    fp: str | None = None
+    finding_id: str | None = None
+
+
+@dataclass
+class TrackedFinding(_SerializableModel):
+    id: str
+    fp: str
+    file: str
+    start_line: int
+    end_line: int
+    severity: str
+    category: str
+    title: str
+    claim: str
+    diff_scope: str
+    status: str
+    round_introduced: int
+    suggested_fix: str = ""
+    suggested_fix_code: str | None = None
+    comment_url: str | None = None
+    dismissal_reason: str | None = None
+
+
+@dataclass
+class ReviewState(_SerializableModel):
+    round: int
+    last_reviewed_commit: str | None
+    summary_comment_id: str | None
+    outside_diff_comment_id: str | None
+    findings: list[TrackedFinding]
+    round_history: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
+class ScoreResult(_SerializableModel):
+    score: int
+    verdict: str
+    merge_allowed: bool
+    blocking_counts: dict[str, int]
+    advisory_count: int = 0
+
+
+@dataclass
+class AutoApproveDecision(_SerializableModel):
+    should_approve: bool
+    reasons: list[str]
+
+
+@dataclass
+class FeedbackRecord(_SerializableModel):
+    pr_id: str
+    finding_id: str
+    fp: str
+    severity: str
+    category: str
+    path_glob: str
+    pattern_slug: str
+    summary: str
+    outcome: str
+    thumbs_up: int = 0
+    thumbs_down: int = 0
+    human_rationale: str = ""
+
+
+@dataclass
+class MemoryPattern(_SerializableModel):
+    pattern_key: str
+    category: str
+    path_glob: str
+    pattern_slug: str
+    summary: str
+    status: str = "active"
+    shown: int = 0
+    adopted: int = 0
+    dismissed: int = 0
+    ignored: int = 0
+    thumbs_up: int = 0
+    thumbs_down: int = 0
+    sample_prs: list[str] = field(default_factory=list)
+    rationales: list[str] = field(default_factory=list)
+    has_p0: bool = False
+
+
+@dataclass
+class NoiseMemory(_SerializableModel):
+    patterns: dict[str, MemoryPattern] = field(default_factory=dict)
+    processed_findings: list[str] = field(default_factory=list)
+    false_positive_calibration: list[dict] = field(default_factory=list)
