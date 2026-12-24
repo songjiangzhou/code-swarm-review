@@ -283,6 +283,45 @@ def _render_folded_in_diff_section(
     return lines
 
 
+def _render_advisory_notes_section(
+    advisory_open: list[TrackedFinding],
+    *,
+    collapsed: bool,
+    include_in_diff_details: bool,
+) -> list[str]:
+    """Render non-blocking advisory notes, preserving claim/fix details for non-inline in_diff P2s."""
+    lines: list[str] = ["", "#### Advisory Notes", ""]
+    if collapsed:
+        lines.extend(
+            [
+                "<details>",
+                f"<summary>Non-blocking P2 advisory notes ({len(advisory_open)})</summary>",
+                "",
+            ]
+        )
+
+    has_in_diff_details = False
+    for finding in advisory_open:
+        lines.append(_render_finding_summary_line(finding))
+        if include_in_diff_details and finding.diff_scope.strip().lower() == "in_diff":
+            has_in_diff_details = True
+            if finding.claim and finding.claim.strip():
+                lines.append(f"  - {_neutralize_csr_tags(finding.claim.strip())}")
+            for block in _render_fix_blocks(finding, supports_suggestions=False):
+                lines.append("")
+                lines.append(block)
+                lines.append("")
+
+    if has_in_diff_details:
+        lines.append(
+            "_To dismiss an advisory note, reply with `dismiss <ID>: <reason>`._"
+        )
+
+    if collapsed:
+        lines.extend(["", "</details>"])
+    return lines
+
+
 def render_summary_markdown(
     pr_info: PRInfo,
     round_num: int,
@@ -342,9 +381,13 @@ def render_summary_markdown(
             sections.append("- Full diff and graph context checked.")
 
         if advisory_open:
-            sections.extend(["", "#### Advisory Notes", ""])
-            for finding in advisory_open:
-                sections.append(_render_finding_summary_line(finding))
+            sections.extend(
+                _render_advisory_notes_section(
+                    advisory_open,
+                    collapsed=False,
+                    include_in_diff_details=True,
+                )
+            )
     else:
         sections.extend(["", "#### Findings", ""])
         if blocking_open:
@@ -355,18 +398,12 @@ def render_summary_markdown(
 
         if advisory_open:
             sections.extend(
-                [
-                    "",
-                    "#### Advisory Notes",
-                    "",
-                    "<details>",
-                    f"<summary>Non-blocking P2 advisory notes ({len(advisory_open)})</summary>",
-                    "",
-                ]
+                _render_advisory_notes_section(
+                    advisory_open,
+                    collapsed=True,
+                    include_in_diff_details=capabilities.supports_inline_comments,
+                )
             )
-            for finding in advisory_open:
-                sections.append(_render_finding_summary_line(finding))
-            sections.extend(["", "</details>"])
 
         if not capabilities.supports_inline_comments:
             in_diff_open = [

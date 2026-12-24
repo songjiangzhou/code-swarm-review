@@ -322,6 +322,9 @@ class RendererTest(unittest.TestCase):
         self.assertIn("<summary>Non-blocking P2 advisory notes (1)</summary>", summary_md)
         self.assertLess(summary_md.index("F-002"), summary_md.index("#### Advisory Notes"))
         self.assertGreater(summary_md.index("F-005"), summary_md.index("#### Advisory Notes"))
+        # Non-inline in_diff P2 advisory note retains claim, fix code, and dismiss hint.
+        self.assertIn("````\ndoc =", summary_md)
+        self.assertIn("dismiss <ID>: <reason>", summary_md)
         summary_tags = parse_finding_tags(summary_md)
         self.assertEqual([t["id"] for t in summary_tags], ["F-005"])
 

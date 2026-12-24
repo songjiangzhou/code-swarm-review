@@ -277,6 +277,7 @@ def evaluate_auto_approve(
     strictness: int = 2,
 ) -> AutoApproveDecision:
     """Evaluate all security and policy guards before calling ``approve_pr``."""
+    level = _validate_strictness(strictness)
     reasons: list[str] = []
 
     if not config.enabled:
@@ -316,7 +317,7 @@ def evaluate_auto_approve(
         reasons.append(f"unresolved author-disputed P0 findings: {', '.join(disputed_ids)}")
 
     if open_findings:
-        recomputed = compute_score(open_findings, strictness=strictness)
+        recomputed = compute_score(open_findings, strictness=level)
         if recomputed.score != 5 or not recomputed.merge_allowed:
             if score_result.score == 5 and score_result.merge_allowed:
                 reasons.append(

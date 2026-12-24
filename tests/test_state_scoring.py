@@ -1404,6 +1404,69 @@ class TestScoringAndAutoApprove(unittest.TestCase):
         self.assertEqual(by_temp["S01-04"].reason_code, "implausible_edge_case")
         self.assertEqual([f.severity for f in updated], ["P0", "P1"])
 
+        # evaluate_auto_approve validates strictness even when open_findings is empty
+        with self.assertRaises(ValueError):
+            evaluate_auto_approve(
+                compute_score([]),
+                _make_pr(),
+                "sha_head",
+                ["src/app.py"],
+                "LOW",
+                AutoApproveConfig(),
+                SCMCapabilities(),
+                [],
+                strictness=4,
+            )
+
+    def test_sync_review_state_preserves_clean_title_for_single_summary_advisory_p2(self) -> None:
+        from core.renderer import render_summary_markdown
+
+        pr = _make_pr()
+        p2 = TrackedFinding(
+            id="F-001",
+            fp="fp_adv_0001",
+            file="src/app.py",
+            start_line=15,
+            end_line=17,
+            severity="P2",
+            category="validation",
+            title="Check edge input",
+            claim="Negative value is not rejected.",
+            diff_scope="in_diff",
+            status="open",
+            round_introduced=1,
+            suggested_fix="Clamp to zero.",
+        )
+        score = compute_score([p2], strictness=2)
+        self.assertEqual(score.score, 5)
+        summary_md = render_summary_markdown(
+            pr_info=pr,
+            round_num=1,
+            score_result=score,
+            open_findings=[p2],
+            resolved_count=0,
+            total_count=1,
+            pr_summary_text="Round 1 summary.",
+            checked_slices=["slice-01: src/app.py"],
+            mermaid_diagram=None,
+            capabilities=SCMCapabilities(supports_inline_comments=True),
+            strictness=2,
+        )
+        self.assertIn("Negative value is not rejected.", summary_md)
+        self.assertIn("Clamp to zero.", summary_md)
+        self.assertIn("dismiss <ID>: <reason>", summary_md)
+
+        synced = sync_review_state(
+            pr,
+            [PRComment(id="c-sum", author_login="csr-bot", body=summary_md)],
+            [],
+        )
+        self.assertEqual(len(synced.findings), 1)
+        self.assertEqual(synced.findings[0].id, "F-001")
+        self.assertEqual(synced.findings[0].status, "open")
+        self.assertNotIn("Confidence Score", synced.findings[0].title)
+        self.assertEqual(synced.findings[0].title, "validation (F-001)")
+
     def test_outside_diff_p0_p1_block_5_of_5_while_p2_is_advisory(self) -> None:
         p2_out = _make_finding("F-001", severity="P2", diff_scope="outside_diff")
         res_p2 = compute_score([p2_out])

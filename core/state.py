@@ -390,7 +390,11 @@ def sync_review_state(
 
     for comment in pr_comments:
         tags = parse_finding_tags(comment.body)
-        single = len(tags) == 1
+        is_container = (
+            parse_state_tag(comment.body) is not None
+            or has_outside_diff_tag(comment.body)
+        )
+        single = len(tags) == 1 and not is_container
         for tag in tags:
             _register_tag(tag, comment, thread=None, single_tag_in_comment=single)
 
