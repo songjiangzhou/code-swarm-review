@@ -476,6 +476,7 @@ class TestModelsAndConfig(unittest.TestCase):
             {"max_concurrency": -4},
             {"strictness": 0},
             {"strictness": -1},
+            {"strictness": 4},
         ]
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp)

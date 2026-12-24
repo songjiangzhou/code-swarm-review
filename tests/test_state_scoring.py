@@ -1311,6 +1311,99 @@ class TestDedupAndPass2(unittest.TestCase):
 
 
 class TestScoringAndAutoApprove(unittest.TestCase):
+    def test_pass2_strictness_3_suppresses_p2_and_p0_guard_overrides_implausible_edge_case(self) -> None:
+        p1_findings = [
+            Pass1Finding(
+                temp_id="S01-01",
+                slice_id="slice-01",
+                file="src/auth.py",
+                start_line=10,
+                end_line=12,
+                severity="P0",
+                category="security",
+                title="Auth bypass",
+                claim="Missing signature check.",
+                trigger_scenario="Forged header",
+                evidence_symbols=["verify"],
+                suggested_fix="Verify HMAC.",
+            ),
+            Pass1Finding(
+                temp_id="S01-02",
+                slice_id="slice-01",
+                file="src/app.py",
+                start_line=20,
+                end_line=22,
+                severity="P1",
+                category="logic",
+                title="Null deref",
+                claim="Crashes on None.",
+                trigger_scenario="Empty payload",
+                evidence_symbols=["handle"],
+                suggested_fix="Guard None.",
+            ),
+            Pass1Finding(
+                temp_id="S01-03",
+                slice_id="slice-01",
+                file="src/app.py",
+                start_line=40,
+                end_line=42,
+                severity="P2",
+                category="validation",
+                title="Minor edge case",
+                claim="Accepts negative zero.",
+                trigger_scenario="Malformed input",
+                evidence_symbols=["parse"],
+                suggested_fix="Reject negative.",
+            ),
+            Pass1Finding(
+                temp_id="S01-04",
+                slice_id="slice-01",
+                file="src/app.py",
+                start_line=60,
+                end_line=62,
+                severity="P1",
+                category="validation",
+                title="Float PR number from GitHub",
+                claim="GitHub might return 42.9.",
+                trigger_scenario="Broken API",
+                evidence_symbols=["parse_pr"],
+                suggested_fix="Reject float.",
+            ),
+        ]
+        verdicts = [
+            Pass2Verdict(temp_id="S01-01", verdict="REJECTED", severity="P0", reason_code="implausible_edge_case"),
+            Pass2Verdict(temp_id="S01-02", verdict="CONFIRMED", severity="P1"),
+            Pass2Verdict(temp_id="S01-03", verdict="CONFIRMED", severity="P2"),
+            Pass2Verdict(temp_id="S01-04", verdict="REJECTED", severity="P1", reason_code="implausible_edge_case"),
+        ]
+        updated, validated = apply_pass2_verdicts(
+            pass1_findings=p1_findings,
+            verdicts=verdicts,
+            prior_updates={},
+            prior_state=ReviewState(
+                round=0,
+                last_reviewed_commit=None,
+                summary_comment_id=None,
+                outside_diff_comment_id=None,
+                findings=[],
+            ),
+            incremental=False,
+            strictness=3,
+        )
+        by_temp = {v.temp_id: v for v in validated}
+        # P0 never-suppress guard overrides implausible_edge_case on P0
+        self.assertEqual(by_temp["S01-01"].verdict, "CONFIRMED")
+        self.assertEqual(by_temp["S01-01"].severity, "P0")
+        # P1 confirmed stays confirmed
+        self.assertEqual(by_temp["S01-02"].verdict, "CONFIRMED")
+        # P2 deterministically suppressed under strictness=3
+        self.assertEqual(by_temp["S01-03"].verdict, "REJECTED")
+        self.assertEqual(by_temp["S01-03"].reason_code, "below_strictness_threshold")
+        # Non-P0 implausible_edge_case stays rejected
+        self.assertEqual(by_temp["S01-04"].verdict, "REJECTED")
+        self.assertEqual(by_temp["S01-04"].reason_code, "implausible_edge_case")
+        self.assertEqual([f.severity for f in updated], ["P0", "P1"])
+
     def test_outside_diff_p0_p1_block_5_of_5_while_p2_is_advisory(self) -> None:
         p2_out = _make_finding("F-001", severity="P2", diff_scope="outside_diff")
         res_p2 = compute_score([p2_out])
@@ -1372,10 +1465,26 @@ class TestScoringAndAutoApprove(unittest.TestCase):
             3,
         )
 
-        # Tier 4: >= 1 blocking P2 (0 P0, 0 P1)
-        t4 = compute_score([_make_finding("F-1", severity="P2", diff_scope="in_diff")])
+        # Tier 4: >= 1 blocking P2 under strictness=1 (0 P0, 0 P1)
+        t4 = compute_score([_make_finding("F-1", severity="P2", diff_scope="in_diff")], strictness=1)
         self.assertEqual(t4.score, 4)
         self.assertFalse(t4.merge_allowed)
+
+        # Under balanced default strictness=2 (and critical-only strictness=3),
+        # in_diff P2 findings are advisory and do not block 5/5 merge readiness.
+        t5_balanced = compute_score([_make_finding("F-1", severity="P2", diff_scope="in_diff")], strictness=2)
+        self.assertEqual(t5_balanced.score, 5)
+        self.assertTrue(t5_balanced.merge_allowed)
+        self.assertEqual(t5_balanced.blocking_counts, {"P0": 0, "P1": 0, "P2": 0})
+        self.assertEqual(t5_balanced.advisory_count, 1)
+
+        t5_critical = compute_score([_make_finding("F-1", severity="P2", diff_scope="in_diff")], strictness=3)
+        self.assertEqual(t5_critical.score, 5)
+        self.assertTrue(t5_critical.merge_allowed)
+        self.assertEqual(t5_critical.advisory_count, 1)
+
+        with self.assertRaises(ValueError):
+            compute_score([], strictness=4)
 
         # Tier 5: 0 blocking unresolved findings (addressed/dismissed ignored)
         t5 = compute_score([
@@ -1506,11 +1615,19 @@ class TestScoringAndAutoApprove(unittest.TestCase):
             ).should_approve
         )
 
-        # Score below 5
-        score4 = compute_score([_make_finding("F-1", severity="P2")])
+        # Score below 5 (blocking P2 under strictness=1)
+        p2_in_diff = _make_finding("F-1", severity="P2", diff_scope="in_diff")
+        score4 = compute_score([p2_in_diff], strictness=1)
         self.assertFalse(
             evaluate_auto_approve(
-                score4, pr_open, "sha_a", ["src/app.py"], "LOW", cfg, SCMCapabilities(), []
+                score4, pr_open, "sha_a", ["src/app.py"], "LOW", cfg, SCMCapabilities(), [p2_in_diff], strictness=1
+            ).should_approve
+        )
+        # Under balanced strictness=2, an open P2 is advisory so 5/5 auto-approve passes
+        score5_with_p2 = compute_score([p2_in_diff], strictness=2)
+        self.assertTrue(
+            evaluate_auto_approve(
+                score5_with_p2, pr_open, "sha_a", ["src/app.py"], "LOW", cfg, SCMCapabilities(), [p2_in_diff], strictness=2
             ).should_approve
         )
 
