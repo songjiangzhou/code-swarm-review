@@ -1,0 +1,322 @@
+"""Deterministic finding fingerprints and HTML metadata comment codecs."""
+
+from __future__ import annotations
+
+import hashlib
+import posixpath
+import re
+import urllib.parse
+from typing import Any
+
+OUTSIDE_DIFF_TAG = "<!-- csr:outside-diff version=1 -->"
+
+_STATE_TAG_RE = re.compile(r"<!--\s*csr:state\s+(.*?)-->", re.DOTALL)
+_FINDING_TAG_RE = re.compile(r"<!--\s*csr:finding\s+(.*?)-->", re.DOTALL)
+_OUTSIDE_DIFF_TAG_RE = re.compile(r"<!--\s*csr:outside-diff(?:\s+[^>]*)?-->", re.DOTALL)
+_KV_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_-]*)=([^\s]*)")
+_DISMISS_CMD_RE = re.compile(
+    r"(?<![A-Za-z0-9_])dismiss[ \t]+(F-\d+)[ \t]*:[ \t]*([^\r\n]+)",
+    re.IGNORECASE,
+)
+_SCORE_RE = re.compile(r"^([0-5])(?:/5)?$")
+_LINES_RE = re.compile(r"^(\d+)-(\d+)$")
+
+
+def _normalize_file_path(path: str) -> str:
+    cleaned = path.strip().replace("\\", "/")
+    if not cleaned:
+        return ""
+    norm = posixpath.normpath(cleaned.lstrip("/"))
+    if norm == ".":
+        return ""
+    return norm
+
+
+def _normalize_symbol(symbol: str) -> str:
+    return re.sub(r"\s+", " ", symbol.strip()).lower()
+
+
+def _normalize_category(category: str) -> str:
+    norm = re.sub(r"[\s_]+", "-", category.strip().lower())
+    return re.sub(r"-+", "-", norm).strip("-")
+
+
+def slugify_claim(text: str, max_len: int = 48) -> str:
+    """Normalize a claim or title into a stable lowercase hyphenated slug."""
+    slug = re.sub(r"[^a-z0-9]+", "-", text.strip().lower()).strip("-")
+    if max_len > 0 and len(slug) > max_len:
+        slug = slug[:max_len].rstrip("-")
+    return slug
+
+
+def _validate_tag_token(name: str, value: str, *, allow_empty: bool = False) -> str:
+    cleaned = value.strip()
+    if not allow_empty and not cleaned:
+        raise ValueError(f"Tag field '{name}' cannot be empty")
+    if "-->" in cleaned or any(ch.isspace() for ch in cleaned):
+        raise ValueError(f"Tag field '{name}' contains invalid characters: {value!r}")
+    return cleaned
+
+
+def compute_finding_fp(file: str, symbol: str, category: str, claim_slug: str) -> str:
+    """Compute a stable 12-hex-char sha256 fingerprint for a finding."""
+    parts = (
+        _normalize_file_path(file),
+        _normalize_symbol(symbol),
+        _normalize_category(category),
+        slugify_claim(claim_slug, max_len=0),
+    )
+    payload = "\x1f".join(parts).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()[:12]
+
+
+def _encode_id_list(name: str, ids: list[str] | tuple[str, ...]) -> str:
+    cleaned_ids: list[str] = []
+    for fid in ids:
+        tok = _validate_tag_token(name, fid)
+        if "," in tok:
+            raise ValueError(f"Finding ID cannot contain comma: {fid!r}")
+        cleaned_ids.append(tok)
+    return ",".join(cleaned_ids) if cleaned_ids else "none"
+
+
+def _parse_id_list(raw: str) -> list[str]:
+    stripped = raw.strip()
+    if not stripped or stripped.lower() == "none":
+        return []
+    return [item.strip() for item in stripped.split(",") if item.strip()]
+
+
+def encode_state_tag(
+    round_num: int,
+    commit: str,
+    score: int | str,
+    open_ids: list[str] | tuple[str, ...],
+    *,
+    dismissed_ids: list[str] | tuple[str, ...] | None = None,
+    addressed_ids: list[str] | tuple[str, ...] | None = None,
+    history: dict[int | str, str] | None = None,
+) -> str:
+    """Encode PR review convergence state as an HTML comment tag."""
+    if isinstance(round_num, bool) or not isinstance(round_num, int) or round_num < 0:
+        raise ValueError(f"Invalid round_num: {round_num!r}")
+    commit_tok = _validate_tag_token("commit", commit)
+
+    if isinstance(score, int) and not isinstance(score, bool):
+        if not (0 <= score <= 5):
+            raise ValueError(f"Score out of range 0..5: {score!r}")
+        score_tok = f"{score}/5"
+    else:
+        raw_score = _validate_tag_token("score", str(score))
+        match = _SCORE_RE.match(raw_score)
+        if not match:
+            raise ValueError(f"Invalid score token: {score!r}")
+        score_tok = f"{match.group(1)}/5"
+
+    parts = [
+        "csr:state version=1",
+        f"round={round_num}",
+        f"commit={commit_tok}",
+        f"score={score_tok}",
+        f"open={_encode_id_list('open_ids[]', open_ids)}",
+    ]
+    if dismissed_ids is not None:
+        parts.append(f"dismissed={_encode_id_list('dismissed_ids[]', dismissed_ids)}")
+    if addressed_ids is not None:
+        parts.append(f"addressed={_encode_id_list('addressed_ids[]', addressed_ids)}")
+    if history:
+        items: list[tuple[int, str]] = []
+        for raw_rnd, raw_sha in history.items():
+            if isinstance(raw_rnd, bool):
+                raise ValueError(f"Invalid history round: {raw_rnd!r}")
+            try:
+                rnd_int = int(raw_rnd)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"Invalid history round: {raw_rnd!r}") from exc
+            if rnd_int < 0:
+                raise ValueError(f"Invalid history round: {raw_rnd!r}")
+            sha_tok = _validate_tag_token(f"history[{rnd_int}]", raw_sha)
+            if "," in sha_tok or ":" in sha_tok:
+                raise ValueError(f"Invalid characters in history commit SHA: {raw_sha!r}")
+            items.append((rnd_int, sha_tok))
+        items.sort(key=lambda pair: pair[0])
+        parts.append(f"history={','.join(f'{r}:{s}' for r, s in items)}")
+
+    return f"<!-- {' '.join(parts)} -->"
+
+
+def parse_state_tag(body: str) -> dict[str, Any] | None:
+    """Parse the last valid ``<!-- csr:state ... -->`` tag from a comment body."""
+    if not body:
+        return None
+    parsed: dict[str, Any] | None = None
+    for match in _STATE_TAG_RE.finditer(body):
+        kv = dict(_KV_RE.findall(match.group(1)))
+        if "round" not in kv or "commit" not in kv or "score" not in kv:
+            continue
+        try:
+            round_num = int(kv["round"])
+            version = int(kv.get("version", "1"))
+        except ValueError:
+            continue
+        commit = kv["commit"].strip()
+        if not commit:
+            continue
+        score_match = _SCORE_RE.match(kv["score"].strip())
+        if not score_match:
+            continue
+        parsed = {
+            "version": version,
+            "round": round_num,
+            "commit": commit,
+            "score": int(score_match.group(1)),
+            "open_ids": _parse_id_list(kv.get("open", "")),
+        }
+        if "dismissed" in kv:
+            parsed["dismissed_ids"] = _parse_id_list(kv["dismissed"])
+        if "addressed" in kv:
+            parsed["addressed_ids"] = _parse_id_list(kv["addressed"])
+        if "history" in kv:
+            history: dict[int, str] = {}
+            for entry in kv["history"].split(","):
+                cleaned = entry.strip()
+                if not cleaned or ":" not in cleaned:
+                    continue
+                rnd_str, sha_str = cleaned.split(":", 1)
+                sha_clean = sha_str.strip()
+                if not sha_clean:
+                    continue
+                try:
+                    rnd_int = int(rnd_str.strip())
+                except ValueError:
+                    continue
+                if rnd_int >= 0:
+                    history[rnd_int] = sha_clean
+            if history:
+                parsed["history"] = dict(sorted(history.items()))
+    return parsed
+
+
+def encode_finding_tag(
+    finding_id: str,
+    fp: str,
+    severity: str,
+    category: str,
+    scope: str,
+    round_num: int,
+    *,
+    commit: str | None = None,
+    file_path: str | None = None,
+    start_line: int | None = None,
+    end_line: int | None = None,
+) -> str:
+    """Encode a finding's identity metadata as an HTML comment tag."""
+    if isinstance(round_num, bool) or not isinstance(round_num, int) or round_num < 0:
+        raise ValueError(f"Invalid round_num: {round_num!r}")
+    fid_tok = _validate_tag_token("finding_id", finding_id)
+    fp_tok = _validate_tag_token("fp", fp)
+    sev_tok = _validate_tag_token("severity", severity).upper()
+    cat_tok = _validate_tag_token("category", category)
+    scope_tok = _validate_tag_token("scope", scope)
+    parts = [
+        "csr:finding version=1",
+        f"id={fid_tok}",
+        f"fp={fp_tok}",
+        f"severity={sev_tok}",
+        f"category={cat_tok}",
+        f"scope={scope_tok}",
+        f"round={round_num}",
+    ]
+    if commit is not None and commit.strip():
+        parts.append(f"commit={_validate_tag_token('commit', commit)}")
+    if file_path is not None:
+        norm_path = _normalize_file_path(file_path)
+        if norm_path:
+            parts.append(f"file={urllib.parse.quote(norm_path, safe='/._-')}")
+    if start_line is not None or end_line is not None:
+        s_val = 0 if start_line is None else start_line
+        e_val = s_val if end_line is None else end_line
+        if isinstance(s_val, bool) or not isinstance(s_val, int) or s_val < 0:
+            raise ValueError(f"Invalid start_line: {start_line!r}")
+        if isinstance(e_val, bool) or not isinstance(e_val, int) or e_val < 0:
+            raise ValueError(f"Invalid end_line: {end_line!r}")
+        if s_val > 0 or e_val > 0:
+            if s_val == 0:
+                s_val = e_val
+            if e_val < s_val:
+                e_val = s_val
+            parts.append(f"lines={s_val}-{e_val}")
+    return f"<!-- {' '.join(parts)} -->"
+
+
+def parse_finding_tags(body: str) -> list[dict[str, Any]]:
+    """Extract all valid ``<!-- csr:finding ... -->`` tags from a comment body."""
+    if not body:
+        return []
+    results: list[dict[str, Any]] = []
+    for match in _FINDING_TAG_RE.finditer(body):
+        kv = dict(_KV_RE.findall(match.group(1)))
+        finding_id = kv.get("id", "").strip()
+        fp = kv.get("fp", "").strip()
+        if not finding_id or not fp:
+            continue
+        try:
+            version = int(kv.get("version", "1"))
+        except ValueError:
+            version = 1
+        try:
+            round_num = int(kv.get("round", "1"))
+        except ValueError:
+            round_num = 1
+        entry: dict[str, Any] = {
+            "version": version,
+            "id": finding_id,
+            "fp": fp,
+            "severity": kv.get("severity", "P2").strip().upper() or "P2",
+            "category": kv.get("category", "general").strip() or "general",
+            "scope": kv.get("scope", "in_diff").strip() or "in_diff",
+            "round": round_num,
+        }
+        commit_val = kv.get("commit", "").strip()
+        if commit_val:
+            entry["commit"] = commit_val
+        file_val = kv.get("file", "").strip()
+        if file_val:
+            entry["file"] = urllib.parse.unquote(file_val)
+        lines_val = kv.get("lines", "").strip()
+        if lines_val:
+            lines_match = _LINES_RE.fullmatch(lines_val)
+            if lines_match:
+                entry["start_line"] = int(lines_match.group(1))
+                entry["end_line"] = int(lines_match.group(2))
+        results.append(entry)
+    return results
+
+
+def has_outside_diff_tag(body: str) -> bool:
+    """Return True if ``body`` carries the ``<!-- csr:outside-diff ... -->`` marker."""
+    return bool(body and _OUTSIDE_DIFF_TAG_RE.search(body))
+
+
+def is_csr_metadata_comment(body: str) -> bool:
+    """Return True if ``body`` contains any CSR state, finding, or outside-diff tag."""
+    if not body:
+        return False
+    return bool(
+        _STATE_TAG_RE.search(body)
+        or _FINDING_TAG_RE.search(body)
+        or _OUTSIDE_DIFF_TAG_RE.search(body)
+    )
+
+
+def parse_dismiss_commands(body: str) -> list[tuple[str, str]]:
+    """Parse ``dismiss <ID>: <reason>`` commands from comment text."""
+    if not body:
+        return []
+    commands: list[tuple[str, str]] = []
+    for match in _DISMISS_CMD_RE.finditer(body):
+        finding_id = match.group(1).upper()
+        reason = match.group(2).strip()
+        if reason:
+            commands.append((finding_id, reason))
+    return commands
