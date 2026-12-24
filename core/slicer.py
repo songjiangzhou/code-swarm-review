@@ -456,7 +456,7 @@ def _compile_path_glob(pattern: str) -> re.Pattern[str]:
     i = 0
     n = len(pattern)
     while i < n:
-        if pattern.startswith("**/", i):
+        if pattern.startswith("**/", i) and (i == 0 or pattern[i - 1] == "/"):
             parts.append("(?:.+/)?")
             i += 3
         elif pattern.startswith("/**", i) and i + 3 == n:

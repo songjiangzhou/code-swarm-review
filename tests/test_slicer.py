@@ -743,6 +743,39 @@ class TestBuildSlices(unittest.TestCase):
         kept = {f for s in manifest.slices for f in s.files}
         self.assertEqual(kept, {"src/x/y.py", "src/xay.py", "src/keep.py"})
 
+    def test_double_star_slash_requires_path_segment_boundary(self):
+        diff = "".join(
+            [
+                _make_edit_diff("ab.py", added=5),
+                _make_edit_diff("a/file.py", added=5),
+                _make_edit_diff("alpha/nested/file.py", added=5),
+                _make_edit_diff("b.py", added=5),
+                _make_edit_diff("sub/b.py", added=5),
+                _make_edit_diff("src/c.py", added=5),
+                _make_edit_diff("src/deep/c.py", added=5),
+                _make_edit_diff("keep.py", added=5),
+            ]
+        )
+        manifest = build_slices(
+            diff,
+            [],
+            None,
+            ["a**/", "**/b.py", "src/**/c.py"],
+        )
+        self.assertEqual(
+            set(manifest.ignored_files),
+            {
+                "a/file.py",
+                "alpha/nested/file.py",
+                "b.py",
+                "sub/b.py",
+                "src/c.py",
+                "src/deep/c.py",
+            },
+        )
+        kept = {f for s in manifest.slices for f in s.files}
+        self.assertEqual(kept, {"ab.py", "keep.py"})
+
     def test_path_normalization_collapses_redundant_slashes_and_deduplicates_typechange(self):
         diff = "".join(
             [
