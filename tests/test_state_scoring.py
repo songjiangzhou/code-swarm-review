@@ -1591,13 +1591,36 @@ class TestScoringAndAutoApprove(unittest.TestCase):
             ).should_approve
         )
 
-        # Regex-tricky bracket patterns must not raise re.error or FutureWarning
+        # Regex-tricky bracket patterns must not raise re.error or FutureWarning,
+        # and positive ranges like [.-0] must not match '/' across directory boundaries
         cfg_tricky_brackets = AutoApproveConfig(
-            enabled=True, exclude_paths=["src/[a--z]/x.py", "src/[z-a]/y.py"]
+            enabled=True,
+            exclude_paths=[
+                "src/[a--z]/x.py",
+                "src/[z-a]/y.py",
+                "dir/[[]a",
+                "src/[--0]b.py",
+                "src/a[.-0]b.py",
+            ],
         )
         self.assertTrue(
             evaluate_auto_approve(
                 score5, pr_open, "sha_a", ["src/app.py"], "LOW", cfg_tricky_brackets, SCMCapabilities(), []
+            ).should_approve
+        )
+        self.assertFalse(
+            evaluate_auto_approve(
+                score5, pr_open, "sha_a", ["dir/[a"], "LOW", cfg_tricky_brackets, SCMCapabilities(), []
+            ).should_approve
+        )
+        self.assertTrue(
+            evaluate_auto_approve(
+                score5, pr_open, "sha_a", ["src/a/b.py"], "LOW", cfg_tricky_brackets, SCMCapabilities(), []
+            ).should_approve
+        )
+        self.assertFalse(
+            evaluate_auto_approve(
+                score5, pr_open, "sha_a", ["src/a.b.py"], "LOW", cfg_tricky_brackets, SCMCapabilities(), []
             ).should_approve
         )
 

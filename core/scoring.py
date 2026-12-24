@@ -47,7 +47,7 @@ _CRITICAL_P0_CATEGORIES: frozenset[str] = frozenset(
     }
 )
 _GLOB_META_RE = re.compile(r"[*?[]")
-_NESTED_SET_OP_RE = re.compile(r"(--|&&|~~|\|\|)")
+_CLASS_ESCAPE_CHARS: frozenset[str] = frozenset("\\[]-^&~|")
 _NEVER_MATCH_RE = re.compile(r"(?!)")
 
 
@@ -138,6 +138,36 @@ def _normalize_posix_path(path: str) -> str:
     return "" if norm == "." else norm
 
 
+def _escape_class_char(ch: str) -> str:
+    return f"\\{ch}" if ch in _CLASS_ESCAPE_CHARS else ch
+
+
+def _translate_glob_bracket(stuff: str) -> str:
+    """Translate a POSIX glob ``[...]`` body into a ``/``-safe, warning-free regex fragment."""
+    negated = stuff.startswith("!")
+    body = stuff[1:] if negated else stuff
+    tokens: list[str] = []
+    idx = 0
+    length = len(body)
+    while idx < length:
+        if idx + 2 < length and body[idx + 1] == "-":
+            lo_ch = body[idx]
+            hi_ch = body[idx + 2]
+            if ord(lo_ch) <= ord(hi_ch):
+                tokens.append(f"{_escape_class_char(lo_ch)}-{_escape_class_char(hi_ch)}")
+            idx += 3
+        else:
+            tokens.append(_escape_class_char(body[idx]))
+            idx += 1
+
+    if not tokens:
+        return "[^/]" if negated else "(?!)"
+    joined = "".join(tokens)
+    if negated:
+        return f"[^/{joined}]"
+    return f"(?!/)[{joined}]"
+
+
 @lru_cache(maxsize=256)
 def _compile_path_glob(pattern: str, dir_only: bool = False) -> re.Pattern[str]:
     parts: list[str] = ["\\A"]
@@ -161,7 +191,7 @@ def _compile_path_glob(pattern: str, dir_only: bool = False) -> re.Pattern[str]:
             i += 1
         elif pattern[i] == "[":
             j = i + 1
-            if j < n and pattern[j] in ("!", "^"):
+            if j < n and pattern[j] == "!":
                 j += 1
             if j < n and pattern[j] == "]":
                 j += 1
@@ -171,13 +201,7 @@ def _compile_path_glob(pattern: str, dir_only: bool = False) -> re.Pattern[str]:
                 parts.append(re.escape("["))
                 i += 1
             else:
-                stuff = pattern[i + 1 : j].replace("\\", "\\\\")
-                stuff = _NESTED_SET_OP_RE.sub(lambda m: "\\" + m.group(0)[0] + m.group(0)[1], stuff)
-                if stuff.startswith("!"):
-                    stuff = "^/" + stuff[1:]
-                elif stuff.startswith("^"):
-                    stuff = "\\" + stuff
-                parts.append(f"[{stuff}]")
+                parts.append(_translate_glob_bracket(pattern[i + 1 : j]))
                 i = j + 1
         else:
             parts.append(re.escape(pattern[i]))
