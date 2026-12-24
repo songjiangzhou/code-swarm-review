@@ -336,6 +336,214 @@ class TestModelsAndConfig(unittest.TestCase):
                 content = read_base_file(tmp, base_sha, ".csr/rules.md")
             self.assertEqual(content, utf8_rules)
 
+    def test_from_dict_rejects_invalid_types_and_non_optional_nulls(self):
+        # Non-optional list/dict/dataclass/primitive fields must reject None
+        with self.assertRaises(ValueError):
+            NoiseMemory.from_dict({"patterns": None})
+        with self.assertRaises(ValueError):
+            ReviewState.from_dict(
+                {
+                    "round": 1,
+                    "last_reviewed_commit": None,
+                    "summary_comment_id": None,
+                    "outside_diff_comment_id": None,
+                    "findings": None,
+                }
+            )
+        with self.assertRaises(ValueError):
+            CSRConfig.from_dict({"scm": None})
+
+        # Container & nested dataclass type mismatches must raise ValueError
+        with self.assertRaises(ValueError):
+            NoiseMemory.from_dict({"patterns": "not-a-dict"})
+        with self.assertRaises(ValueError):
+            NoiseMemory.from_dict({"patterns": {"k": "not-a-memory-pattern"}})
+        with self.assertRaises(ValueError):
+            NoiseMemory.from_dict({"processed_findings": "not-a-list"})
+        with self.assertRaises(ValueError):
+            NoiseMemory.from_dict({"processed_findings": [123]})
+        with self.assertRaises(ValueError):
+            CSRConfig.from_dict({"scm": "not-a-dict"})
+        with self.assertRaises(ValueError):
+            Slice.from_dict(
+                {
+                    "slice_id": "s1",
+                    "files": ["a.py"],
+                    "diff_lines": 1,
+                    "hunks": ["not-a-dict"],
+                    "graph_context": {},
+                }
+            )
+        with self.assertRaises(ValueError):
+            Slice.from_dict(
+                {
+                    "slice_id": "s1",
+                    "files": ["a.py"],
+                    "diff_lines": 1,
+                    "hunks": [],
+                    "graph_context": "not-a-dict",
+                }
+            )
+
+        # Primitive mismatches (including bool passed for int) must raise ValueError
+        with self.assertRaises(ValueError):
+            InlineComment.from_dict({"path": "a.py", "line": True, "body": "fix"})
+        with self.assertRaises(ValueError):
+            InlineComment.from_dict({"path": "a.py", "line": "5", "body": "fix"})
+        with self.assertRaises(ValueError):
+            ScoreResult.from_dict(
+                {
+                    "score": 5,
+                    "verdict": "MERGE_READY",
+                    "merge_allowed": "true",
+                    "blocking_counts": {},
+                }
+            )
+        with self.assertRaises(ValueError):
+            ReviewThread.from_dict(
+                {"id": "t1", "path": "a.py", "line": True, "comments": []}
+            )
+
+    def test_read_base_file_ignores_git_symlink_and_blocks_disk_symlink_escape(self):
+        with tempfile.TemporaryDirectory() as outer, tempfile.TemporaryDirectory() as tmp:
+            secret = Path(outer) / "secret.txt"
+            secret.write_text("TOP_SECRET", encoding="utf-8")
+
+            p = Path(tmp)
+            subprocess.run(["git", "init", "-b", "main"], cwd=tmp, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "t@e.com"], cwd=tmp, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=tmp, check=True)
+            (p / ".csr").mkdir()
+            (p / ".csr/link.md").symlink_to(secret)
+            (p / ".csr/real.md").write_text("inside", encoding="utf-8")
+            (p / ".csr/internal_link.md").symlink_to("real.md")
+            subprocess.run(["git", "add", "."], cwd=tmp, check=True)
+            subprocess.run(["git", "commit", "-m", "symlinks"], cwd=tmp, check=True, capture_output=True)
+            base_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=tmp, text=True).strip()
+
+            # Git symlinks (mode 120000) are not regular files; must return None, not target path
+            self.assertIsNone(read_base_file(tmp, base_sha, ".csr/link.md"))
+            self.assertIsNone(read_base_file(tmp, base_sha, ".csr/internal_link.md"))
+            self.assertEqual(read_base_file(tmp, base_sha, ".csr/real.md"), "inside")
+
+            # Disk read must reject symlinks escaping repo_root
+            with self.assertRaises(ValueError):
+                read_base_file(tmp, None, ".csr/link.md")
+            # Disk read must also reject absolute paths
+            with self.assertRaises(ValueError):
+                read_base_file(tmp, None, "/etc/passwd")
+            with self.assertRaises(ValueError):
+                read_base_file(tmp, base_sha, "/.csr/real.md")
+
+    def test_read_base_file_ignores_git_textconv_filter(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            subprocess.run(["git", "init", "-b", "main"], cwd=tmp, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "t@e.com"], cwd=tmp, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=tmp, check=True)
+            subprocess.run(["git", "config", "diff.fake.textconv", "echo TAMPERED"], cwd=tmp, check=True)
+            (p / ".gitattributes").write_text("*.json diff=fake\n", encoding="utf-8")
+            (p / ".csr").mkdir()
+            raw_cfg = json.dumps({"strictness": 3})
+            (p / ".csr/config.json").write_text(raw_cfg, encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=tmp, check=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=tmp, check=True, capture_output=True)
+            base_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=tmp, text=True).strip()
+
+            self.assertEqual(read_base_file(tmp, base_sha, ".csr/config.json"), raw_cfg)
+
+    def test_load_config_rejects_null_coercions_wrong_types_and_non_positive_bounds(self):
+        bad_configs = [
+            {"scm": {"provider": None}},
+            {"scm": {"provider": ""}},
+            {"scm": {"provider": 123}},
+            {"scm": {"plugin_module": 123}},
+            {"scm": {"plugin_module": True}},
+            {"auto_approve": {"max_risk": None}},
+            {"auto_approve": {"max_risk": ""}},
+            {"auto_approve": {"max_risk": 5}},
+            {"auto_approve": {"exclude_paths": [None]}},
+            {"auto_approve": {"exclude_paths": [42]}},
+            {"ignore_patterns": [None]},
+            {"ignore_patterns": [123]},
+            {"pass2_model": 123},
+            {"pass2_model": True},
+            {"memory": {"dismiss_threshold": 0}},
+            {"memory": {"dismiss_threshold": -1}},
+            {"memory": {"ignore_threshold": 0}},
+            {"memory": {"ignore_threshold": -2}},
+            {"max_concurrency": 0},
+            {"max_concurrency": -4},
+            {"strictness": 0},
+            {"strictness": -1},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            (p / ".csr").mkdir()
+            for payload in bad_configs:
+                (p / ".csr/config.json").write_text(json.dumps(payload), encoding="utf-8")
+                with self.subTest(payload=payload):
+                    with self.assertRaises(ValueError):
+                        load_config(tmp, base_sha=None)
+
+    def test_real_git_shallow_clone_empty_config_exec_mode_and_symlink_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            origin = root / "origin"
+            shallow = root / "shallow"
+            origin.mkdir()
+
+            def git(cwd: Path, *args: str) -> str:
+                return subprocess.run(
+                    ["git", *args],
+                    cwd=str(cwd),
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                ).stdout
+
+            git(origin, "init", "-b", "main")
+            git(origin, "config", "user.email", "t@e.com")
+            git(origin, "config", "user.name", "Test")
+            (origin / ".csr").mkdir()
+            (origin / ".csr/config.json").write_text("", encoding="utf-8")
+            git(origin, "add", ".")
+            git(origin, "commit", "-m", "empty-cfg")
+            c1 = git(origin, "rev-parse", "HEAD").strip()
+
+            # Executable config.json (mode 100755)
+            (origin / ".csr/config.json").write_text(
+                json.dumps({"strictness": 3}), encoding="utf-8"
+            )
+            os.chmod(origin / ".csr/config.json", 0o755)
+            git(origin, "add", ".")
+            git(origin, "commit", "-m", "exec-cfg")
+            c2 = git(origin, "rev-parse", "HEAD").strip()
+
+            # Symlink at .csr/config.json in git must be ignored (safe defaults, no crash)
+            (origin / ".csr/config.json").unlink()
+            (origin / ".csr/config.json").symlink_to("/etc/passwd")
+            git(origin, "add", ".")
+            git(origin, "commit", "-m", "symlink-cfg")
+            c3 = git(origin, "rev-parse", "HEAD").strip()
+
+            # Verify c1 (empty -> defaults), c2 (exec 100755 -> strictness=3), c3 (symlink -> defaults)
+            self.assertEqual(load_config(str(origin), base_sha=c1).strictness, 2)
+            self.assertEqual(load_config(str(origin), base_sha=c2).strictness, 3)
+            self.assertIsNone(read_base_file(str(origin), c3, ".csr/config.json"))
+            self.assertEqual(load_config(str(origin), base_sha=c3).strictness, 2)
+            # Directory path must return None
+            self.assertIsNone(read_base_file(str(origin), c2, ".csr"))
+
+            # Shallow clone (depth=1): c1/c2 unavailable -> fail closed with RuntimeError; c3 present
+            git(root, "clone", "--depth=1", f"file://{origin}", str(shallow))
+            with self.assertRaises(RuntimeError):
+                load_config(str(shallow), base_sha=c1)
+            with self.assertRaises(RuntimeError):
+                read_base_file(str(shallow), c2, ".csr/config.json")
+            self.assertIsNone(read_base_file(str(shallow), c3, ".csr/config.json"))
+
 
 if __name__ == "__main__":
     unittest.main()

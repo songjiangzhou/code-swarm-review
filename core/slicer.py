@@ -55,12 +55,24 @@ class _AnnotatedLine:
 
 def _normalize_path(path: str) -> str:
     """Normalize a repository-relative POSIX path without altering interior spaces."""
-    norm = path.lstrip("/")
-    while norm.startswith("./"):
-        norm = norm[2:]
-    if norm == ".":
+    trailing_slash = path.endswith("/")
+    parts = [segment for segment in path.split("/") if segment and segment != "."]
+    if not parts:
         return ""
+    norm = "/".join(parts)
+    if trailing_slash:
+        norm += "/"
     return norm
+
+
+def _split_diff_lines(diff_text: str) -> list[str]:
+    """Split diff text strictly on LF/CRLF, preserving Unicode/control separators inside lines."""
+    if not diff_text:
+        return []
+    lines = diff_text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return [line[:-1] if line.endswith("\r") else line for line in lines]
 
 
 def _unquote_git_path(raw: str) -> str:
@@ -126,11 +138,22 @@ def _parse_diff_git_header(line: str) -> tuple[str, str]:
     rest = line[len("diff --git ") :]
     if rest.startswith('"'):
         tok1, pos = _read_git_token(rest, 0)
-        tok2, _ = _read_git_token(rest, pos)
+        rem = rest[pos:].lstrip(" ")
+        tok2 = _unquote_git_path(rem)
         return (
             _normalize_path(_strip_diff_prefix(tok1, "a/")),
             _normalize_path(_strip_diff_prefix(tok2, "b/")),
         )
+
+    if rest.endswith('"'):
+        sep = rest.find(' "')
+        if sep != -1:
+            tok1 = rest[:sep]
+            tok2 = _unquote_git_path(rest[sep + 1 :])
+            return (
+                _normalize_path(_strip_diff_prefix(tok1, "a/")),
+                _normalize_path(_strip_diff_prefix(tok2, "b/")),
+            )
 
     match = _EQUAL_DIFF_PATHS_RE.match(rest)
     if match:
@@ -146,7 +169,8 @@ def _parse_diff_git_header(line: str) -> tuple[str, str]:
             )
 
     tok1, pos = _read_git_token(rest, 0)
-    tok2, _ = _read_git_token(rest, pos)
+    rem = rest[pos:].lstrip(" ")
+    tok2 = _unquote_git_path(rem) if rem else ""
     return (
         _normalize_path(_strip_diff_prefix(tok1, "a/")),
         _normalize_path(_strip_diff_prefix(tok2, "b/")),
@@ -249,7 +273,7 @@ def parse_unified_diff(diff_text: str) -> list[FileDiff]:
         saw_plus_header = False
         hunks = []
 
-    for line in diff_text.splitlines():
+    for line in _split_diff_lines(diff_text):
         # While inside a hunk whose declared line counts are not yet exhausted,
         # treat +/-/space lines strictly as hunk body (never as file headers).
         if hunk_meta is not None and (old_remaining > 0 or new_remaining > 0):
@@ -337,6 +361,14 @@ def parse_unified_diff(diff_text: str) -> list[FileDiff]:
             current_path = rename_to
             continue
 
+        if line.startswith("copy from "):
+            current_old_path = _normalize_path(_unquote_git_path(line[len("copy from ") :]))
+            continue
+
+        if line.startswith("copy to "):
+            current_path = _normalize_path(_unquote_git_path(line[len("copy to ") :]))
+            continue
+
         if line == "GIT binary patch" or _BINARY_FILES_RE.match(line):
             is_binary = True
             finalize_hunk()
@@ -366,6 +398,57 @@ def parse_unified_diff(diff_text: str) -> list[FileDiff]:
     return results
 
 
+def _escape_char_class_chunk(chunk: str) -> str:
+    """Escape characters inside a regex character class so Python re never warns or misparses."""
+    out: list[str] = []
+    for ch in chunk:
+        if ch in "\\[]-&~|^":
+            out.append("\\" + ch)
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _translate_glob_bracket(stuff: str) -> str:
+    """Translate a POSIX glob bracket expression body into a path-safe regex fragment."""
+    negated = stuff.startswith("!")
+    body = stuff[1:] if negated else stuff
+    if not body:
+        return "[^/]" if negated else "(?!)"
+
+    if "-" not in body:
+        escaped = _escape_char_class_chunk(body)
+    else:
+        chunks: list[str] = []
+        i = 0
+        end = len(body)
+        k = 1
+        while True:
+            k = body.find("-", k, end)
+            if k < 0:
+                break
+            chunks.append(body[i:k])
+            i = k + 1
+            k = k + 3
+        tail = body[i:end]
+        if tail:
+            chunks.append(tail)
+        else:
+            chunks[-1] += "-"
+        # Drop reversed/empty ranges (e.g. z-a) just like POSIX fnmatch.
+        for idx in range(len(chunks) - 1, 0, -1):
+            if chunks[idx - 1][-1] > chunks[idx][0]:
+                chunks[idx - 1] = chunks[idx - 1][:-1] + chunks[idx][1:]
+                del chunks[idx]
+        escaped = "-".join(_escape_char_class_chunk(c) for c in chunks)
+
+    if not escaped:
+        return "[^/]" if negated else "(?!)"
+    if negated:
+        return f"[^/{escaped}]"
+    return f"(?!/)[{escaped}]"
+
+
 @lru_cache(maxsize=256)
 def _compile_path_glob(pattern: str) -> re.Pattern[str]:
     """Translate a POSIX glob containing ``/`` into an anchored regex."""
@@ -390,7 +473,7 @@ def _compile_path_glob(pattern: str) -> re.Pattern[str]:
             i += 1
         elif pattern[i] == "[":
             j = i + 1
-            if j < n and pattern[j] in ("!", "^"):
+            if j < n and pattern[j] == "!":
                 j += 1
             if j < n and pattern[j] == "]":
                 j += 1
@@ -400,12 +483,7 @@ def _compile_path_glob(pattern: str) -> re.Pattern[str]:
                 parts.append(re.escape("["))
                 i += 1
             else:
-                stuff = pattern[i + 1 : j].replace("\\", "\\\\")
-                if stuff.startswith("!"):
-                    stuff = "^" + stuff[1:]
-                elif stuff.startswith("^"):
-                    stuff = "\\" + stuff
-                parts.append(f"[{stuff}]")
+                parts.append(_translate_glob_bracket(pattern[i + 1 : j]))
                 i = j + 1
         else:
             parts.append(re.escape(pattern[i]))
@@ -417,12 +495,14 @@ def _compile_path_glob(pattern: str) -> re.Pattern[str]:
 def _matches_ignore_pattern(path: str, pattern: str) -> bool:
     """Return True if ``path`` matches POSIX glob ``pattern``."""
     norm_path = _normalize_path(path)
-    norm_pat = _normalize_path(pattern.strip())
+    raw_pat = pattern.strip()
+    root_anchored = raw_pat.startswith("/") or raw_pat.startswith("./")
+    norm_pat = _normalize_path(raw_pat)
     if not norm_pat:
         return False
     if norm_pat.endswith("/"):
         norm_pat = f"{norm_pat}**"
-    if "/" not in norm_pat:
+    if "/" not in norm_pat and not root_anchored:
         return fnmatch.fnmatchcase(PurePosixPath(norm_path).name, norm_pat)
     return _compile_path_glob(norm_pat).match(norm_path) is not None
 
@@ -1032,23 +1112,29 @@ def build_slices(
     ``1 <= slice.diff_lines <= max_lines`` (default ``max_lines=499``, strictly
     under 500 diff lines).
     """
-    if max_files < 1:
-        raise ValueError(f"max_files must be >= 1, got {max_files}")
-    if max_lines < 1:
-        raise ValueError(f"max_lines must be >= 1, got {max_lines}")
+    if isinstance(max_files, bool) or not isinstance(max_files, int) or max_files < 1:
+        raise ValueError(f"max_files must be an int >= 1, got {max_files!r}")
+    if isinstance(max_lines, bool) or not isinstance(max_lines, int) or max_lines < 1:
+        raise ValueError(f"max_lines must be an int >= 1, got {max_lines!r}")
 
     file_diffs = parse_unified_diff(diff_text)
     binary_files: list[str] = []
+    binary_seen: set[str] = set()
     ignored_files: list[str] = []
+    ignored_seen: set[str] = set()
     warnings: list[str] = []
     units: list[_DiffUnit] = []
 
     for fdiff in file_diffs:
         if fdiff.is_binary:
-            binary_files.append(fdiff.path)
+            if fdiff.path not in binary_seen:
+                binary_seen.add(fdiff.path)
+                binary_files.append(fdiff.path)
             continue
         if _is_ignored(fdiff.path, ignore_patterns):
-            ignored_files.append(fdiff.path)
+            if fdiff.path not in ignored_seen:
+                ignored_seen.add(fdiff.path)
+                ignored_files.append(fdiff.path)
             continue
         units.extend(_split_file_diff(fdiff, file_outlines, max_lines, warnings))
 

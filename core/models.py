@@ -20,54 +20,105 @@ def to_dict(obj: Any) -> Any:
     return obj
 
 
-def _coerce_value(annotation: Any, value: Any) -> Any:
-    """Coerce a raw JSON value to match a dataclass field type annotation."""
-    if value is None:
-        return None
+def _coerce_value(annotation: Any, value: Any, field_label: str = "value") -> Any:
+    """Coerce and validate a raw JSON value against a dataclass field type annotation."""
+    if annotation is Any:
+        return value
 
     origin = get_origin(annotation)
     args = get_args(annotation)
 
     if origin in (Union, types.UnionType):
+        if value is None:
+            if type(None) in args:
+                return None
+            raise ValueError(f"Expected non-null value for '{field_label}'")
         non_none = [arg for arg in args if arg is not type(None)]
         if len(non_none) == 1:
-            return _coerce_value(non_none[0], value)
+            return _coerce_value(non_none[0], value, field_label)
         for candidate in non_none:
-            if isinstance(candidate, type) and is_dataclass(candidate) and isinstance(value, dict):
-                return from_dict(candidate, value)
-        return value
+            try:
+                return _coerce_value(candidate, value, field_label)
+            except (ValueError, TypeError):
+                continue
+        raise ValueError(f"Invalid value for '{field_label}': got {type(value).__name__}")
 
-    if origin is list and isinstance(value, list):
+    if value is None:
+        if annotation is type(None):
+            return None
+        raise ValueError(f"Expected non-null value for '{field_label}'")
+
+    if origin is list or annotation is list:
+        if not isinstance(value, list):
+            raise ValueError(f"Expected list for '{field_label}', got {type(value).__name__}")
         elem_type = args[0] if args else Any
-        return [_coerce_value(elem_type, item) for item in value]
+        return [
+            _coerce_value(elem_type, item, f"{field_label}[{idx}]")
+            for idx, item in enumerate(value)
+        ]
 
-    if origin is dict and isinstance(value, dict):
+    if origin is dict or annotation is dict:
+        if not isinstance(value, dict):
+            raise ValueError(f"Expected dict for '{field_label}', got {type(value).__name__}")
+        key_type = args[0] if len(args) > 0 else Any
         val_type = args[1] if len(args) > 1 else Any
-        return {k: _coerce_value(val_type, v) for k, v in value.items()}
+        return {
+            _coerce_value(key_type, k, f"{field_label}.<key>"): _coerce_value(
+                val_type, v, f"{field_label}[{k!r}]"
+            )
+            for k, v in value.items()
+        }
 
     if isinstance(annotation, type) and is_dataclass(annotation):
         if isinstance(value, annotation):
             return value
         if isinstance(value, dict):
             return from_dict(annotation, value)
+        raise ValueError(
+            f"Expected dict or {annotation.__name__} for '{field_label}', got {type(value).__name__}"
+        )
+
+    if annotation is bool:
+        if not isinstance(value, bool):
+            raise ValueError(f"Expected bool for '{field_label}', got {type(value).__name__}")
+        return value
+
+    if annotation is int:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(f"Expected int for '{field_label}', got {type(value).__name__}")
+        return value
+
+    if annotation is float:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"Expected float for '{field_label}', got {type(value).__name__}")
+        return float(value)
+
+    if annotation is str:
+        if not isinstance(value, str):
+            raise ValueError(f"Expected str for '{field_label}', got {type(value).__name__}")
+        return value
 
     return value
 
 
 def from_dict(cls: type[T], data: dict[str, Any]) -> T:
     """Construct a dataclass instance from a dictionary, coercing nested dataclasses."""
+    if not isinstance(cls, type) or not is_dataclass(cls):
+        raise TypeError(f"{getattr(cls, '__name__', repr(cls))} is not a dataclass")
     if isinstance(data, cls):
         return data
     if not isinstance(data, dict):
         raise ValueError(f"Expected dict for {cls.__name__}, got {type(data).__name__}")
-    if not is_dataclass(cls):
-        raise TypeError(f"{cls.__name__} is not a dataclass")
 
     hints = get_type_hints(cls)
     kwargs: dict[str, Any] = {}
     for f in fields(cls):
         if f.name in data:
-            kwargs[f.name] = _coerce_value(hints.get(f.name, Any), data[f.name])
+            kwargs[f.name] = _coerce_value(
+                hints.get(f.name, Any),
+                data[f.name],
+                field_label=f"{cls.__name__}.{f.name}",
+            )
         elif f.default is MISSING and f.default_factory is MISSING:
             raise ValueError(f"Missing required field '{f.name}' for {cls.__name__}")
     return cls(**kwargs)

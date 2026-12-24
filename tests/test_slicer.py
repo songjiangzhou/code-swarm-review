@@ -1,4 +1,8 @@
+import os
+import subprocess
+import tempfile
 import unittest
+from pathlib import Path
 
 from core.config import DEFAULT_IGNORE_PATTERNS
 from core.models import SliceManifest
@@ -251,6 +255,48 @@ class TestParseUnifiedDiff(unittest.TestCase):
         self.assertEqual(parsed[1].hunks[0].new_count, 2)
         self.assertEqual(parsed[2].hunks[0].old_start, 1)
         self.assertEqual(parsed[2].hunks[0].new_count, 0)
+
+    def test_parse_preserves_unicode_and_control_line_separators_inside_hunk(self):
+        diff = (
+            "diff --git a/src/sep.py b/src/sep.py\n"
+            "--- a/src/sep.py\n"
+            "+++ b/src/sep.py\n"
+            "@@ -1,2 +1,4 @@\n"
+            "-old\n"
+            "+line_with_formfeed\fafter_ff\n"
+            "+line_with_u2028\u2028after_ls\n"
+            "+line_with_u2029\u2029after_ps\n"
+            " keep\x85same_line\n"
+        )
+        parsed = parse_unified_diff(diff)
+        self.assertEqual(len(parsed), 1)
+        self.assertEqual(parsed[0].diff_lines, 4)
+        self.assertEqual(
+            parsed[0].hunks[0].lines,
+            [
+                "-old",
+                "+line_with_formfeed\fafter_ff",
+                "+line_with_u2028\u2028after_ls",
+                "+line_with_u2029\u2029after_ps",
+                " keep\x85same_line",
+            ],
+        )
+
+    def test_parse_mixed_quoted_and_unquoted_paths_with_spaces(self):
+        diff = "\n".join(
+            [
+                'diff --git "a/caf\\303\\251.py" b/dir with spaces/new.py',
+                'Binary files "a/caf\\303\\251.py" and b/dir with spaces/new.py differ',
+                'diff --git a/dir with spaces/old.py "b/caf\\303\\251.py"',
+                'Binary files a/dir with spaces/old.py and "b/caf\\303\\251.py" differ',
+            ]
+        ) + "\n"
+        parsed = parse_unified_diff(diff)
+        self.assertEqual(len(parsed), 2)
+        self.assertEqual(parsed[0].path, "dir with spaces/new.py")
+        self.assertTrue(parsed[0].is_binary)
+        self.assertEqual(parsed[1].path, "café.py")
+        self.assertTrue(parsed[1].is_binary)
 
 
 class TestBuildSlices(unittest.TestCase):
@@ -661,6 +707,319 @@ class TestBuildSlices(unittest.TestCase):
             build_slices(diff, [], None, [], max_files=0)
         with self.assertRaises(ValueError):
             build_slices(diff, [], None, [], max_lines=0)
+        with self.assertRaises(ValueError):
+            build_slices(diff, [], None, [], max_files=True)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            build_slices(diff, [], None, [], max_lines=True)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            build_slices(diff, [], None, [], max_lines=1.5)  # type: ignore[arg-type]
+
+    def test_ignore_glob_bracket_expressions_safe_and_no_slash_crossing(self):
+        diff = "".join(
+            [
+                _make_edit_diff("src/x/y.py", added=5),
+                _make_edit_diff("src/xby.py", added=5),
+                _make_edit_diff("src/xay.py", added=5),
+                _make_edit_diff("src/].py", added=5),
+                _make_edit_diff("src/^.py", added=5),
+                _make_edit_diff("src/[.py", added=5),
+                _make_edit_diff("src/keep.py", added=5),
+            ]
+        )
+        patterns = [
+            "src/x[!a]y.py",  # must match src/xby.py, NOT src/x/y.py or src/xay.py
+            "src/[^].py",     # literal ^ inside bracket expression (POSIX fnmatch)
+            "src/[]a].py",    # literal ] first inside bracket expression
+            "src/[[]*.py",    # must not emit FutureWarning under -W error
+            "src/[a--b].py",  # must not emit FutureWarning under -W error
+            "src/[a&&b].py",  # must not emit FutureWarning under -W error
+            "src/[z-a].py",   # reversed range must not raise re.error
+        ]
+        manifest = build_slices(diff, [], None, patterns)
+        self.assertEqual(
+            set(manifest.ignored_files),
+            {"src/xby.py", "src/].py", "src/^.py", "src/[.py"},
+        )
+        kept = {f for s in manifest.slices for f in s.files}
+        self.assertEqual(kept, {"src/x/y.py", "src/xay.py", "src/keep.py"})
+
+    def test_path_normalization_collapses_redundant_slashes_and_deduplicates_typechange(self):
+        diff = "".join(
+            [
+                _make_edit_diff("auth/login.py", added=220),
+                _make_edit_diff("payments/billing.py", added=220),
+                _make_edit_diff("auth/other.py", added=120),
+                # Typechange: same ignored path appears twice in git diff
+                _make_edit_diff("vendor/link.go", deleted=1, added=0),
+                _make_edit_diff("vendor/link.go", added=2),
+            ]
+        )
+        edges = [
+            {
+                "source_file": "./auth//./login.py",
+                "target_file": "payments/./billing.py",
+                "weight": 10,
+                "relation": "CALLS",
+            }
+        ]
+        manifest = build_slices(diff, edges, None, ["vendor/**"])
+        coupled_slice = next(s for s in manifest.slices if "auth/login.py" in s.files)
+        self.assertIn("payments/billing.py", coupled_slice.files)
+        self.assertEqual(manifest.ignored_files, ["vendor/link.go"])
+
+
+class TestSlicerRealGitE2E(unittest.TestCase):
+    def _git(self, cwd: str, *args: str) -> str:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=cwd,
+            check=True,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        return proc.stdout
+
+    def _init_repo(self, cwd: str) -> None:
+        self._git(cwd, "init", "-b", "main")
+        self._git(cwd, "config", "user.email", "e2e@example.com")
+        self._git(cwd, "config", "user.name", "E2E Tester")
+        self._git(cwd, "config", "core.quotepath", "true")
+
+    def test_real_git_diff_edge_cases_and_root_anchored_ignores(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            self._init_repo(tmp)
+
+            # Base commit with diverse real files
+            (p / "dir with spaces").mkdir()
+            (p / "dir with spaces/old name.py").write_text("a = 1\nb = 2\n", encoding="utf-8")
+            (p / "dir b").mkdir()
+            copy_body = "\n".join(f"item_{i} = {i}" for i in range(25)) + "\n"
+            (p / "dir b/src.py").write_text(copy_body, encoding="utf-8")
+            (p / "exec_only.sh").write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+            (p / "sym_link").symlink_to("exec_only.sh")
+            (p / "no_nl.py").write_bytes(b"old = 1")
+            (p / "crlf_ctrl.py").write_bytes(b"a = 1\r\nb = 2\r\n")
+            (p / "logo.bin").write_bytes(b"\x00\x01\x02\x03\xff\xfe")
+            (p / 'quote"file.py').write_text("q = 1\n", encoding="utf-8")
+            (p / "back\\slash.py").write_text("bs = 1\n", encoding="utf-8")
+            (p / "with\ttab.py").write_text("tb = 1\n", encoding="utf-8")
+            (p / "root.py").write_text("r = 1\n", encoding="utf-8")
+            (p / "sub").mkdir()
+            (p / "sub/root.py").write_text("r = 1\n", encoding="utf-8")
+            (p / "vendor").mkdir()
+            (p / "vendor/dep.py").write_text("v = 1\n", encoding="utf-8")
+            (p / "vendor_extra").mkdir()
+            (p / "vendor_extra/gen.py").write_text("g = 1\n", encoding="utf-8")
+            (p / "nested/vendor_extra").mkdir(parents=True)
+            (p / "nested/vendor_extra/keep.py").write_text("k = 1\n", encoding="utf-8")
+
+            self._git(tmp, "add", ".")
+            self._git(tmp, "commit", "-m", "base")
+            base_sha = self._git(tmp, "rev-parse", "HEAD").strip()
+
+            # PR commit
+            (p / "dir with spaces/old name.py").unlink()
+            (p / "dir with spaces/café_new.py").write_text("a = 1\nb = 3\n", encoding="utf-8")
+            (p / "dir b/dst.py").write_text(copy_body, encoding="utf-8")
+            os.chmod(p / "exec_only.sh", 0o755)
+            (p / "sym_link").unlink()
+            (p / "sym_link").symlink_to("root.py")
+            (p / "no_nl.py").write_bytes(b"new = 2")
+            (p / "crlf_ctrl.py").write_bytes(
+                'a = "x\fy\vz"\r\nb = "\u2028ok"\r\nc = 3\r\n'.encode("utf-8")
+            )
+            (p / "logo.bin").write_bytes(b"\x00\x01\x02\x04\xff\xaa\xbb")
+            (p / 'quote"file.py').write_text("q = 2\n", encoding="utf-8")
+            (p / "back\\slash.py").write_text("bs = 2\n", encoding="utf-8")
+            (p / "with\ttab.py").write_text("tb = 2\n", encoding="utf-8")
+            (p / "root.py").write_text("r = 2\n", encoding="utf-8")
+            (p / "sub/root.py").write_text("r = 2\n", encoding="utf-8")
+            (p / "vendor/dep.py").write_text("v = 2\n", encoding="utf-8")
+            (p / "vendor_extra/gen.py").write_text("g = 2\n", encoding="utf-8")
+            (p / "nested/vendor_extra/keep.py").write_text("k = 2\n", encoding="utf-8")
+
+            self._git(tmp, "add", ".")
+            self._git(tmp, "commit", "-m", "pr")
+
+            diff_copy = self._git(
+                tmp, "diff", "-M", "-C", "--find-copies-harder", base_sha, "HEAD"
+            )
+            parsed = parse_unified_diff(diff_copy)
+            by_path = {fd.path: fd for fd in parsed}
+
+            # Copy with " b/" in directory name must resolve via copy to header
+            self.assertIn("dir b/dst.py", by_path)
+            self.assertFalse(by_path["dir b/dst.py"].is_rename)
+            self.assertEqual(by_path["dir b/dst.py"].diff_lines, 0)
+
+            # Rename from unquoted space path to C-escaped Unicode path
+            self.assertIn("dir with spaces/café_new.py", by_path)
+            self.assertTrue(by_path["dir with spaces/café_new.py"].is_rename)
+            self.assertEqual(
+                by_path["dir with spaces/café_new.py"].old_path,
+                "dir with spaces/old name.py",
+            )
+
+            # C-escaped quote, backslash, tab paths
+            self.assertEqual(by_path['quote"file.py'].diff_lines, 2)
+            self.assertEqual(by_path["back\\slash.py"].diff_lines, 2)
+            self.assertEqual(by_path["with\ttab.py"].diff_lines, 2)
+
+            # Mode-only change, symlink edit, no-newline, CRLF+control chars, binary
+            self.assertEqual(by_path["exec_only.sh"].diff_lines, 0)
+            self.assertEqual(by_path["sym_link"].diff_lines, 2)
+            self.assertEqual(by_path["no_nl.py"].diff_lines, 2)
+            self.assertEqual(by_path["crlf_ctrl.py"].diff_lines, 5)
+            self.assertTrue(by_path["logo.bin"].is_binary)
+
+            # Binary patch (--binary) also parses cleanly
+            diff_bin = self._git(tmp, "diff", "--binary", base_sha, "HEAD", "--", "logo.bin")
+            parsed_bin = parse_unified_diff(diff_bin)
+            self.assertEqual(len(parsed_bin), 1)
+            self.assertTrue(parsed_bin[0].is_binary)
+            self.assertEqual(parsed_bin[0].path, "logo.bin")
+
+            # Root-anchored /root.py must ignore ONLY root.py, NOT sub/root.py;
+            # vendor/** and vendor_extra/ must ignore root vendor dirs, NOT nested/vendor_extra/
+            manifest = build_slices(
+                diff_copy,
+                graph_edges=[],
+                file_outlines=None,
+                ignore_patterns=["vendor/**", "vendor_extra/", "/root.py"],
+            )
+            self.assertEqual(
+                set(manifest.ignored_files),
+                {"vendor/dep.py", "vendor_extra/gen.py", "root.py"},
+            )
+            self.assertEqual(manifest.binary_files, ["logo.bin"])
+            sliced_files = {f for s in manifest.slices for f in s.files}
+            self.assertIn("sub/root.py", sliced_files)
+            self.assertIn("nested/vendor_extra/keep.py", sliced_files)
+            self.assertNotIn("root.py", sliced_files)
+
+            # All-ignored real git diff produces 0 slices
+            diff_only_ignored = self._git(
+                tmp, "diff", base_sha, "HEAD", "--", "vendor/dep.py", "root.py"
+            )
+            m_all_ign = build_slices(
+                diff_only_ignored,
+                graph_edges=[],
+                file_outlines=None,
+                ignore_patterns=["vendor/**", "/root.py"],
+            )
+            self.assertEqual(m_all_ign.slices, [])
+            self.assertEqual(m_all_ign.total_diff_lines, 0)
+            self.assertEqual(set(m_all_ign.ignored_files), {"vendor/dep.py", "root.py"})
+
+    def test_real_git_diff_cyclic_graph_35_files_1200_line_file_and_499_500_bounds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            self._init_repo(tmp)
+            (p / "README.md").write_text("init\n", encoding="utf-8")
+            self._git(tmp, "add", ".")
+            self._git(tmp, "commit", "-m", "base")
+            base_sha = self._git(tmp, "rev-parse", "HEAD").strip()
+
+            # 35 files across 7 packages with cyclic + weighted graph edges
+            edges: list[dict] = []
+            for i in range(35):
+                d = p / f"pkg_{i % 7}"
+                d.mkdir(exist_ok=True)
+                body = "\n".join(f"v_{j} = {j}" for j in range(20 + (i % 5) * 35)) + "\n"
+                (d / f"mod_{i:02d}.py").write_text(body, encoding="utf-8")
+            for i in range(15):
+                a = f"pkg_{i % 7}/mod_{i:02d}.py"
+                b = f"pkg_{(i + 1) % 15 % 7}/mod_{(i + 1) % 15:02d}.py"
+                edges.append(
+                    {"source_file": a, "target_file": b, "weight": (i % 5) + 1, "relation": "CALLS"}
+                )
+            edges.append(
+                {
+                    "source_file": "pkg_0/mod_00.py",
+                    "target_file": "pkg_0/mod_07.py",
+                    "weight": 100,
+                    "relation": "CALLS",
+                }
+            )
+            edges.append(
+                {
+                    "source_file": "pkg_0/mod_07.py",
+                    "target_file": "pkg_0/mod_00.py",
+                    "weight": 100,
+                    "relation": "CALLS",
+                }
+            )
+
+            # 1,200-line single-file addition with 4 outline blocks of 300 lines each
+            giant_lines: list[str] = []
+            for fn_idx in range(4):
+                giant_lines.append(f"def block_{fn_idx}():")
+                for k in range(299):
+                    giant_lines.append(f"    val_{fn_idx}_{k} = {k}")
+            (p / "giant.py").write_text("\n".join(giant_lines) + "\n", encoding="utf-8")
+
+            # Exact 499-line vs 500-line real git diffs
+            (p / "exact_499.py").write_text(
+                "\n".join(f"a_{i} = {i}" for i in range(499)) + "\n", encoding="utf-8"
+            )
+            (p / "exact_500.py").write_text(
+                "\n".join(f"b_{i} = {i}" for i in range(500)) + "\n", encoding="utf-8"
+            )
+
+            self._git(tmp, "add", ".")
+            self._git(tmp, "commit", "-m", "pr")
+
+            diff_35 = self._git(
+                tmp, "diff", base_sha, "HEAD", "--", *(f"pkg_{k}" for k in range(7))
+            )
+            m35 = build_slices(diff_35, edges, None, [])
+            m35_repeat = build_slices(diff_35, edges, None, [])
+            self.assertEqual(m35.to_dict(), m35_repeat.to_dict())
+            self.assertEqual(len({f for s in m35.slices for f in s.files}), 35)
+            for s in m35.slices:
+                self.assertGreaterEqual(len(s.files), 1)
+                self.assertLessEqual(len(s.files), 10)
+                self.assertGreaterEqual(s.diff_lines, 1)
+                self.assertLess(s.diff_lines, 500)
+            s_coupled = next(s for s in m35.slices if "pkg_0/mod_00.py" in s.files)
+            self.assertIn("pkg_0/mod_07.py", s_coupled.files)
+
+            diff_giant = self._git(tmp, "diff", base_sha, "HEAD", "--", "giant.py")
+            mg_no = build_slices(diff_giant, [], None, [])
+            self.assertEqual(mg_no.total_diff_lines, 1200)
+            self.assertEqual(sum(s.diff_lines for s in mg_no.slices), 1200)
+            self.assertGreaterEqual(len(mg_no.slices), 3)
+            for s in mg_no.slices:
+                self.assertTrue(s.oversized_hunk)
+                self.assertLess(s.diff_lines, 500)
+
+            outlines = {
+                "giant.py": [
+                    {"name": f"block_{i}", "start_line": i * 300 + 1} for i in range(4)
+                ]
+            }
+            mg_out = build_slices(diff_giant, [], outlines, [])
+            self.assertEqual([s.diff_lines for s in mg_out.slices], [300, 300, 300, 300])
+            self.assertEqual(
+                [s.hunks[0]["new_start"] for s in mg_out.slices], [1, 301, 601, 901]
+            )
+            self.assertTrue(all(s.oversized_hunk for s in mg_out.slices))
+
+            m499 = build_slices(
+                self._git(tmp, "diff", base_sha, "HEAD", "--", "exact_499.py"), [], None, []
+            )
+            self.assertEqual(len(m499.slices), 1)
+            self.assertEqual(m499.slices[0].diff_lines, 499)
+            self.assertFalse(m499.slices[0].oversized_hunk)
+
+            m500 = build_slices(
+                self._git(tmp, "diff", base_sha, "HEAD", "--", "exact_500.py"), [], None, []
+            )
+            self.assertEqual(len(m500.slices), 2)
+            self.assertEqual(sum(s.diff_lines for s in m500.slices), 500)
+            self.assertTrue(all(s.oversized_hunk and s.diff_lines < 500 for s in m500.slices))
 
 
 if __name__ == "__main__":
