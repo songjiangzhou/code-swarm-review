@@ -28,6 +28,7 @@ from core.memory import (
     update_noise_memory,
 )
 from core.models import (
+    AutoApproveDecision,
     FeedbackRecord,
     NoiseMemory,
     PRComment,
@@ -224,11 +225,19 @@ def _validate_bootstrap_plugin(
     trust_working_tree_plugin: bool,
 ) -> None:
     """Reject untrusted working-tree scm config before base_sha is verified."""
-    if provider_override or trust_working_tree_plugin:
+    if trust_working_tree_plugin:
         return
     default_sha = _resolve_default_branch_sha(repo_root)
     if default_sha is not None:
         default_config = load_config(repo_root, base_sha=default_sha)
+        if provider_override:
+            if default_config.scm.options == init_config.scm.options:
+                return
+            raise ValueError(
+                "Refusing to load untrusted scm.options from working-tree "
+                ".csr/config.json (differs from default branch scm config) before base_sha "
+                "is verified; pass --trust-working-tree-plugin to explicitly allow it."
+            )
         if default_config.scm == init_config.scm:
             return
         changed_fields: list[str] = []
@@ -245,6 +254,8 @@ def _validate_bootstrap_plugin(
             "is verified; pass --trust-working-tree-plugin to explicitly allow it or "
             "--provider to use a registered provider."
         )
+    if provider_override:
+        return
     plugin = init_config.scm.plugin_module
     if not plugin:
         return
@@ -307,20 +318,26 @@ def _cmd_preflight(args: argparse.Namespace) -> int:
         full_diff_text = adapter.get_pr_diff(pr_key)
 
         if not args.full and prior_state.last_reviewed_commit:
-            try:
-                diff_text = adapter.get_pr_diff(
-                    pr_key,
-                    base_sha=prior_state.last_reviewed_commit,
-                    head_sha=pr_info.head_sha,
-                )
+            last_commit = prior_state.last_reviewed_commit.strip()
+            current_head = pr_info.head_sha.strip()
+            if last_commit and current_head and last_commit == current_head:
+                diff_text = ""
                 mode = "INCREMENTAL"
-            except SCMError as exc:
-                warnings.append(
-                    f"Incremental diff {prior_state.last_reviewed_commit}..{pr_info.head_sha} "
-                    f"unavailable ({exc}); falling back to FULL diff."
-                )
-                diff_text = full_diff_text
-                mode = "FULL"
+            else:
+                try:
+                    diff_text = adapter.get_pr_diff(
+                        pr_key,
+                        base_sha=last_commit,
+                        head_sha=current_head,
+                    )
+                    mode = "INCREMENTAL"
+                except (SCMError, ValueError) as exc:
+                    warnings.append(
+                        f"Incremental diff {last_commit}..{current_head} "
+                        f"unavailable ({exc}); falling back to FULL diff."
+                    )
+                    diff_text = full_diff_text
+                    mode = "FULL"
         else:
             diff_text = full_diff_text
             mode = "FULL"
@@ -342,6 +359,7 @@ def _cmd_preflight(args: argparse.Namespace) -> int:
             "pr_info": to_dict(pr_info),
             "checkout": to_dict(checkout),
             "config": to_dict(base_config),
+            "provider_override": args.provider,
             "capabilities": to_dict(adapter.capabilities()),
             "prior_state": to_dict(prior_state),
             "diff_path": str(diff_path),
@@ -354,7 +372,7 @@ def _cmd_preflight(args: argparse.Namespace) -> int:
     except Exception:
         if checkout is not None:
             try:
-                cleanup_checkout(checkout)
+                cleanup_checkout(replace(checkout, keep_worktree=False))
             except Exception:
                 pass
         raise
@@ -462,10 +480,10 @@ def _load_verdicts(verdicts_path: Path) -> tuple[list[Pass2Verdict], dict[str, s
         raw_verdicts = raw
         raw_prior_updates: dict[str, Any] = {}
     elif isinstance(raw, dict):
-        raw_verdicts = raw.get("verdicts", [])
-        raw_prior_updates = raw.get("prior_updates", {})
-        if not isinstance(raw_verdicts, list):
+        if "verdicts" not in raw or not isinstance(raw["verdicts"], list):
             raise ValueError(f"Expected list for 'verdicts' in {verdicts_path}")
+        raw_verdicts = raw["verdicts"]
+        raw_prior_updates = raw.get("prior_updates", {})
         if not isinstance(raw_prior_updates, dict):
             raise ValueError(f"Expected object for 'prior_updates' in {verdicts_path}")
     else:
@@ -591,11 +609,21 @@ def _cmd_publish(args: argparse.Namespace) -> int:
             )
 
     if "new_finding_ids" in final_data:
-        new_finding_ids = {str(fid) for fid in final_data["new_finding_ids"]}
+        raw_new_ids = final_data["new_finding_ids"]
+        if not isinstance(raw_new_ids, list):
+            raise ValueError("Expected list for 'new_finding_ids' in final.json")
+        new_finding_ids = {str(fid) for fid in raw_new_ids}
     else:
         new_finding_ids = {f.id for f in findings if f.round_introduced == round_num}
 
-    adapter = load_adapter(base_config.scm, checkout.repo_root)
+    raw_provider_override = (
+        args.provider if args.provider is not None else preflight.get("provider_override")
+    )
+    if raw_provider_override is not None and not isinstance(raw_provider_override, str):
+        raise ValueError("Expected string or null for 'provider_override' in preflight.json")
+    adapter = _load_adapter_with_override(
+        base_config.scm, checkout.repo_root, provider_override=raw_provider_override
+    )
     capabilities = adapter.capabilities()
 
     round_history: dict[str, str] = {
@@ -640,11 +668,13 @@ def _cmd_publish(args: argparse.Namespace) -> int:
         outside_comment_id = adapter.post_pr_comment(
             pr_key,
             outside_body,
-            existing_comment_id=prior_state.outside_diff_comment_id,
+            existing_comment_id=(
+                prior_state.outside_diff_comment_id if capabilities.supports_comment_edit else None
+            ),
         )
 
     checked_slices: list[str] = []
-    warnings = list(preflight.get("warnings", []))
+    warnings = list(preflight.get("warnings") or [])
     slices_path = preflight_path.parent / "slices.json"
     if slices_path.is_file():
         slices_data = _read_json(slices_path)
@@ -677,7 +707,9 @@ def _cmd_publish(args: argparse.Namespace) -> int:
     summary_comment_id = adapter.post_pr_comment(
         pr_key,
         summary_body,
-        existing_comment_id=prior_state.summary_comment_id,
+        existing_comment_id=(
+            prior_state.summary_comment_id if capabilities.supports_comment_edit else None
+        ),
     )
 
     # Re-fetch live PR state immediately before approve_pr to prevent approving stale commits.
@@ -692,6 +724,17 @@ def _cmd_publish(args: argparse.Namespace) -> int:
         capabilities=capabilities,
         open_findings=findings,
     )
+    if latest_pr.base_branch != pr_info.base_branch:
+        auto_approve_decision = AutoApproveDecision(
+            should_approve=False,
+            reasons=[
+                *auto_approve_decision.reasons,
+                (
+                    f"PR base branch changed from {pr_info.base_branch!r} "
+                    f"to {latest_pr.base_branch!r} since review started"
+                ),
+            ],
+        )
 
     approved = False
     if auto_approve_decision.should_approve:
@@ -751,12 +794,12 @@ def _harvest_pr_findings(pr: PRInfo, adapter: SCMAdapter) -> list[dict[str, Any]
         for h_round, h_commit in (state_tag.get("history") or {}).items():
             h_rnd = int(h_round)
             prev_h = round_commits.get(h_rnd)
-            if prev_h is None or (ts and (not prev_h[0] or ts >= prev_h[0])):
+            if prev_h is None or not prev_h[0] or (ts and ts >= prev_h[0]):
                 round_commits[h_rnd] = (ts, str(h_commit))
         rnd = int(state_tag["round"])
         commit = str(state_tag["commit"])
         prev = round_commits.get(rnd)
-        if prev is None or (ts and (not prev[0] or ts >= prev[0])):
+        if prev is None or not prev[0] or (ts and ts >= prev[0]):
             round_commits[rnd] = (ts, commit)
 
     dismiss_cmds_by_id: dict[str, list[dict[str, str]]] = {}
@@ -797,15 +840,20 @@ def _harvest_pr_findings(pr: PRInfo, adapter: SCMAdapter) -> list[dict[str, Any]
             diff_text, diff_fallback = diff_cache[reviewed_commit]
             return reviewed_commit, diff_text, diff_fallback
 
-        if reviewed_commit is not None:
-            try:
-                diff_text = adapter.get_pr_diff(
-                    pr_key, base_sha=reviewed_commit, head_sha=pr.head_sha
-                )
+        pr_head_sha = pr.head_sha.strip()
+        if reviewed_commit is not None and pr_head_sha:
+            if reviewed_commit == pr_head_sha:
+                diff_text = ""
                 diff_fallback = False
-            except SCMError:
-                diff_text = adapter.get_pr_diff(pr_key)
-                diff_fallback = True
+            else:
+                try:
+                    diff_text = adapter.get_pr_diff(
+                        pr_key, base_sha=reviewed_commit, head_sha=pr_head_sha
+                    )
+                    diff_fallback = False
+                except (SCMError, ValueError):
+                    diff_text = adapter.get_pr_diff(pr_key)
+                    diff_fallback = True
         else:
             diff_text = adapter.get_pr_diff(pr_key)
             diff_fallback = True
@@ -829,11 +877,15 @@ def _harvest_pr_findings(pr: PRInfo, adapter: SCMAdapter) -> list[dict[str, Any]
         seen_ids.add(finding_id)
 
         if thread is not None:
-            file_path = thread.path
-            start_line = (
-                thread.start_line if thread.start_line is not None else (thread.line or 0)
-            )
-            end_line = thread.line if thread.line is not None else start_line
+            file_path = thread.path or str(tag.get("file") or "")
+            if (thread.start_line or 0) > 0 or (thread.line or 0) > 0:
+                start_line = (
+                    thread.start_line if thread.start_line is not None else (thread.line or 0)
+                )
+                end_line = thread.line if thread.line is not None else start_line
+            else:
+                start_line = int(tag.get("start_line") or 0)
+                end_line = int(tag.get("end_line") or start_line)
             replies = [
                 {
                     "id": c.id,
@@ -842,7 +894,9 @@ def _harvest_pr_findings(pr: PRInfo, adapter: SCMAdapter) -> list[dict[str, Any]
                     "created_at": c.created_at,
                 }
                 for c in thread.comments
-                if c.id != root_comment.id and not is_csr_metadata_comment(c.body)
+                if c is not root_comment
+                and (not root_comment.id or c.id != root_comment.id)
+                and not is_csr_metadata_comment(c.body)
             ]
             is_resolved = thread.is_resolved
             is_outdated = thread.is_outdated
@@ -912,14 +966,17 @@ def _harvest_pr_findings(pr: PRInfo, adapter: SCMAdapter) -> list[dict[str, Any]
     # Scan review threads first so line numbers, reactions, and replies take precedence over folded summaries.
     for thread in threads:
         for comment in thread.comments:
-            for tag in parse_finding_tags(comment.body):
-                _register(tag, comment, thread, allow_reactions=True)
+            tags = parse_finding_tags(comment.body)
+            single = len(tags) == 1
+            for tag in tags:
+                _register(tag, comment, thread, allow_reactions=single)
 
     for comment in pr_comments:
         tags = parse_finding_tags(comment.body)
-        single = len(tags) == 1
+        is_summary = parse_state_tag(comment.body) is not None
+        allow_rx = len(tags) == 1 and not is_summary
         for tag in tags:
-            _register(tag, comment, None, allow_reactions=single)
+            _register(tag, comment, None, allow_reactions=allow_rx)
 
     return harvested
 
@@ -1093,6 +1150,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_publish.add_argument("--final", required=True, help="Path to final.json.")
     p_publish.add_argument("--summary-text", required=True, help="Path to summary prose file.")
     p_publish.add_argument("--mermaid-file", default=None, help="Optional Mermaid diagram file.")
+    p_publish.add_argument("--provider", default=None, help="Override SCM provider name.")
     p_publish.add_argument("--out", default=None, help="Output path for publish.json.")
     p_publish.set_defaults(func=_cmd_publish)
 
@@ -1132,7 +1190,16 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return int(args.func(args))
-    except (SCMError, ValueError, RuntimeError, FileNotFoundError, KeyError, TypeError, OSError) as exc:
+    except (
+        SCMError,
+        ValueError,
+        RuntimeError,
+        FileNotFoundError,
+        KeyError,
+        TypeError,
+        OSError,
+        ImportError,
+    ) as exc:
         sys.stderr.write(f"error: {exc}\n")
         return 1
 

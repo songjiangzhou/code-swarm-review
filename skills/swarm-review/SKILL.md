@@ -141,7 +141,7 @@ PYTHONPATH="$CSR_HOME" python3 -m core.cli publish \
   --out <run_dir>/publish.json
 ```
 
-   Add `--mermaid-file <run_dir>/diagram.mmd` when a diagram was written.
+   Add `--mermaid-file <run_dir>/diagram.mmd` when a diagram was written (and optional `--provider <name>` if overriding `preflight.json`'s recorded provider).
 
 4. **Always clean up** (even if Steps 1–3 or `publish` failed):
 
@@ -184,7 +184,7 @@ Run `python3 -m core.cli <subcommand> --help` for full flag details.
 | `>= 1` `in_diff` P2 (0 P0, 0 P1) | `4/5` | Blocked |
 | `0` blocking unresolved findings | `5/5` | Allowed (`approve_pr` if policy passes) |
 
-- **Auto-Approve Guards** (evaluated inside `publish` against live PR state): `enabled == true`, `supports_approve == true`, `score == 5`, `state == "OPEN"`, `is_draft == false`, unchanged `head_sha`, zero `author_disputed_p0`, `risk_level <= config.auto_approve.max_risk`, and no changed path matching `config.auto_approve.exclude_paths`.
+- **Auto-Approve Guards** (evaluated inside `publish` against live PR state): `enabled == true`, `supports_approve == true`, `score == 5`, `state == "OPEN"`, `is_draft == false`, unchanged `head_sha`, unchanged `base_branch`, zero `author_disputed_p0`, `risk_level <= config.auto_approve.max_risk`, and no changed path matching `config.auto_approve.exclude_paths`.
 
 ## Hard Prohibitions
 

@@ -18,10 +18,10 @@ Two-skill, graph-backed, strictly converging AI code review system built on a ze
 +-----------------+-----------------+    |     IGNORED)                         |
                   |                      +------------------+-------------------+
                   v                                         v
-+-------------------------------------------------------------------------------+
-|                     python3 -m core.cli  (Python 3.10+ stdlib)                |
-|  preflight | slice | validate-pass2 | publish | cleanup | sync-fetch | memory |
-+--------+-----------------------------------+----------------------------------+
++------------------------------------------------------------------------------------+
+|                        python3 -m core.cli  (Python 3.10+ stdlib)                  |
+| preflight | slice | validate-pass2 | publish | cleanup | sync-fetch | memory-update|
++--------+-----------------------------------+---------------------------------------+
          |                                   |
          v                                   v
 +------------------------+       +----------------------------------------------+
