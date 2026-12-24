@@ -125,13 +125,14 @@ PYTHONPATH="$CSR_HOME" python3 -m core.cli validate-pass2 \
 
    `validate-pass2` deterministically:
    - Rejects any `temp_id` absent from Pass 1 (`invented_by_pass2`)
-   - Overrides `noise_suppressed` and `out_of_incremental_scope` when `severity == "P0"` (P0 never-suppress and incremental lock break)
+   - Overrides `noise_suppressed`, `implausible_edge_case`, and `out_of_incremental_scope` when `severity == "P0"` (P0 never-suppress and incremental lock break)
+   - Suppresses `P2` candidates with `below_strictness_threshold` when `config.strictness == 3`
    - Deduplicates against open (`duplicate`) and dismissed (`already_dismissed`) fingerprints
-   - Computes the deterministic `1–5` confidence score and `auto_approve` decision
+   - Computes the deterministic `1–5` confidence score (honoring `config.strictness`) and `auto_approve` decision
 
 2. Write `<run_dir>/summary.txt` (concise prose summary of what the PR changes). Optionally write `<run_dir>/diagram.mmd` (Mermaid diagram for non-trivial flows only; omit for small diffs).
 
-3. Render Greptile-style output (`<!-- csr:state ... -->`, inline comments for newly confirmed `in_diff` findings only, separate `<!-- csr:outside-diff version=1 -->` comment with `dismiss <ID>: <reason>` hint), publish via `SCMAdapter`, and run the live-SHA `approve_pr` gate:
+3. Render Greptile-style output (`<!-- csr:state ... -->`, inline comments for newly confirmed **blocking** `in_diff` findings — `P0`/`P1` at default `strictness=2`, plus `P2` at `strictness=1` — folding advisory `P2` findings into `#### Advisory Notes`, and separate `<!-- csr:outside-diff version=1 -->` comment with `dismiss <ID>: <reason>` hint), publish via `SCMAdapter`, and run the live-SHA `approve_pr` gate:
 
 ```bash
 PYTHONPATH="$CSR_HOME" python3 -m core.cli publish \

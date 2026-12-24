@@ -136,7 +136,7 @@ Gitignored ephemeral run directories (add to `.gitignore`):
 | `memory.dismiss_threshold` | `3` | Non-`P0` suppression threshold for `dismissed + thumbs_down` |
 | `memory.ignore_threshold` | `5` | Non-`P0` suppression threshold for `ignored` when `adopted == 0` |
 | `ignore_patterns` | *(see above)* | POSIX globs excluded from slicing |
-| `strictness` | `2` | Review strictness setting |
+| `strictness` | `2` | Review strictness (`1` = verbose / `in_diff` P2 blocks & posts inline; `2` = balanced default / P2 advisory folded in summary; `3` = critical-only / P2 suppressed) |
 | `pass2_model` | `null` | Optional model hint for Pass 2 adversarial verification |
 | `max_concurrency` | `4` | Maximum parallel Pass 1 slice subagents |
 
