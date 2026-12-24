@@ -64,8 +64,43 @@ def load_noise_memory(path: str) -> NoiseMemory:
 
     if not isinstance(data, dict):
         raise ValueError(f"Expected JSON object in noise memory '{path}'")
-    if "patterns" in data and not isinstance(data["patterns"], dict):
-        raise ValueError(f"Expected object for 'patterns' in noise memory '{path}'")
+    if "patterns" in data:
+        if not isinstance(data["patterns"], dict):
+            raise ValueError(f"Expected object for 'patterns' in noise memory '{path}'")
+        str_fields = ("pattern_key", "category", "path_glob", "pattern_slug", "summary", "status")
+        int_fields = ("shown", "adopted", "dismissed", "ignored", "thumbs_up", "thumbs_down")
+        list_str_fields = ("sample_prs", "rationales")
+        for pat_key, pat_val in data["patterns"].items():
+            if not isinstance(pat_key, str) or not isinstance(pat_val, dict):
+                raise ValueError(
+                    f"Expected object for pattern '{pat_key}' in noise memory '{path}'"
+                )
+            for fname in str_fields:
+                if fname in pat_val and not isinstance(pat_val[fname], str):
+                    raise ValueError(
+                        f"Expected string for 'patterns.{pat_key}.{fname}' in noise memory '{path}'"
+                    )
+            for fname in int_fields:
+                if fname in pat_val and (
+                    isinstance(pat_val[fname], bool)
+                    or not isinstance(pat_val[fname], int)
+                    or pat_val[fname] < 0
+                ):
+                    raise ValueError(
+                        f"Expected non-negative integer for 'patterns.{pat_key}.{fname}' in noise memory '{path}'"
+                    )
+            for fname in list_str_fields:
+                if fname in pat_val and (
+                    not isinstance(pat_val[fname], list)
+                    or not all(isinstance(item, str) for item in pat_val[fname])
+                ):
+                    raise ValueError(
+                        f"Expected list of strings for 'patterns.{pat_key}.{fname}' in noise memory '{path}'"
+                    )
+            if "has_p0" in pat_val and not isinstance(pat_val["has_p0"], bool):
+                raise ValueError(
+                    f"Expected boolean for 'patterns.{pat_key}.has_p0' in noise memory '{path}'"
+                )
     if "processed_findings" in data and (
         not isinstance(data["processed_findings"], list)
         or not all(isinstance(item, str) for item in data["processed_findings"])
@@ -102,6 +137,13 @@ def compute_adoption_evidence(
     norm_finding = _normalize_posix_path(finding_file)
     if not norm_finding or not diff_text:
         return {"touched_lines_changed": False, "hunk_excerpt": ""}
+
+    if start_line <= 0 and end_line <= 0:
+        return {"touched_lines_changed": False, "hunk_excerpt": ""}
+    if start_line <= 0:
+        start_line = end_line
+    elif end_line <= 0:
+        end_line = start_line
 
     lo = min(start_line, end_line)
     hi = max(start_line, end_line)
@@ -151,10 +193,27 @@ def update_noise_memory(
 
     Returns ``(updated_memory, changed_patterns)`` without mutating ``memory``.
     """
+    if (
+        isinstance(config.dismiss_threshold, bool)
+        or not isinstance(config.dismiss_threshold, int)
+        or config.dismiss_threshold < 1
+    ):
+        raise ValueError(
+            f"MemoryConfig.dismiss_threshold must be >= 1, got {config.dismiss_threshold!r}"
+        )
+    if (
+        isinstance(config.ignore_threshold, bool)
+        or not isinstance(config.ignore_threshold, int)
+        or config.ignore_threshold < 1
+    ):
+        raise ValueError(
+            f"MemoryConfig.ignore_threshold must be >= 1, got {config.ignore_threshold!r}"
+        )
+
     updated = copy.deepcopy(memory)
-    seen_processed = set(updated.processed_findings)
+    seen_processed = {item.strip() for item in updated.processed_findings if isinstance(item, str)}
     seen_calibration = {
-        (str(entry.get("pr_id", "")), str(entry.get("finding_id", "")))
+        (str(entry.get("pr_id", "")).strip(), str(entry.get("finding_id", "")).strip())
         for entry in updated.false_positive_calibration
         if isinstance(entry, dict)
     }
@@ -169,8 +228,20 @@ def update_noise_memory(
     initial_statuses: dict[str, str] = {}
     touched_order: list[str] = []
 
+    # Enforce P0 Never-Suppress Guard on any pre-existing protected patterns.
+    for p_key, pat in updated.patterns.items():
+        if pat.has_p0 or p_key in protected_p0_keys:
+            if p_key not in initial_statuses:
+                initial_statuses[p_key] = pat.status
+                touched_order.append(p_key)
+            pat.has_p0 = True
+            if pat.status != "active":
+                pat.status = "active"
+
     for rec in records:
-        key = f"{rec.pr_id}:{rec.finding_id}"
+        pr_id = rec.pr_id.strip()
+        finding_id = rec.finding_id.strip()
+        key = f"{pr_id}:{finding_id}"
         if key in seen_processed:
             continue
 
@@ -214,20 +285,20 @@ def update_noise_memory(
 
         pattern.thumbs_up += max(0, rec.thumbs_up)
         pattern.thumbs_down += max(0, rec.thumbs_down)
-        _dedupe_append(pattern.sample_prs, rec.pr_id)
+        _dedupe_append(pattern.sample_prs, pr_id)
         _dedupe_append(pattern.rationales, rec.human_rationale)
 
         if is_p0:
             pattern.has_p0 = True
             protected_p0_keys.add(pattern_key)
             if outcome == "DISPUTED_FALSE_POSITIVE":
-                cal_pair = (rec.pr_id, rec.finding_id)
+                cal_pair = (pr_id, finding_id)
                 if cal_pair not in seen_calibration:
                     updated.false_positive_calibration.append(
                         {
                             "key": key,
-                            "pr_id": rec.pr_id,
-                            "finding_id": rec.finding_id,
+                            "pr_id": pr_id,
+                            "finding_id": finding_id,
                             "pattern_key": pattern_key,
                             "severity": "P0",
                             "category": norm_category,
@@ -241,6 +312,7 @@ def update_noise_memory(
 
         if is_p0 or pattern.has_p0 or pattern_key in protected_p0_keys:
             # P0 Never-Suppress Guard: critical defect classes stay active.
+            pattern.has_p0 = True
             pattern.status = "active"
         else:
             re_enabled = pattern.adopted > (pattern.dismissed + pattern.thumbs_down)
@@ -284,8 +356,21 @@ def _build_auto_rules_block(memory: NoiseMemory) -> str:
         "",
     ]
 
+    protected_p0_keys = {
+        str(entry.get("pattern_key", ""))
+        for entry in memory.false_positive_calibration
+        if isinstance(entry, dict)
+        and str(entry.get("severity", "")).upper() == "P0"
+        and entry.get("pattern_key")
+    }
     suppressed = sorted(
-        (pat for pat in memory.patterns.values() if pat.status == "suppressed"),
+        (
+            pat
+            for pat in memory.patterns.values()
+            if pat.status == "suppressed"
+            and not pat.has_p0
+            and pat.pattern_key not in protected_p0_keys
+        ),
         key=lambda pat: pat.pattern_key,
     )
     if not suppressed:
@@ -345,21 +430,53 @@ def _build_auto_rules_block(memory: NoiseMemory) -> str:
     return "\n".join(lines)
 
 
+_FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
+
+
 def _find_auto_rules_span(content: str) -> tuple[int, int] | None:
-    start_idx = content.find(AUTO_RULES_START)
-    if start_idx == -1:
-        return None
-    end_idx = content.find(AUTO_RULES_END, start_idx + len(AUTO_RULES_START))
-    if end_idx == -1:
-        return None
-    # If an orphan start marker appears before the paired block, anchor on the
-    # innermost start marker so intervening human text is never swallowed.
-    while True:
-        next_start = content.find(AUTO_RULES_START, start_idx + len(AUTO_RULES_START))
-        if next_start == -1 or next_start >= end_idx:
-            break
-        start_idx = next_start
-    return start_idx, end_idx + len(AUTO_RULES_END)
+    """Locate a standalone paired auto-rules marker span outside fenced code blocks."""
+    in_fence_char = ""
+    in_fence_len = 0
+    latest_start: int | None = None
+    offset = 0
+
+    for line in content.splitlines(keepends=True):
+        nl = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
+        body = line[:-len(nl)] if nl else line
+
+        if in_fence_char:
+            stripped = body.lstrip(" ")
+            indent = len(body) - len(stripped)
+            if (
+                indent <= 3
+                and stripped.startswith(in_fence_char * in_fence_len)
+                and stripped.rstrip(" \t").strip(in_fence_char) == ""
+            ):
+                in_fence_char = ""
+                in_fence_len = 0
+            offset += len(line)
+            continue
+
+        fence_match = _FENCE_OPEN_RE.match(body)
+        if fence_match:
+            marker = fence_match.group(1)
+            info = fence_match.group(2)
+            if marker[0] != "`" or "`" not in info:
+                in_fence_char = marker[0]
+                in_fence_len = len(marker)
+                offset += len(line)
+                continue
+
+        trimmed = body.strip()
+        if trimmed == AUTO_RULES_START:
+            latest_start = offset + body.index(AUTO_RULES_START)
+        elif trimmed == AUTO_RULES_END and latest_start is not None:
+            end_idx = offset + body.index(AUTO_RULES_END) + len(AUTO_RULES_END)
+            return latest_start, end_idx
+
+        offset += len(line)
+
+    return None
 
 
 def sync_auto_rules_md(rules_path: str, memory: NoiseMemory) -> str:

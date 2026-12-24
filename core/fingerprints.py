@@ -15,11 +15,112 @@ _FINDING_TAG_RE = re.compile(r"<!--\s*csr:finding\s+(.*?)-->", re.DOTALL)
 _OUTSIDE_DIFF_TAG_RE = re.compile(r"<!--\s*csr:outside-diff(?:\s+[^>]*)?-->", re.DOTALL)
 _KV_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_-]*)=([^\s]*)")
 _DISMISS_CMD_RE = re.compile(
-    r"(?<![A-Za-z0-9_])dismiss[ \t]+(F-\d+)[ \t]*:[ \t]*([^\r\n]+)",
-    re.IGNORECASE,
+    r"^[ \t]*(?:[-*][ \t]+)?dismiss[ \t]+(F-\d+)[ \t]*:[ \t]*([^\r\n]+)",
+    re.IGNORECASE | re.MULTILINE,
 )
-_SCORE_RE = re.compile(r"^([0-5])(?:/5)?$")
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+_FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
+_SCORE_RE = re.compile(r"\A([0-5])(?:/5)?\Z")
 _LINES_RE = re.compile(r"^(\d+)-(\d+)$")
+
+
+def _strip_markdown_fences_and_quotes(body: str) -> str:
+    """Replace Markdown fenced code blocks and blockquote lines with blank lines."""
+    out_lines: list[str] = []
+    in_fence_char = ""
+    in_fence_len = 0
+
+    for line in body.splitlines(keepends=True):
+        nl = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
+        content = line[:-len(nl)] if nl else line
+
+        if in_fence_char:
+            stripped = content.lstrip(" ")
+            indent = len(content) - len(stripped)
+            if (
+                indent <= 3
+                and stripped.startswith(in_fence_char * in_fence_len)
+                and stripped.rstrip(" \t").strip(in_fence_char) == ""
+            ):
+                in_fence_char = ""
+                in_fence_len = 0
+            out_lines.append(nl)
+            continue
+
+        fence_match = _FENCE_OPEN_RE.match(content)
+        if fence_match:
+            marker = fence_match.group(1)
+            info = fence_match.group(2)
+            # Per CommonMark, backtick fence info strings cannot contain backticks.
+            if marker[0] != "`" or "`" not in info:
+                in_fence_char = marker[0]
+                in_fence_len = len(marker)
+                out_lines.append(nl)
+                continue
+
+        if content.lstrip(" \t").startswith(">"):
+            out_lines.append(nl)
+            continue
+
+        out_lines.append(line)
+
+    return "".join(out_lines)
+
+
+def _find_inline_code_spans(text: str) -> list[tuple[int, int]]:
+    """Return ``(start, end)`` ranges of CommonMark inline code spans."""
+    spans: list[tuple[int, int]] = []
+    n = len(text)
+    i = 0
+    while i < n:
+        if text[i] != "`":
+            i += 1
+            continue
+        start = i
+        while i < n and text[i] == "`":
+            i += 1
+        tick_len = i - start
+        j = i
+        found_end: int | None = None
+        while j < n:
+            # Inline code spans do not cross blank lines (paragraph boundaries).
+            if text[j] == "\n":
+                k = j + 1
+                while k < n and text[k] in (" ", "\t", "\r"):
+                    k += 1
+                if k < n and text[k] == "\n":
+                    break
+            if text[j] == "`":
+                close_start = j
+                while j < n and text[j] == "`":
+                    j += 1
+                if j - close_start == tick_len:
+                    found_end = j
+                    break
+                continue
+            j += 1
+        if found_end is not None:
+            spans.append((start, found_end))
+            i = found_end
+    return spans
+
+
+def _mask_spans(text: str, spans: list[tuple[int, int]]) -> str:
+    """Replace characters inside ``spans`` with spaces while preserving newlines."""
+    if not spans:
+        return text
+    chars = list(text)
+    for start, end in spans:
+        for idx in range(start, end):
+            if chars[idx] not in ("\n", "\r"):
+                chars[idx] = " "
+    return "".join(chars)
+
+
+def _strip_markdown_non_metadata(body: str) -> str:
+    """Strip Markdown fences, blockquotes, and inline code before parsing CSR tags."""
+    cleaned = _strip_markdown_fences_and_quotes(body)
+    return _mask_spans(cleaned, _find_inline_code_spans(cleaned))
 
 
 def _normalize_file_path(path: str) -> str:
@@ -149,8 +250,9 @@ def parse_state_tag(body: str) -> dict[str, Any] | None:
     """Parse the last valid ``<!-- csr:state ... -->`` tag from a comment body."""
     if not body:
         return None
+    cleaned_body = _strip_markdown_non_metadata(body)
     parsed: dict[str, Any] | None = None
-    for match in _STATE_TAG_RE.finditer(body):
+    for match in _STATE_TAG_RE.finditer(cleaned_body):
         kv = dict(_KV_RE.findall(match.group(1)))
         if "round" not in kv or "commit" not in kv or "score" not in kv:
             continue
@@ -158,6 +260,8 @@ def parse_state_tag(body: str) -> dict[str, Any] | None:
             round_num = int(kv["round"])
             version = int(kv.get("version", "1"))
         except ValueError:
+            continue
+        if round_num < 0 or version < 1:
             continue
         commit = kv["commit"].strip()
         if not commit:
@@ -243,8 +347,10 @@ def encode_finding_tag(
         if s_val > 0 or e_val > 0:
             if s_val == 0:
                 s_val = e_val
-            if e_val < s_val:
+            elif e_val == 0:
                 e_val = s_val
+            elif e_val < s_val:
+                s_val, e_val = e_val, s_val
             parts.append(f"lines={s_val}-{e_val}")
     return f"<!-- {' '.join(parts)} -->"
 
@@ -253,8 +359,9 @@ def parse_finding_tags(body: str) -> list[dict[str, Any]]:
     """Extract all valid ``<!-- csr:finding ... -->`` tags from a comment body."""
     if not body:
         return []
+    cleaned_body = _strip_markdown_non_metadata(body)
     results: list[dict[str, Any]] = []
-    for match in _FINDING_TAG_RE.finditer(body):
+    for match in _FINDING_TAG_RE.finditer(cleaned_body):
         kv = dict(_KV_RE.findall(match.group(1)))
         finding_id = kv.get("id", "").strip()
         fp = kv.get("fp", "").strip()
@@ -264,9 +371,13 @@ def parse_finding_tags(body: str) -> list[dict[str, Any]]:
             version = int(kv.get("version", "1"))
         except ValueError:
             version = 1
+        if version < 1:
+            version = 1
         try:
             round_num = int(kv.get("round", "1"))
         except ValueError:
+            round_num = 1
+        if round_num < 0:
             round_num = 1
         entry: dict[str, Any] = {
             "version": version,
@@ -295,17 +406,20 @@ def parse_finding_tags(body: str) -> list[dict[str, Any]]:
 
 def has_outside_diff_tag(body: str) -> bool:
     """Return True if ``body`` carries the ``<!-- csr:outside-diff ... -->`` marker."""
-    return bool(body and _OUTSIDE_DIFF_TAG_RE.search(body))
+    if not body:
+        return False
+    return bool(_OUTSIDE_DIFF_TAG_RE.search(_strip_markdown_non_metadata(body)))
 
 
 def is_csr_metadata_comment(body: str) -> bool:
     """Return True if ``body`` contains any CSR state, finding, or outside-diff tag."""
     if not body:
         return False
+    cleaned = _strip_markdown_non_metadata(body)
     return bool(
-        _STATE_TAG_RE.search(body)
-        or _FINDING_TAG_RE.search(body)
-        or _OUTSIDE_DIFF_TAG_RE.search(body)
+        _STATE_TAG_RE.search(cleaned)
+        or _FINDING_TAG_RE.search(cleaned)
+        or _OUTSIDE_DIFF_TAG_RE.search(cleaned)
     )
 
 
@@ -313,8 +427,18 @@ def parse_dismiss_commands(body: str) -> list[tuple[str, str]]:
     """Parse ``dismiss <ID>: <reason>`` commands from comment text."""
     if not body:
         return []
+    stripped = _strip_markdown_fences_and_quotes(body)
+    code_spans = _find_inline_code_spans(stripped)
+    comment_spans = [
+        (m.start(), m.end())
+        for m in _HTML_COMMENT_RE.finditer(stripped)
+        if not any(s <= m.start() < e for s, e in code_spans)
+    ]
+    cleaned = _mask_spans(stripped, comment_spans)
     commands: list[tuple[str, str]] = []
-    for match in _DISMISS_CMD_RE.finditer(body):
+    for match in _DISMISS_CMD_RE.finditer(cleaned):
+        if any(s <= match.start() < e for s, e in code_spans):
+            continue
         finding_id = match.group(1).upper()
         reason = match.group(2).strip()
         if reason:

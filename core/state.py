@@ -5,6 +5,7 @@ from __future__ import annotations
 import posixpath
 import re
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 
 from core.fingerprints import (
     compute_finding_fp,
@@ -32,10 +33,25 @@ _FINDING_ID_NUM_RE = re.compile(r"^F-(\d+)$", re.IGNORECASE)
 _THUMBS_DOWN_TOKENS: frozenset[str] = frozenset({"-1", "thumbs_down"})
 _HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 _NON_REJECTION_REPLY_RE = re.compile(
-    r"^\s*(?:fixed|will\s+fix|fixing|done|addressed|updated|pushed|"
-    r"can\s+you\s+clarify|could\s+you\s+clarify|please\s+clarify)\b",
+    r"^\s*(?:(?:thanks|thank\s+you|thx|good\s+catch|great\s+catch|nice\s+catch|"
+    r"ack|acknowledged|ok|okay|sure|got\s+it|makes\s+sense|fair\s+point|sgtm|yep|yes)"
+    r"[,!.:;\s]+)?"
+    r"(?:i['’]?(?:ll|\s+will)\s+)?"
+    r"(?:fix(?:ed|ing)?|will\s+fix|done|addressed|updated|pushed|resolved|"
+    r"will\s+check|checking|will\s+look\s+into|looking\s+into|taking\s+a\s+look|"
+    r"investigating|can\s+you\s+clarify|could\s+you\s+clarify|please\s+clarify|"
+    r"what\s+do\s+you\s+mean)\b",
     re.IGNORECASE,
 )
+
+
+def _strip_blockquote_lines(text: str) -> str:
+    kept = [
+        line
+        for line in text.splitlines()
+        if not line.lstrip(" \t").startswith(">")
+    ]
+    return "\n".join(kept).strip()
 
 
 def _is_non_rejection_reply(text: str) -> bool:
@@ -89,11 +105,32 @@ def _finding_sort_key(finding_id: str) -> tuple[int, int, str]:
     return (1, 0, finding_id)
 
 
+def _parse_iso_timestamp(ts: str) -> datetime | None:
+    cleaned = ts.strip()
+    if not cleaned:
+        return None
+    if cleaned.endswith(("Z", "z")):
+        cleaned = cleaned[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(cleaned)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
 def _should_replace_comment(
     candidate_ts: str,
     best_ts: str,
 ) -> bool:
+    if best_ts and not candidate_ts:
+        return False
     if best_ts and candidate_ts:
+        cand_dt = _parse_iso_timestamp(candidate_ts)
+        best_dt = _parse_iso_timestamp(best_ts)
+        if cand_dt is not None and best_dt is not None:
+            return cand_dt >= best_dt
         return candidate_ts >= best_ts
     return True
 
@@ -120,7 +157,6 @@ def _apply_dismissal_rules(
     thumbs_down_logins: list[str] = []
     any_thumbs_down: list[str] = []
     author_replies: list[str] = []
-    non_author_reply_map: dict[str, str] = {}
     replies_by_login: dict[str, list[str]] = {}
 
     if thread is not None and root_comment is not None:
@@ -141,7 +177,7 @@ def _apply_dismissal_rules(
                 continue
             if is_csr_metadata_comment(comment.body):
                 continue
-            reply_text = comment.body.strip()
+            reply_text = _strip_blockquote_lines(comment.body)
             if not reply_text:
                 continue
             comment_login = comment.author_login.strip()
@@ -149,10 +185,6 @@ def _apply_dismissal_rules(
                 replies_by_login.setdefault(comment_login.lower(), []).append(reply_text)
             if _is_author(comment.author_login, pr_author_login):
                 author_replies.append(reply_text)
-            elif _is_verified_non_author(comment.author_login, pr_author_login):
-                non_author_reply_map.setdefault(
-                    comment_login.lower(), reply_text
-                )
 
     if severity == "P0":
         # Non-author explicit dismissal takes precedence over an earlier author dispute.
@@ -161,10 +193,11 @@ def _apply_dismissal_rules(
             finding.dismissal_reason = non_author_cmds[-1].reason
             return
         for login_key in non_author_thumbs_down:
-            if login_key in non_author_reply_map:
-                finding.status = "dismissed"
-                finding.dismissal_reason = non_author_reply_map[login_key]
-                return
+            for reply_text in reversed(replies_by_login.get(login_key, [])):
+                if not _is_non_rejection_reply(reply_text):
+                    finding.status = "dismissed"
+                    finding.dismissal_reason = reply_text
+                    return
 
         if is_addressed:
             return
@@ -172,9 +205,12 @@ def _apply_dismissal_rules(
             finding.status = "author_disputed_p0"
             finding.dismissal_reason = author_cmds[-1].reason
             return
-        if author_replies:
+        author_dispute_replies = [
+            reply_text for reply_text in author_replies if not _is_non_rejection_reply(reply_text)
+        ]
+        if author_dispute_replies:
             finding.status = "author_disputed_p0"
-            finding.dismissal_reason = author_replies[-1]
+            finding.dismissal_reason = author_dispute_replies[-1]
             return
         if author_thumbs_down:
             finding.status = "author_disputed_p0"
@@ -301,9 +337,13 @@ def sync_review_state(
         else:
             status = "addressed"
         if thread is not None:
-            file_path = thread.path
-            start_line = thread.start_line if thread.start_line is not None else (thread.line or 0)
-            end_line = thread.line if thread.line is not None else start_line
+            file_path = thread.path or str(tag.get("file") or "")
+            if thread.start_line is not None or thread.line is not None:
+                start_line = thread.start_line if thread.start_line is not None else (thread.line or 0)
+                end_line = thread.line if thread.line is not None else start_line
+            else:
+                start_line = int(tag.get("start_line") or 0)
+                end_line = int(tag.get("end_line") or start_line)
         else:
             file_path = str(tag.get("file") or "")
             start_line = int(tag.get("start_line") or 0)
@@ -558,11 +598,11 @@ def apply_pass2_verdicts(
             continue
 
         symbol = p1.evidence_symbols[0] if p1.evidence_symbols else ""
-        fp = (
-            out_v.fp.strip()
-            if (out_v.fp and out_v.fp.strip())
-            else compute_finding_fp(p1.file, symbol, p1.category, slugify_claim(p1.title or p1.claim))
-        )
+        raw_fp = out_v.fp.strip() if isinstance(out_v.fp, str) else ""
+        if raw_fp and "-->" not in raw_fp and not any(ch.isspace() for ch in raw_fp):
+            fp = raw_fp
+        else:
+            fp = compute_finding_fp(p1.file, symbol, p1.category, slugify_claim(p1.title or p1.claim))
         out_v.fp = fp
 
         if fp in existing_dismissed_fps:

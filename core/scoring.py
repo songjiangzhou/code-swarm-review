@@ -24,8 +24,31 @@ RISK_RANKS: dict[str, int] = {
     "HIGH": 3,
     "CRITICAL": 4,
 }
-_CRITICAL_P0_CATEGORIES: frozenset[str] = frozenset({"security", "data-loss"})
+_CRITICAL_P0_CATEGORIES: frozenset[str] = frozenset(
+    {
+        "security",
+        "data-loss",
+        "data-corruption",
+        "auth-bypass",
+        "authentication-bypass",
+        "authorization-bypass",
+        "privilege-escalation",
+        "sql-injection",
+        "command-injection",
+        "code-injection",
+        "injection",
+        "xss",
+        "ssrf",
+        "csrf",
+        "rce",
+        "path-traversal",
+        "secret-leak",
+        "credential-leak",
+    }
+)
 _GLOB_META_RE = re.compile(r"[*?[]")
+_NESTED_SET_OP_RE = re.compile(r"(--|&&|~~|\|\|)")
+_NEVER_MATCH_RE = re.compile(r"(?!)")
 
 
 def risk_rank(level: str) -> int:
@@ -37,7 +60,21 @@ def risk_rank(level: str) -> int:
 
 
 def _normalize_category(category: str) -> str:
-    return re.sub(r"[\s_]+", "-", category.strip().lower()).strip("-")
+    norm = re.sub(r"[\s_]+", "-", category.strip().lower())
+    return re.sub(r"-+", "-", norm).strip("-")
+
+
+def _is_critical_p0_category(category: str) -> bool:
+    norm = _normalize_category(category)
+    if norm in _CRITICAL_P0_CATEGORIES:
+        return True
+    return (
+        norm.startswith("security-")
+        or norm.endswith("-security")
+        or norm.endswith("-injection")
+        or "data-loss" in norm
+        or "data-corruption" in norm
+    )
 
 
 def compute_score(open_findings: list[TrackedFinding]) -> ScoreResult:
@@ -56,7 +93,7 @@ def compute_score(open_findings: list[TrackedFinding]) -> ScoreResult:
             continue
         if severity in blocking_counts:
             blocking_counts[severity] += 1
-            if severity == "P0" and _normalize_category(finding.category) in _CRITICAL_P0_CATEGORIES:
+            if severity == "P0" and _is_critical_p0_category(finding.category):
                 has_critical_p0 = True
 
     p0_count = blocking_counts["P0"]
@@ -102,16 +139,16 @@ def _normalize_posix_path(path: str) -> str:
 
 
 @lru_cache(maxsize=256)
-def _compile_path_glob(pattern: str) -> re.Pattern[str]:
+def _compile_path_glob(pattern: str, dir_only: bool = False) -> re.Pattern[str]:
     parts: list[str] = ["\\A"]
     i = 0
     n = len(pattern)
     while i < n:
-        if pattern.startswith("**/", i):
+        if pattern.startswith("**/", i) and (i == 0 or pattern[i - 1] == "/"):
             parts.append("(?:.+/)?")
             i += 3
         elif pattern.startswith("/**", i) and i + 3 == n:
-            parts.append("(?:/.*)?")
+            parts.append("/.*" if dir_only else "(?:/.*)?")
             i += 3
         elif pattern.startswith("**", i):
             parts.append(".*")
@@ -135,8 +172,9 @@ def _compile_path_glob(pattern: str) -> re.Pattern[str]:
                 i += 1
             else:
                 stuff = pattern[i + 1 : j].replace("\\", "\\\\")
+                stuff = _NESTED_SET_OP_RE.sub(lambda m: "\\" + m.group(0)[0] + m.group(0)[1], stuff)
                 if stuff.startswith("!"):
-                    stuff = "^" + stuff[1:]
+                    stuff = "^/" + stuff[1:]
                 elif stuff.startswith("^"):
                     stuff = "\\" + stuff
                 parts.append(f"[{stuff}]")
@@ -144,8 +182,13 @@ def _compile_path_glob(pattern: str) -> re.Pattern[str]:
         else:
             parts.append(re.escape(pattern[i]))
             i += 1
+    if dir_only and not pattern.endswith("/**"):
+        parts.append("/.*")
     parts.append("\\Z")
-    return re.compile("".join(parts))
+    try:
+        return re.compile("".join(parts))
+    except re.error:
+        return _NEVER_MATCH_RE
 
 
 def _matches_exclude_pattern(path: str, pattern: str) -> bool:
@@ -165,10 +208,10 @@ def _matches_exclude_pattern(path: str, pattern: str) -> bool:
         return norm_path == norm_pat or norm_path.startswith(f"{norm_pat}/")
 
     if trailing_slash:
-        norm_pat = f"{norm_pat}/**"
+        return _compile_path_glob(norm_pat, dir_only=True).match(norm_path) is not None
     if "/" not in norm_pat:
         return fnmatch.fnmatchcase(PurePosixPath(norm_path).name, norm_pat)
-    return _compile_path_glob(norm_pat).match(norm_path) is not None
+    return _compile_path_glob(norm_pat, dir_only=False).match(norm_path) is not None
 
 
 def evaluate_auto_approve(
@@ -188,13 +231,15 @@ def evaluate_auto_approve(
         reasons.append("auto_approve is disabled in config")
     if not capabilities.supports_approve:
         reasons.append("SCM adapter does not support approve_pr")
-    if score_result.score != 5:
+    if score_result.score != 5 or not score_result.merge_allowed:
         reasons.append(f"confidence score is {score_result.score}/5 (requires 5/5)")
     if pr_info.state.strip().upper() != "OPEN":
         reasons.append(f"PR state is {pr_info.state!r} (requires 'OPEN')")
     if pr_info.is_draft:
         reasons.append("PR is a draft")
-    if not current_head_sha or not pr_info.head_sha or current_head_sha != pr_info.head_sha:
+    cur_sha = current_head_sha.strip()
+    pr_sha = pr_info.head_sha.strip()
+    if not cur_sha or not pr_sha or cur_sha != pr_sha:
         reasons.append("PR head SHA moved since review started")
 
     try:
@@ -217,6 +262,14 @@ def evaluate_auto_approve(
     ]
     if disputed_ids:
         reasons.append(f"unresolved author-disputed P0 findings: {', '.join(disputed_ids)}")
+
+    if open_findings:
+        recomputed = compute_score(open_findings)
+        if recomputed.score != 5 or not recomputed.merge_allowed:
+            if score_result.score == 5 and score_result.merge_allowed:
+                reasons.append(
+                    f"open findings contain unresolved blocking issues (recomputed score {recomputed.score}/5)"
+                )
 
     matched_paths: list[str] = []
     for path in changed_paths:

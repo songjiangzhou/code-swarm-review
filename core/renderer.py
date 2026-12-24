@@ -21,6 +21,27 @@ _SEVERITY_BADGES: dict[str, str] = {
     "P2": "**[P2 Medium]**",
 }
 _BACKTICK_RUN_RE = re.compile(r"`+")
+_CSR_HTML_TAG_OPEN_RE = re.compile(r"<!--(\s*csr:)", re.IGNORECASE)
+
+
+def _neutralize_csr_tags(text: str) -> str:
+    """Prevent untrusted prose from forging CSR HTML metadata comments."""
+    return _CSR_HTML_TAG_OPEN_RE.sub(r"&lt;!--\1", text)
+
+
+def _inline_code(text: str) -> str:
+    """Wrap ``text`` in a backtick-safe CommonMark inline code span."""
+    runs = [len(m.group(0)) for m in _BACKTICK_RUN_RE.finditer(text)]
+    delim = "`" * ((max(runs) + 1) if runs else 1)
+    if text.startswith("`") or text.endswith("`") or (text.startswith(" ") and text.endswith(" ") and text.strip()):
+        return f"{delim} {text} {delim}"
+    return f"{delim}{text}{delim}"
+
+
+def _normalize_line_bounds(start_line: int, end_line: int) -> tuple[int, int]:
+    if start_line > 0 and end_line > 0 and end_line < start_line:
+        return end_line, start_line
+    return start_line, end_line
 
 
 def _severity_rank(severity: str) -> int:
@@ -50,7 +71,9 @@ def _is_open(finding: TrackedFinding) -> bool:
 
 
 def _safe_tag_token(value: str, fallback: str) -> str:
-    cleaned = re.sub(r"\s+", "-", value.strip()).replace("-->", "")
+    cleaned = re.sub(r"\s+", "-", value.strip())
+    while "-->" in cleaned:
+        cleaned = cleaned.replace("-->", "")
     return cleaned or fallback
 
 
@@ -88,6 +111,7 @@ def _finding_tag_for(
         tag_commit = commit_sha.strip()
     if tag_commit:
         tag_commit = _safe_tag_token(tag_commit, "") or None
+    start_line, end_line = _normalize_line_bounds(finding.start_line, finding.end_line)
     return encode_finding_tag(
         finding_id=finding.id,
         fp=finding.fp,
@@ -97,8 +121,8 @@ def _finding_tag_for(
         round_num=tag_round,
         commit=tag_commit,
         file_path=finding.file,
-        start_line=finding.start_line,
-        end_line=finding.end_line,
+        start_line=start_line,
+        end_line=end_line,
     )
 
 
@@ -127,18 +151,20 @@ def _format_location(finding: TrackedFinding) -> str:
     file_path = finding.file.strip()
     if not file_path:
         return "`(unknown location)`"
-    if finding.start_line > 0 and finding.end_line > finding.start_line:
-        return f"`{file_path}:{finding.start_line}-{finding.end_line}`"
-    if finding.start_line > 0:
-        return f"`{file_path}:{finding.start_line}`"
-    return f"`{file_path}`"
+    start_line, end_line = _normalize_line_bounds(finding.start_line, finding.end_line)
+    if start_line > 0 and end_line > start_line:
+        return _inline_code(f"{file_path}:{start_line}-{end_line}")
+    if start_line > 0:
+        return _inline_code(f"{file_path}:{start_line}")
+    return _inline_code(file_path)
 
 
 def _format_line_range(finding: TrackedFinding) -> str:
-    if finding.start_line > 0 and finding.end_line > finding.start_line:
-        return f"L{finding.start_line}-L{finding.end_line}"
-    if finding.start_line > 0:
-        return f"L{finding.start_line}"
+    start_line, end_line = _normalize_line_bounds(finding.start_line, finding.end_line)
+    if start_line > 0 and end_line > start_line:
+        return f"L{start_line}-L{end_line}"
+    if start_line > 0:
+        return f"L{start_line}"
     return "file"
 
 
@@ -148,7 +174,8 @@ def _short_sha(sha: str) -> str:
 
 
 def _finding_title(finding: TrackedFinding) -> str:
-    return finding.title.strip() or finding.category.strip() or finding.id
+    raw = finding.title.strip() or finding.category.strip() or finding.id
+    return _neutralize_csr_tags(raw)
 
 
 def _render_fix_blocks(
@@ -158,7 +185,7 @@ def _render_fix_blocks(
 ) -> list[str]:
     blocks: list[str] = []
     if finding.suggested_fix and finding.suggested_fix.strip():
-        blocks.append(f"**Suggested fix:** {finding.suggested_fix.strip()}")
+        blocks.append(f"**Suggested fix:** {_neutralize_csr_tags(finding.suggested_fix.strip())}")
     if finding.suggested_fix_code and finding.suggested_fix_code.strip():
         lang = "suggestion" if supports_suggestions else ""
         blocks.append(_fence_code_block(finding.suggested_fix_code, lang=lang))
@@ -220,7 +247,7 @@ def _render_folded_in_diff_section(
     )
 
     for file_path in ordered_files:
-        lines.extend(["", f"##### `{file_path}`"])
+        lines.extend(["", f"##### {_inline_code(file_path)}"])
         for finding in grouped[file_path]:
             dispute_note = (
                 " *(author-disputed P0 — requires non-author sign-off)*"
@@ -230,14 +257,15 @@ def _render_folded_in_diff_section(
             lines.append("")
             lines.append(
                 f"{_severity_badge(finding.severity)} `{finding.id}` "
-                f"(`{_format_line_range(finding)}`, {finding.category}) — "
+                f"(`{_format_line_range(finding)}`, {_neutralize_csr_tags(finding.category)}) — "
                 f"**{_finding_title(finding)}**{dispute_note}"
             )
             if finding.claim and finding.claim.strip():
                 lines.append("")
-                lines.append(finding.claim.strip())
+                lines.append(_neutralize_csr_tags(finding.claim.strip()))
+            # Top-level summary comments cannot render inline SCM suggestion widgets.
             for block in _render_fix_blocks(
-                finding, supports_suggestions=capabilities.supports_suggestions
+                finding, supports_suggestions=False
             ):
                 lines.append("")
                 lines.append(block)
@@ -273,6 +301,7 @@ def render_summary_markdown(
 ) -> str:
     """Render the Greptile-style top-level PR summary comment."""
     sorted_all = _sort_findings(open_findings)
+    tag_source = _sort_findings(all_findings) if all_findings is not None else sorted_all
     active_open = [f for f in sorted_all if _is_open(f)]
     merged_history = _normalize_round_history(round_history)
     if pr_info.head_sha.strip():
@@ -280,12 +309,12 @@ def render_summary_markdown(
     resolved_dismissed_ids = (
         list(dismissed_ids)
         if dismissed_ids is not None
-        else [f.id for f in sorted_all if f.status.strip().lower() == "dismissed"]
+        else [f.id for f in tag_source if f.status.strip().lower() == "dismissed"]
     )
     resolved_addressed_ids = (
         list(addressed_ids)
         if addressed_ids is not None
-        else [f.id for f in sorted_all if f.status.strip().lower() == "addressed"]
+        else [f.id for f in tag_source if f.status.strip().lower() == "addressed"]
     )
     sections: list[str] = [
         f"### Confidence Score: {score_result.score}/5",
@@ -293,7 +322,7 @@ def render_summary_markdown(
         score_result.verdict,
     ]
 
-    cleaned_warnings = [w.strip() for w in (warnings or []) if w and w.strip()]
+    cleaned_warnings = [_neutralize_csr_tags(w.strip()) for w in (warnings or []) if w and w.strip()]
     if cleaned_warnings:
         sections.extend(["", "#### Warnings", ""])
         for warning in cleaned_warnings:
@@ -335,7 +364,14 @@ def render_summary_markdown(
                     )
                 )
 
-    sections.extend(["", "#### Summary", "", pr_summary_text.strip() or "No summary provided."])
+    sections.extend(
+        [
+            "",
+            "#### Summary",
+            "",
+            _neutralize_csr_tags(pr_summary_text.strip()) or "No summary provided.",
+        ]
+    )
 
     mermaid_block = _render_mermaid_block(mermaid_diagram)
     if mermaid_block:
@@ -360,7 +396,6 @@ def render_summary_markdown(
     # Preserve closed in_diff finding tags when inline comments are unsupported so
     # in-place edits never erase dismissed/addressed fingerprints or adoption metadata.
     if not capabilities.supports_inline_comments:
-        tag_source = _sort_findings(all_findings) if all_findings is not None else sorted_all
         closed_in_diff = [
             f
             for f in tag_source
@@ -402,23 +437,24 @@ def render_inline_comments(
 
     comments: list[InlineComment] = []
     for finding in in_diff_open:
+        norm_start, norm_end = _normalize_line_bounds(finding.start_line, finding.end_line)
         line = (
-            finding.end_line
-            if finding.end_line > 0
-            else (finding.start_line if finding.start_line > 0 else 1)
+            norm_end
+            if norm_end > 0
+            else (norm_start if norm_start > 0 else 1)
         )
         start_line = (
-            finding.start_line
-            if finding.start_line > 0 and finding.end_line > finding.start_line
+            norm_start
+            if norm_start > 0 and norm_end > norm_start
             else None
         )
 
         body_parts: list[str] = [
             f"{_severity_badge(finding.severity)} `{finding.id}` — "
-            f"**{_finding_title(finding)}** ({finding.category})"
+            f"**{_finding_title(finding)}** ({_neutralize_csr_tags(finding.category)})"
         ]
         if finding.claim and finding.claim.strip():
-            body_parts.extend(["", finding.claim.strip()])
+            body_parts.extend(["", _neutralize_csr_tags(finding.claim.strip())])
         if finding.status.strip().lower() == "author_disputed_p0":
             body_parts.extend(
                 ["", "*Author-disputed P0: requires non-author reviewer sign-off.*"]
@@ -504,15 +540,20 @@ def render_outside_diff_markdown(
         advisory_note = (
             " *(advisory)*" if finding.severity.strip().upper() == "P2" else ""
         )
+        dispute_note = (
+            " *(author-disputed P0 — requires non-author sign-off)*"
+            if finding.status.strip().lower() == "author_disputed_p0"
+            else ""
+        )
         lines.extend(
             [
                 "",
-                f"{_severity_badge(finding.severity)} `{finding.id}` ({finding.category}) "
-                f"at {_format_location(finding)} — **{_finding_title(finding)}**{advisory_note}",
+                f"{_severity_badge(finding.severity)} `{finding.id}` ({_neutralize_csr_tags(finding.category)}) "
+                f"at {_format_location(finding)} — **{_finding_title(finding)}**{advisory_note}{dispute_note}",
             ]
         )
         if finding.claim and finding.claim.strip():
-            lines.extend(["", finding.claim.strip()])
+            lines.extend(["", _neutralize_csr_tags(finding.claim.strip())])
         for block in _render_fix_blocks(finding, supports_suggestions=False):
             lines.extend(["", block])
         lines.extend(

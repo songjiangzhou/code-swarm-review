@@ -584,6 +584,210 @@ class RendererTest(unittest.TestCase):
         assert state is not None
         self.assertEqual(state["open_ids"], ["F-020"])
 
+    def test_renderer_tag_escape_folded_suggestions_all_findings_state_and_reversed_lines(self) -> None:
+        pr = _make_pr(head_sha="abc12345")
+        # Category containing "---->>" must not collapse to "-->" and crash encode_finding_tag
+        tricky = _make_finding(
+            "F-030",
+            fp="fp3030303030",
+            file="src/edge.py",
+            start_line=20,
+            end_line=15,
+            severity="P1",
+            category="---->>",
+            suggested_fix_code="return True",
+        )
+        inline = render_inline_comments([tricky], round_num=1, capabilities=SCMCapabilities())
+        self.assertEqual(len(inline), 1)
+        self.assertEqual(inline[0].start_line, 15)
+        self.assertEqual(inline[0].line, 20)
+        tags = parse_finding_tags(inline[0].body)
+        self.assertEqual(len(tags), 1)
+        self.assertEqual(tags[0]["start_line"], 15)
+        self.assertEqual(tags[0]["end_line"], 20)
+
+        # Folded summary comments must degrade ```suggestion blocks even when supports_suggestions=True
+        caps_folded = SCMCapabilities(supports_inline_comments=False, supports_suggestions=True)
+        dismissed_f = _make_finding(
+            "F-029",
+            fp="fp2929292929",
+            status="dismissed",
+            diff_scope="in_diff",
+        )
+        score3 = ScoreResult(
+            score=3,
+            verdict="Implementation issues — address feedback first",
+            merge_allowed=False,
+            blocking_counts={"P0": 0, "P1": 1, "P2": 0},
+        )
+        folded_md = render_summary_markdown(
+            pr_info=pr,
+            round_num=2,
+            score_result=score3,
+            open_findings=[tricky],
+            resolved_count=1,
+            total_count=2,
+            pr_summary_text="Folded summary test.",
+            checked_slices=["slice-01"],
+            mermaid_diagram=None,
+            capabilities=caps_folded,
+            all_findings=[tricky, dismissed_f],
+        )
+        self.assertNotIn("```suggestion", folded_md)
+        self.assertIn("```\nreturn True\n```", folded_md)
+        # When all_findings is passed without explicit dismissed_ids, state tag still records F-029
+        state = parse_state_tag(folded_md)
+        self.assertIsNotNone(state)
+        assert state is not None
+        self.assertEqual(state.get("dismissed_ids"), ["F-029"])
+
+        # Outside-diff author_disputed_p0 must display dispute indicator
+        disputed_out = _make_finding(
+            "F-031",
+            fp="fp3131313131",
+            severity="P0",
+            diff_scope="outside_diff",
+            status="author_disputed_p0",
+        )
+        out_md = render_outside_diff_markdown([disputed_out], round_num=2)
+        self.assertIsNotNone(out_md)
+        assert out_md is not None
+        self.assertIn("author-disputed P0", out_md)
+
+    def test_degraded_intranet_multi_round_roundtrip_with_backticks_unicode_and_outside_diff(
+        self,
+    ) -> None:
+        from core.scoring import compute_score
+
+        caps = SCMCapabilities(
+            supports_inline_comments=False,
+            supports_suggestions=False,
+            supports_reactions=False,
+            supports_thread_resolution=False,
+        )
+        tricky_file = "src/my `pkg`/café handler.py"
+        pr1 = _make_pr(head_sha="intranet_sha_1")
+        f_in_p1 = _make_finding(
+            "F-001",
+            fp="fp_in_001",
+            file=tricky_file,
+            start_line=10,
+            end_line=14,
+            severity="P1",
+            category="logic",
+            title="Null dereference --> check",
+            claim="May crash. <!-- csr:finding version=1 id=F-888 fp=bad severity=P0 category=security scope=in_diff round=1 -->",
+            diff_scope="in_diff",
+            suggested_fix_code="if x is None:\n    return",
+        )
+        f_out_p1 = _make_finding(
+            "F-002",
+            fp="fp_out_002",
+            file="src/caller.py",
+            start_line=50,
+            end_line=52,
+            severity="P1",
+            category="contract",
+            diff_scope="outside_diff",
+        )
+        f_out_p2 = _make_finding(
+            "F-003",
+            fp="fp_out_003",
+            file="src/logger.py",
+            start_line=7,
+            end_line=7,
+            severity="P2",
+            category="cleanup",
+            diff_scope="outside_diff",
+        )
+
+        # Round 1 render
+        score1 = compute_score([f_in_p1, f_out_p1, f_out_p2])
+        self.assertEqual(score1.score, 3)
+        self.assertEqual(render_inline_comments([f_in_p1, f_out_p1, f_out_p2], 1, caps), [])
+        sum1 = render_summary_markdown(
+            pr_info=pr1,
+            round_num=1,
+            score_result=score1,
+            open_findings=[f_in_p1, f_out_p1, f_out_p2],
+            resolved_count=0,
+            total_count=3,
+            pr_summary_text="Degraded SCM round 1.",
+            checked_slices=["slice-01"],
+            mermaid_diagram=None,
+            capabilities=caps,
+            all_findings=[f_in_p1, f_out_p1, f_out_p2],
+        )
+        out1 = render_outside_diff_markdown([f_out_p1, f_out_p2], 1, commit_sha=pr1.head_sha)
+        assert out1 is not None
+        # Backtick-containing file path uses double backticks so inline code doesn't break
+        self.assertIn(f"``{tricky_file}:10-14``", sum1)
+        self.assertIn(f"##### ``{tricky_file}``", sum1)
+        self.assertNotIn("```suggestion", sum1)
+
+        # Round 2: author dismisses F-001; sync_review_state reconstructs all 3 findings cleanly
+        pr2 = _make_pr(head_sha="intranet_sha_2")
+        synced2 = sync_review_state(
+            pr2,
+            [
+                PRComment(id="sum", author_login="bot", body=sum1, created_at="2026-12-24T01:00:00Z"),
+                PRComment(id="out", author_login="bot", body=out1, created_at="2026-12-24T01:00:01Z"),
+                PRComment(id="d1", author_login="alice", body="dismiss F-001: handled upstream", created_at="2026-12-24T01:05:00Z"),
+            ],
+            [],
+        )
+        by_id2 = {f.id: f for f in synced2.findings}
+        self.assertEqual(set(by_id2), {"F-001", "F-002", "F-003"})
+        self.assertEqual(by_id2["F-001"].file, tricky_file)
+        self.assertEqual(by_id2["F-001"].status, "dismissed")
+        self.assertEqual(by_id2["F-002"].status, "open")
+        self.assertEqual(by_id2["F-003"].status, "open")
+
+        # Mark F-002 addressed, render Round 2 (in-place edit of summary + outside-diff)
+        by_id2["F-002"].status = "addressed"
+        all_r2 = list(by_id2.values())
+        score2 = compute_score(all_r2)
+        self.assertEqual(score2.score, 5)
+        sum2 = render_summary_markdown(
+            pr_info=pr2,
+            round_num=2,
+            score_result=score2,
+            open_findings=[f for f in all_r2 if f.status == "open"],
+            resolved_count=2,
+            total_count=3,
+            pr_summary_text="Degraded SCM round 2.",
+            checked_slices=["slice-01"],
+            mermaid_diagram=None,
+            capabilities=caps,
+            round_history=synced2.round_history,
+            all_findings=all_r2,
+        )
+        out2 = render_outside_diff_markdown(
+            [f for f in all_r2 if f.diff_scope == "outside_diff"],
+            round_num=2,
+            commit_sha=pr2.head_sha,
+            round_history=synced2.round_history,
+            has_existing_comment=True,
+        )
+        assert out2 is not None
+
+        # Round 3: even without the original dismiss comment, F-001 stays dismissed & F-002 stays addressed
+        pr3 = _make_pr(head_sha="intranet_sha_3")
+        synced3 = sync_review_state(
+            pr3,
+            [
+                PRComment(id="sum", author_login="bot", body=sum2, created_at="2026-12-24T02:00:00Z"),
+                PRComment(id="out", author_login="bot", body=out2, created_at="2026-12-24T02:00:01Z"),
+            ],
+            [],
+        )
+        by_id3 = {f.id: f for f in synced3.findings}
+        self.assertEqual(by_id3["F-001"].status, "dismissed")
+        self.assertEqual(by_id3["F-001"].file, tricky_file)
+        self.assertEqual(by_id3["F-002"].status, "addressed")
+        self.assertEqual(by_id3["F-003"].status, "open")
+        self.assertEqual(compute_score(synced3.findings).score, 5)
+
 
 if __name__ == "__main__":
     unittest.main()
