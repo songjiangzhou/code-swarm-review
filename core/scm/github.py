@@ -61,7 +61,7 @@ _REVIEW_THREADS_QUERY = """\
 query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
   repository(owner: $owner, name: $repo) {
     pullRequest(number: $number) {
-      reviewThreads(first: 100, after: $cursor) {
+      reviewThreads(first: 50, after: $cursor) {
         pageInfo {
           hasNextPage
           endCursor
@@ -75,7 +75,7 @@ query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
           startLine
           originalLine
           originalStartLine
-          comments(first: 100) {
+          comments(first: 50) {
             pageInfo {
               hasNextPage
               endCursor
