@@ -1,0 +1,117 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - ready_for_review
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  core-tests:
+    name: Core Unit & E2E Tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Configure git identity for temp-repo E2E tests
+        run: |
+          git config --global user.name "CI Test"
+          git config --global user.email "ci@example.com"
+
+      - name: Run full test suite (strict warnings & C locale)
+        env:
+          LC_ALL: C
+          LANG: C
+        run: python3 -W error -m unittest discover -s tests -v
+
+  python-310-compat:
+    name: Python 3.10 Compatibility
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Configure git identity for temp-repo E2E tests
+        run: |
+          git config --global user.name "CI Test"
+          git config --global user.email "ci@example.com"
+
+      - name: Run full test suite on Python 3.10 floor
+        env:
+          LC_ALL: C
+          LANG: C
+        run: python3 -W error -m unittest discover -s tests -q
+
+  architecture-and-skill-guards:
+    name: Architecture & Skill Contract Guards
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify stdlib-only core, SCM decoupling & project-local skills
+        run: |
+          python3 - <<'PY'
+          import ast
+          import sys
+          from pathlib import Path
+
+          stdlib = set(sys.stdlib_module_names)
+          for py in sorted(Path("core").rglob("*.py")):
+              tree = ast.parse(py.read_text(encoding="utf-8"), filename=str(py))
+              for node in ast.walk(tree):
+                  if isinstance(node, ast.Import):
+                      for alias in node.names:
+                          top = alias.name.split(".")[0]
+                          assert top in stdlib or top == "core", f"Non-stdlib import {alias.name} in {py}"
+                  elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                      top = node.module.split(".")[0]
+                      assert top in stdlib or top == "core", f"Non-stdlib import {node.module} in {py}"
+              if py.as_posix() != "core/scm/github.py":
+                  src = py.read_text(encoding="utf-8")
+                  assert '"gh"' not in src and "'gh'" not in src, f"Hardcoded gh CLI in {py}"
+
+          for skill in ("swarm-review", "review-feedback-sync"):
+              link = Path(".agents/skills") / skill / "SKILL.md"
+              assert link.is_file(), f"Missing project-local skill: {link}"
+              text = link.read_text(encoding="utf-8")
+              assert text.startswith("---\n"), f"Missing frontmatter in {link}"
+              assert f"name: {skill}" in text, f"Missing name field in {link}"
+              assert "description: Use when " in text, f"Invalid description trigger in {link}"
+
+          print("All architecture & skill contract guards passed.")
+          PY
+
+      - name: Run CLI & Skills/Docs contract test
+        run: python3 -W error -m unittest tests.test_cli_e2e.TestCLIEndToEnd.test_docs_skills_and_prompts_cli_contract_matches_build_parser -v
