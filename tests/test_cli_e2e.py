@@ -3689,5 +3689,219 @@ class TestCLIEndToEnd(unittest.TestCase):
                     )
 
 
+    def test_preflight_without_default_branch_ref_fails_closed_on_scm_options(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = tmp_path / "repo"
+            state_file = tmp_path / "scm-state.json"
+            repo.mkdir(parents=True, exist_ok=True)
+            _git(repo, "init", "-b", "pr-only")
+            _git(repo, "config", "user.email", "test@example.com")
+            _git(repo, "config", "user.name", "Test User")
+
+            cfg = {
+                "scm": {
+                    "provider": "test-plugin",
+                    "plugin_module": "tests.test_cli_e2e:FileBackedSCMAdapter",
+                    "options": {"state_file": str(state_file)},
+                }
+            }
+            (repo / ".csr").mkdir(parents=True, exist_ok=True)
+            (repo / ".csr" / "config.json").write_text(
+                json.dumps(cfg, indent=2) + "\n", encoding="utf-8"
+            )
+            (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "pr-only commit")
+            head_sha = _git(repo, "rev-parse", "HEAD")
+
+            adapter = FileBackedSCMAdapter(str(repo), {"state_file": str(state_file)})
+            adapter.seed_pr(
+                PRInfo(
+                    id="PR_931",
+                    number=931,
+                    title="No default branch ref",
+                    body="",
+                    url="https://example.test/pr/931",
+                    state="OPEN",
+                    is_draft=False,
+                    author_login="alice",
+                    base_branch="pr-only",
+                    head_branch="pr-only",
+                    base_sha=head_sha,
+                    head_sha=head_sha,
+                ),
+                full_diff="",
+            )
+
+            proc_no_provider = _run_cli("preflight", "--pr", "931", "--repo-root", str(repo))
+            self.assertNotEqual(proc_no_provider.returncode, 0)
+            err_no_provider = proc_no_provider.stderr.lower()
+            self.assertIn("scm.plugin_module", err_no_provider)
+            self.assertIn("scm.options", err_no_provider)
+            self.assertIn("--trust-working-tree-plugin", err_no_provider)
+
+            proc_with_provider = _run_cli(
+                "preflight", "--pr", "931", "--repo-root", str(repo), "--provider", "github"
+            )
+            self.assertNotEqual(proc_with_provider.returncode, 0)
+            err_with_provider = proc_with_provider.stderr.lower()
+            self.assertNotIn("scm.plugin_module", err_with_provider)
+            self.assertIn("scm.options", err_with_provider)
+            self.assertIn("--trust-working-tree-plugin", err_with_provider)
+
+            # With --trust-working-tree-plugin, preflight proceeds.
+            pf_path = tmp_path / "pf.json"
+            proc_trusted = _run_cli(
+                "preflight",
+                "--pr", "931",
+                "--repo-root", str(repo),
+                "--trust-working-tree-plugin",
+                "--out", str(pf_path),
+            )
+            self.assertEqual(proc_trusted.returncode, 0, proc_trusted.stderr)
+            _run_cli("cleanup", "--preflight", str(pf_path))
+
+            # Even with no plugin_module, non-empty scm.options must still fail closed.
+            cfg_opts_only = {"scm": {"provider": "github", "options": {"state_file": str(state_file)}}}
+            (repo / ".csr" / "config.json").write_text(
+                json.dumps(cfg_opts_only, indent=2) + "\n", encoding="utf-8"
+            )
+            proc_opts_only = _run_cli("preflight", "--pr", "931", "--repo-root", str(repo))
+            self.assertNotEqual(proc_opts_only.returncode, 0)
+            err_opts_only = proc_opts_only.stderr.lower()
+            self.assertNotIn("scm.plugin_module", err_opts_only)
+            self.assertIn("scm.options", err_opts_only)
+            self.assertIn("--trust-working-tree-plugin", err_opts_only)
+
+    def test_sync_fetch_orders_round_commit_timestamps_by_utc_not_lexicographically(self) -> None:
+        from core.state import is_newer_or_equal_timestamp
+
+        # 2026-12-24T12:00:00+02:00 == 10:00:00Z, which is earlier than 11:00:00Z.
+        self.assertFalse(
+            is_newer_or_equal_timestamp("2026-12-24T12:00:00+02:00", "2026-12-24T11:00:00Z")
+        )
+        self.assertTrue(
+            is_newer_or_equal_timestamp("2026-12-24T11:00:00Z", "2026-12-24T12:00:00+02:00")
+        )
+        self.assertFalse(is_newer_or_equal_timestamp("", "2026-12-24T11:00:00Z"))
+        self.assertTrue(is_newer_or_equal_timestamp("2026-12-24T11:00:00Z", ""))
+        self.assertTrue(is_newer_or_equal_timestamp("", ""))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = tmp_path / "repo"
+            state_file = tmp_path / "scm-state.json"
+            base_sha = _init_repo_with_config(repo, state_file)
+
+            adapter = FileBackedSCMAdapter(str(repo), {"state_file": str(state_file)})
+            sample_diff = (
+                "diff --git a/src/app.py b/src/app.py\n"
+                "--- a/src/app.py\n"
+                "+++ b/src/app.py\n"
+                "@@ -1,2 +1,3 @@\n"
+                " def process(user):\n"
+                "+    if not user: return ''\n"
+                "     return user['name']\n"
+            )
+            adapter.seed_pr(
+                PRInfo(
+                    id="PR_932",
+                    number=932,
+                    title="Mixed timezone state comments",
+                    body="",
+                    url="https://example.test/pr/932",
+                    state="MERGED",
+                    is_draft=False,
+                    author_login="alice",
+                    base_branch="main",
+                    head_branch="feat/tz-order",
+                    base_sha=base_sha,
+                    head_sha="head_932",
+                    merge_commit_sha="merge_932",
+                    merged_at="2026-12-24T15:00:00Z",
+                ),
+                full_diff=sample_diff,
+                range_diffs={
+                    ("r1_utc_newer", "head_932"): sample_diff,
+                    ("r2_utc_newer", "head_932"): sample_diff,
+                    ("r1_tz_older", "head_932"): sample_diff,
+                    ("r2_tz_older", "head_932"): sample_diff,
+                },
+                comments=[
+                    PRComment(
+                        id="sum-932-utc-newer",
+                        author_login="csr-bot",
+                        body=(
+                            "<!-- csr:state version=1 round=2 commit=r2_utc_newer "
+                            "score=4/5 open=F-001,F-002 history=1:r1_utc_newer -->"
+                        ),
+                        created_at="2026-12-24T11:00:00Z",
+                    ),
+                    PRComment(
+                        id="sum-932-tz-older",
+                        author_login="csr-bot",
+                        body=(
+                            "<!-- csr:state version=1 round=2 commit=r2_tz_older "
+                            "score=4/5 open=F-001,F-002 history=1:r1_tz_older -->"
+                        ),
+                        created_at="2026-12-24T12:00:00+02:00",
+                    ),
+                ],
+                threads=[
+                    ReviewThread(
+                        id="th-932-1",
+                        path="src/app.py",
+                        line=2,
+                        start_line=2,
+                        comments=[
+                            PRComment(
+                                id="rc-932-1",
+                                author_login="csr-bot",
+                                body=(
+                                    "Round 1 finding\n"
+                                    "<!-- csr:finding version=1 id=F-001 fp=fp932a "
+                                    "severity=P1 category=null-safety scope=in_diff round=1 -->"
+                                ),
+                                created_at="2026-12-24T09:00:00Z",
+                            )
+                        ],
+                    ),
+                    ReviewThread(
+                        id="th-932-2",
+                        path="src/app.py",
+                        line=2,
+                        start_line=2,
+                        comments=[
+                            PRComment(
+                                id="rc-932-2",
+                                author_login="csr-bot",
+                                body=(
+                                    "Round 2 finding\n"
+                                    "<!-- csr:finding version=1 id=F-002 fp=fp932b "
+                                    "severity=P1 category=null-safety scope=in_diff round=2 -->"
+                                ),
+                                created_at="2026-12-24T11:00:00Z",
+                            )
+                        ],
+                    ),
+                ],
+            )
+
+            out_path = tmp_path / "tz-order-harvest.json"
+            proc = _run_cli(
+                "sync-fetch",
+                "--target-branch", "main",
+                "--date", "2026-12-24",
+                "--repo-root", str(repo),
+                "--out", str(out_path),
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            harvest = json.loads(out_path.read_text(encoding="utf-8"))
+            by_id = {f["finding_id"]: f for f in harvest["findings"]}
+            self.assertEqual(by_id["F-001"]["reviewed_commit"], "r1_utc_newer")
+            self.assertEqual(by_id["F-002"]["reviewed_commit"], "r2_utc_newer")
+
+
 if __name__ == "__main__":
     unittest.main()

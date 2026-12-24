@@ -50,7 +50,13 @@ from core.renderer import (
 from core.scm import SCMAdapter, SCMError, load_adapter
 from core.scoring import compute_score, evaluate_auto_approve, risk_rank
 from core.slicer import build_slices, parse_unified_diff
-from core.state import OPEN_STATUSES, apply_pass2_verdicts, dedup_pass1_findings, sync_review_state
+from core.state import (
+    OPEN_STATUSES,
+    apply_pass2_verdicts,
+    dedup_pass1_findings,
+    is_newer_or_equal_timestamp,
+    sync_review_state,
+)
 from core.worktree import ReviewCheckout, _validate_pr_id, cleanup_checkout, prepare_checkout
 
 _THUMBS_UP_TOKENS: frozenset[str] = frozenset({"+1", "thumbs_up"})
@@ -254,15 +260,23 @@ def _validate_bootstrap_plugin(
             "is verified; pass --trust-working-tree-plugin to explicitly allow it or "
             "--provider to use a registered provider."
         )
-    if provider_override:
+    untrusted_fields: list[str] = []
+    if not provider_override and init_config.scm.plugin_module:
+        untrusted_fields.append("scm.plugin_module")
+    if init_config.scm.options:
+        untrusted_fields.append("scm.options")
+    if not untrusted_fields:
         return
-    plugin = init_config.scm.plugin_module
-    if not plugin:
-        return
+    untrusted_summary = ", ".join(untrusted_fields)
+    hint = (
+        "pass --trust-working-tree-plugin to explicitly allow it or "
+        "--provider to use a registered provider."
+        if untrusted_fields == ["scm.plugin_module"]
+        else "pass --trust-working-tree-plugin to explicitly allow it."
+    )
     raise ValueError(
-        f"Refusing to load untrusted scm.plugin_module {plugin!r} from working-tree "
-        ".csr/config.json before base_sha is verified; pass --trust-working-tree-plugin "
-        "to explicitly allow it or --provider to use a registered provider."
+        f"Refusing to load untrusted {untrusted_summary} from working-tree "
+        f".csr/config.json before base_sha is verified; {hint}"
     )
 
 
@@ -794,12 +808,12 @@ def _harvest_pr_findings(pr: PRInfo, adapter: SCMAdapter) -> list[dict[str, Any]
         for h_round, h_commit in (state_tag.get("history") or {}).items():
             h_rnd = int(h_round)
             prev_h = round_commits.get(h_rnd)
-            if prev_h is None or not prev_h[0] or (ts and ts >= prev_h[0]):
+            if prev_h is None or is_newer_or_equal_timestamp(ts, prev_h[0]):
                 round_commits[h_rnd] = (ts, str(h_commit))
         rnd = int(state_tag["round"])
         commit = str(state_tag["commit"])
         prev = round_commits.get(rnd)
-        if prev is None or not prev[0] or (ts and ts >= prev[0]):
+        if prev is None or is_newer_or_equal_timestamp(ts, prev[0]):
             round_commits[rnd] = (ts, commit)
 
     dismiss_cmds_by_id: dict[str, list[dict[str, str]]] = {}

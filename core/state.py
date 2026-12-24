@@ -120,19 +120,26 @@ def _parse_iso_timestamp(ts: str) -> datetime | None:
     return dt.astimezone(timezone.utc)
 
 
+def is_newer_or_equal_timestamp(candidate_ts: str, current_ts: str) -> bool:
+    """Return True if candidate_ts is chronologically newer than or equal to current_ts."""
+    cand = candidate_ts.strip()
+    curr = current_ts.strip()
+    if not curr:
+        return True
+    if not cand:
+        return False
+    cand_dt = _parse_iso_timestamp(cand)
+    curr_dt = _parse_iso_timestamp(curr)
+    if cand_dt is not None and curr_dt is not None:
+        return cand_dt >= curr_dt
+    return cand >= curr
+
+
 def _should_replace_comment(
     candidate_ts: str,
     best_ts: str,
 ) -> bool:
-    if best_ts and not candidate_ts:
-        return False
-    if best_ts and candidate_ts:
-        cand_dt = _parse_iso_timestamp(candidate_ts)
-        best_dt = _parse_iso_timestamp(best_ts)
-        if cand_dt is not None and best_dt is not None:
-            return cand_dt >= best_dt
-        return candidate_ts >= best_ts
-    return True
+    return is_newer_or_equal_timestamp(candidate_ts, best_ts)
 
 
 def _apply_dismissal_rules(
