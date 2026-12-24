@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
@@ -12,6 +13,8 @@ from core.models import PRInfo, _SerializableModel
 from core.scm.base import SCMAdapter
 
 _PR_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._=-]*")
+_SHA_RE = re.compile(r"\A[0-9a-fA-F]{7,64}\Z")
+_REF_FORBIDDEN_CHARS = frozenset("~^:?*[\\")
 
 
 @dataclass
@@ -45,16 +48,7 @@ def _validate_pr_id(pr_id: str) -> str:
 
 def _validate_sha(sha: str, label: str = "fetched_sha") -> str:
     """Validate a git commit SHA token before passing it to filesystem or git commands."""
-    if (
-        not isinstance(sha, str)
-        or not sha
-        or sha.startswith("-")
-        or any(ch.isspace() or ord(ch) < 32 for ch in sha)
-        or "/" in sha
-        or "\\" in sha
-        or ".." in sha
-        or ":" in sha
-    ):
+    if not isinstance(sha, str) or not _SHA_RE.fullmatch(sha):
         raise ValueError(f"Invalid {label}: {sha!r}")
     return sha
 
@@ -67,10 +61,18 @@ def _validate_temp_ref(temp_ref: str) -> str:
         or len(temp_ref) <= len("refs/csr/")
         or temp_ref.startswith("-")
         or ".." in temp_ref
+        or "//" in temp_ref
+        or "@{" in temp_ref
         or temp_ref.endswith("/")
         or temp_ref.endswith(".")
         or temp_ref.endswith(".lock")
-        or any(ch.isspace() or ord(ch) < 32 for ch in temp_ref)
+        or any(
+            ch.isspace()
+            or ord(ch) < 32
+            or ord(ch) == 127
+            or ch in _REF_FORBIDDEN_CHARS
+            for ch in temp_ref
+        )
     ):
         raise ValueError(f"Invalid temp_ref: {temp_ref!r}")
     return temp_ref
@@ -114,6 +116,68 @@ def _remove_path_if_present(path: Path) -> None:
         shutil.rmtree(path)
 
 
+def _resolve_worktrees_base(repo_resolved: Path) -> Path:
+    csr_dir = repo_resolved / ".csr"
+    if csr_dir.is_symlink():
+        raise ValueError(f"Refusing to traverse symlinked .csr directory: {csr_dir}")
+    worktrees_base = csr_dir / "worktrees"
+    if worktrees_base.is_symlink():
+        raise ValueError(
+            f"Refusing to traverse symlinked .csr/worktrees directory: {worktrees_base}"
+        )
+    resolved = worktrees_base.resolve()
+    if resolved != worktrees_base or not resolved.is_relative_to(repo_resolved):
+        raise ValueError(
+            f"Resolved .csr/worktrees path escapes repository root: {worktrees_base}"
+        )
+    return worktrees_base
+
+
+def _validate_worktree_path(
+    wt_path: Path,
+    repo_resolved: Path,
+    worktrees_base: Path,
+) -> Path:
+    if wt_path.is_symlink():
+        raise ValueError(f"Refusing to operate on symlinked worktree path: {wt_path}")
+    wt_resolved = wt_path.resolve()
+    if (
+        wt_resolved == repo_resolved
+        or repo_resolved.is_relative_to(wt_resolved)
+        or not wt_resolved.is_relative_to(worktrees_base)
+        or wt_resolved == worktrees_base
+    ):
+        raise ValueError(
+            f"Refusing to clean up path outside .csr/worktrees: {wt_path}"
+        )
+    cur = Path(os.path.abspath(wt_path))
+    while True:
+        if cur.is_symlink():
+            raise ValueError(
+                f"Refusing to traverse symlink inside .csr/worktrees: {cur}"
+            )
+        if cur.resolve() == worktrees_base:
+            break
+        parent = cur.parent
+        if parent == cur:
+            raise ValueError(
+                f"Refusing to clean up path outside .csr/worktrees: {wt_path}"
+            )
+        cur = parent
+    return wt_resolved
+
+
+def _delete_temp_ref_if_present(repo_root: str, temp_ref: str) -> None:
+    validated = _validate_temp_ref(temp_ref)
+    ref_check = _run_git(
+        repo_root,
+        ["show-ref", "--verify", "--quiet", validated],
+        check=False,
+    )
+    if ref_check.returncode == 0:
+        _run_git(repo_root, ["update-ref", "-d", validated], check=True)
+
+
 def prepare_checkout(
     repo_root: str,
     pr_info: PRInfo,
@@ -127,24 +191,32 @@ def prepare_checkout(
     isolated detached worktree under ``.csr/worktrees/pr-<id>-<short_sha>``.
     """
     root_path = _validate_repo_root(repo_root)
-    pr_key = str(pr_info.number) if pr_info.number > 0 else pr_info.id
+    abs_repo_root = os.path.abspath(repo_root)
+    repo_resolved = root_path.resolve()
+    pr_key = (
+        str(pr_info.number)
+        if isinstance(pr_info.number, int)
+        and not isinstance(pr_info.number, bool)
+        and pr_info.number > 0
+        else pr_info.id
+    )
     pr_id = _validate_pr_id(pr_key)
-    repo_name = root_path.resolve().name
+    repo_name = repo_resolved.name
 
-    head_proc = _run_git(repo_root, ["rev-parse", "HEAD"], check=False)
+    head_proc = _run_git(abs_repo_root, ["rev-parse", "HEAD"], check=False)
     local_head = head_proc.stdout.strip() if head_proc.returncode == 0 else ""
 
     status_proc = _run_git(
-        repo_root,
+        abs_repo_root,
         ["status", "--porcelain", "--untracked-files=no"],
         check=True,
     )
     tracked_clean = status_proc.stdout.strip() == ""
 
-    if local_head and local_head == pr_info.head_sha and tracked_clean:
+    if local_head and local_head.lower() == pr_info.head_sha.lower() and tracked_clean:
         return ReviewCheckout(
-            repo_root=repo_root,
-            checkout_path=repo_root,
+            repo_root=abs_repo_root,
+            checkout_path=abs_repo_root,
             head_sha=local_head,
             is_temporary=False,
             temp_ref=None,
@@ -152,33 +224,63 @@ def prepare_checkout(
             keep_worktree=keep_worktree,
         )
 
-    fetched_sha = _validate_sha(adapter.fetch_pr_head(pr_id, repo_root), "fetched_sha")
+    worktrees_base = _resolve_worktrees_base(repo_resolved)
+    temp_ref = f"refs/csr/pr-{pr_id}"
+    raw_fetched_sha = adapter.fetch_pr_head(pr_id, abs_repo_root)
 
-    worktrees_base = root_path.resolve() / ".csr" / "worktrees"
-    worktrees_base.mkdir(parents=True, exist_ok=True)
-    wt_dir = worktrees_base / f"pr-{pr_id}-{fetched_sha[:8]}"
-    if not wt_dir.resolve().is_relative_to(worktrees_base.resolve()):
-        raise ValueError(f"Resolved worktree path escapes .csr/worktrees: {wt_dir}")
+    wt_dir_to_clean: Path | None = None
+    try:
+        fetched_sha = _validate_sha(raw_fetched_sha, "fetched_sha")
+        worktrees_base = _resolve_worktrees_base(repo_resolved)
+        worktrees_base.mkdir(parents=True, exist_ok=True)
+        wt_dir = worktrees_base / f"pr-{pr_id}-{fetched_sha[:8]}"
+        wt_resolved = _validate_worktree_path(wt_dir, repo_resolved, worktrees_base)
 
-    if wt_dir.exists() or wt_dir.is_symlink():
-        _run_git(repo_root, ["worktree", "remove", "--force", str(wt_dir)], check=False)
-        _remove_path_if_present(wt_dir)
-        _run_git(repo_root, ["worktree", "prune"], check=True)
-    else:
-        _run_git(repo_root, ["worktree", "prune"], check=True)
+        _run_git(abs_repo_root, ["worktree", "unlock", str(wt_resolved)], check=False)
+        if wt_resolved.exists():
+            _run_git(
+                abs_repo_root,
+                ["worktree", "remove", "--force", "--force", str(wt_resolved)],
+                check=False,
+            )
+            _remove_path_if_present(wt_resolved)
+        _run_git(abs_repo_root, ["worktree", "prune"], check=True)
 
-    _run_git(
-        repo_root,
-        ["worktree", "add", "--detach", str(wt_dir), fetched_sha],
-        check=True,
-    )
+        wt_dir_to_clean = wt_resolved
+        _run_git(
+            abs_repo_root,
+            ["worktree", "add", "--detach", str(wt_resolved), fetched_sha],
+            check=True,
+        )
+    except Exception:
+        if wt_dir_to_clean is not None and not wt_dir_to_clean.is_symlink():
+            try:
+                _run_git(
+                    abs_repo_root,
+                    ["worktree", "unlock", str(wt_dir_to_clean)],
+                    check=False,
+                )
+                _run_git(
+                    abs_repo_root,
+                    ["worktree", "remove", "--force", "--force", str(wt_dir_to_clean)],
+                    check=False,
+                )
+                _remove_path_if_present(wt_dir_to_clean)
+                _run_git(abs_repo_root, ["worktree", "prune"], check=False)
+            except Exception:
+                pass
+        try:
+            _delete_temp_ref_if_present(abs_repo_root, temp_ref)
+        except Exception:
+            pass
+        raise
 
     return ReviewCheckout(
-        repo_root=repo_root,
-        checkout_path=str(wt_dir),
+        repo_root=abs_repo_root,
+        checkout_path=str(wt_resolved),
         head_sha=fetched_sha,
         is_temporary=True,
-        temp_ref=f"refs/csr/pr-{pr_id}",
+        temp_ref=temp_ref,
         graph_project_name=f"{repo_name}-csr-pr-{pr_id}",
         keep_worktree=keep_worktree,
     )
@@ -189,32 +291,28 @@ def cleanup_checkout(checkout: ReviewCheckout) -> None:
     if not checkout.is_temporary or checkout.keep_worktree:
         return
 
+    if not isinstance(checkout.checkout_path, str) or not checkout.checkout_path.strip():
+        raise ValueError(f"Invalid checkout_path: {checkout.checkout_path!r}")
+
     root_path = _validate_repo_root(checkout.repo_root)
     repo_resolved = root_path.resolve()
-    worktrees_base_resolved = (repo_resolved / ".csr" / "worktrees").resolve()
-    wt_path = Path(checkout.checkout_path)
-    wt_resolved = wt_path.resolve()
+    worktrees_base = _resolve_worktrees_base(repo_resolved)
+    wt_resolved = _validate_worktree_path(
+        Path(checkout.checkout_path), repo_resolved, worktrees_base
+    )
 
-    if (
-        wt_resolved == repo_resolved
-        or repo_resolved.is_relative_to(wt_resolved)
-        or not wt_resolved.is_relative_to(worktrees_base_resolved)
-        or wt_resolved == worktrees_base_resolved
-    ):
-        raise ValueError(
-            f"Refusing to clean up path outside .csr/worktrees: {checkout.checkout_path!r}"
-        )
-
-    _run_git(checkout.repo_root, ["worktree", "remove", "--force", str(wt_resolved)], check=False)
+    _run_git(
+        checkout.repo_root,
+        ["worktree", "unlock", str(wt_resolved)],
+        check=False,
+    )
+    _run_git(
+        checkout.repo_root,
+        ["worktree", "remove", "--force", "--force", str(wt_resolved)],
+        check=False,
+    )
     _remove_path_if_present(wt_resolved)
     _run_git(checkout.repo_root, ["worktree", "prune"], check=True)
 
     if checkout.temp_ref:
-        temp_ref = _validate_temp_ref(checkout.temp_ref)
-        ref_check = _run_git(
-            checkout.repo_root,
-            ["show-ref", "--verify", "--quiet", temp_ref],
-            check=False,
-        )
-        if ref_check.returncode == 0:
-            _run_git(checkout.repo_root, ["update-ref", "-d", temp_ref], check=True)
+        _delete_temp_ref_if_present(checkout.repo_root, checkout.temp_ref)

@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import tempfile
 import unittest
+from pathlib import Path
 from typing import Any
 
 from core.config import SCMConfig
@@ -987,6 +989,460 @@ class TestGitHubAdapter(unittest.TestCase):
         with self.assertRaises(SCMError) as ctx:
             decode_adapter.get_pr_diff("42")
         self.assertIn("decode", str(ctx.exception).lower())
+
+    def test_trailing_newlines_rejected_by_all_validators(self) -> None:
+        adapter, runner = self._make_adapter(
+            lambda args, stdin: "", options={"repo": "octo/repo"}
+        )
+        with self.assertRaises(ValueError):
+            adapter.get_pr("42\n")
+        with self.assertRaises(ValueError):
+            adapter.get_pr("https://github.com/octo/repo/pull/42\n")
+        with self.assertRaises(ValueError):
+            adapter.approve_pr("42", f"{HEAD_SHA}\n", "ok")
+        with self.assertRaises(ValueError):
+            adapter.post_pr_comment("42", "hi", existing_comment_id="101\n")
+        with self.assertRaises(ValueError):
+            GitHubAdapter(repo_root=".", options={"repo": "octo/repo\n"}, runner=runner)
+        self.assertEqual(runner.calls, [])
+
+    def test_list_review_threads_falls_back_to_original_line_for_outdated_threads(self) -> None:
+        def handler(args: list[str], stdin_text: str | None) -> str:
+            query_arg = next(a for a in args if a.startswith("query="))
+            self.assertIn("originalLine", query_arg)
+            self.assertIn("originalStartLine", query_arg)
+            return json.dumps(
+                {
+                    "data": {
+                        "repository": {
+                            "pullRequest": {
+                                "reviewThreads": {
+                                    "pageInfo": {"hasNextPage": False, "endCursor": None},
+                                    "nodes": [
+                                        {
+                                            "id": "PRRT_OUTDATED",
+                                            "isResolved": False,
+                                            "isOutdated": True,
+                                            "path": "src/fixed.py",
+                                            "line": None,
+                                            "startLine": None,
+                                            "originalLine": 42,
+                                            "originalStartLine": 38,
+                                            "comments": {"nodes": []},
+                                        },
+                                        {
+                                            "id": "PRRT_ACTIVE",
+                                            "isResolved": False,
+                                            "isOutdated": False,
+                                            "path": "src/live.py",
+                                            "line": 15,
+                                            "startLine": None,
+                                            "originalLine": 12,
+                                            "originalStartLine": 10,
+                                            "comments": {"nodes": []},
+                                        },
+                                    ],
+                                }
+                            }
+                        }
+                    }
+                }
+            )
+
+        adapter, _ = self._make_adapter(handler, options={"repo": "octo/repo"})
+        threads = adapter.list_review_threads("42")
+        self.assertEqual(len(threads), 2)
+        self.assertEqual(threads[0].line, 42)
+        self.assertEqual(threads[0].start_line, 38)
+        # Active threads keep their live line/startLine without mixing originalStartLine.
+        self.assertEqual(threads[1].line, 15)
+        self.assertIsNone(threads[1].start_line)
+
+    def test_build_pr_info_handles_null_is_draft_rest_merged_state_and_missing_number(self) -> None:
+        def handler(args: list[str], stdin_text: str | None) -> str:
+            if args[:4] == ["gh", "pr", "view", "50"]:
+                return json.dumps(
+                    {
+                        "number": 50,
+                        "id": "PR_50",
+                        "title": "Draft PR",
+                        "body": "",
+                        "url": "https://github.com/octo/repo/pull/50",
+                        "state": "OPEN",
+                        "isDraft": None,
+                        "author": {"login": "alice"},
+                        "baseRefName": "main",
+                        "headRefName": "feat/draft",
+                    }
+                )
+            if args == ["gh", "api", "repos/octo/repo/pulls/50"]:
+                return json.dumps(
+                    {
+                        "draft": True,
+                        "base": {"sha": BASE_SHA},
+                        "head": {"sha": HEAD_SHA},
+                    }
+                )
+            if args[:4] == ["gh", "pr", "view", "51"]:
+                return json.dumps({"number": 51, "id": "PR_51", "title": "Merged REST fallback"})
+            if args == ["gh", "api", "repos/octo/repo/pulls/51"]:
+                return json.dumps(
+                    {
+                        "state": "closed",
+                        "merged_at": "2026-12-24T12:00:00Z",
+                        "merge_commit_sha": MERGE_SHA,
+                        "base": {"sha": BASE_SHA, "ref": "main"},
+                        "head": {"sha": HEAD_SHA, "ref": "feat/merged"},
+                    }
+                )
+            if args[:4] == ["gh", "pr", "view", "52"]:
+                return json.dumps({"id": "PR_52", "title": "No number"})
+            if args == ["gh", "api", "repos/octo/repo/pulls/52"]:
+                return json.dumps({"base": {"sha": BASE_SHA}, "head": {"sha": HEAD_SHA}})
+            raise AssertionError(f"Unexpected command: {args}")
+
+        adapter, _ = self._make_adapter(handler, options={"repo": "octo/repo"})
+        draft_pr = adapter.get_pr("50")
+        self.assertTrue(draft_pr.is_draft)
+
+        merged_pr = adapter.get_pr("51")
+        self.assertEqual(merged_pr.state, "MERGED")
+        self.assertEqual(merged_pr.merge_commit_sha, MERGE_SHA)
+
+        with self.assertRaises(SCMError):
+            adapter.get_pr("52")
+
+    def test_post_inline_comments_left_start_side_validation_and_id_fallback(self) -> None:
+        captured: dict[str, Any] = {}
+
+        def handler(args: list[str], stdin_text: str | None) -> str:
+            captured["payload"] = json.loads(stdin_text or "")
+            # Response has a non-empty comments array lacking "id", but review has "id".
+            return json.dumps({"id": 9099, "comments": [{"body": "echo"}]})
+
+        adapter, runner = self._make_adapter(handler, options={"repo": "octo/repo"})
+        with self.assertRaises(ValueError):
+            adapter.post_inline_comments(
+                "42", HEAD_SHA, [InlineComment(path="a.py", line=True, body="bad")]  # type: ignore[arg-type]
+            )
+        with self.assertRaises(ValueError):
+            adapter.post_inline_comments(
+                "42", HEAD_SHA, [InlineComment(path="", line=1, body="bad")]
+            )
+        self.assertEqual(runner.calls, [])
+
+        ids = adapter.post_inline_comments(
+            "42",
+            HEAD_SHA,
+            [
+                InlineComment(
+                    path="src/old.py",
+                    line=20,
+                    start_line=15,
+                    side="LEFT",
+                    body="Deleted block issue",
+                )
+            ],
+        )
+        self.assertEqual(ids, ["9099"])
+        self.assertEqual(
+            captured["payload"]["comments"],
+            [
+                {
+                    "path": "src/old.py",
+                    "line": 20,
+                    "start_line": 15,
+                    "side": "LEFT",
+                    "start_side": "LEFT",
+                    "body": "Deleted block issue",
+                }
+            ],
+        )
+
+    def test_malformed_external_responses_raise_scm_error_and_branch_iso_edge_cases(self) -> None:
+        # 1. list_pr_comments missing comment id -> SCMError (not ValueError)
+        bad_comment_adapter, _ = self._make_adapter(
+            lambda args, stdin: json.dumps([{"body": "missing id"}]),
+            options={"repo": "octo/repo"},
+        )
+        with self.assertRaises(SCMError):
+            bad_comment_adapter.list_pr_comments("42")
+
+        # 2. list_review_threads non-dict data -> SCMError (not AttributeError)
+        bad_gql_adapter, _ = self._make_adapter(
+            lambda args, stdin: json.dumps({"data": ["unexpected"]}),
+            options={"repo": "octo/repo"},
+        )
+        with self.assertRaises(SCMError):
+            bad_gql_adapter.list_review_threads("42")
+
+        # 3. list_merged_prs malformed mergedAt / missing number -> SCMError
+        bad_merged_adapter, _ = self._make_adapter(
+            lambda args, stdin: json.dumps(
+                [{"state": "MERGED", "baseRefName": "main", "mergedAt": "not-a-date"}]
+            ),
+            options={"repo": "octo/repo"},
+        )
+        with self.assertRaises(SCMError):
+            bad_merged_adapter.list_merged_prs(
+                "main", "2026-12-24T00:00:00z", "2026-12-24T23:59:59z"
+            )
+
+        missing_num_adapter, _ = self._make_adapter(
+            lambda args, stdin: json.dumps(
+                [{"state": "MERGED", "baseRefName": "main", "mergedAt": "2026-12-24T12:00:00Z"}]
+            ),
+            options={"repo": "octo/repo"},
+        )
+        with self.assertRaises(SCMError):
+            missing_num_adapter.list_merged_prs(
+                "main", "2026-12-24T00:00:00Z", "2026-12-24T23:59:59Z"
+            )
+
+        # 4. get_pr_diff falls back to local git even if compare API error mentions "not an ancestor"
+        def compare_err_handler(args: list[str], stdin_text: str | None) -> str:
+            if args[:2] == ["gh", "api"]:
+                raise SCMError("HTTP 502: transient proxy error (not an ancestor check)")
+            if args[:4] == ["git", "-C", "/tmp/repo", "merge-base"]:
+                return ""
+            if args[:4] == ["git", "-C", "/tmp/repo", "diff"]:
+                return "diff --git a/x.py b/x.py\n+ok\n"
+            raise AssertionError(f"Unexpected command: {args}")
+
+        fallback_adapter, _ = self._make_adapter(
+            compare_err_handler, options={"repo": "octo/repo"}
+        )
+        self.assertIn("x.py", fallback_adapter.get_pr_diff("42", OLD_HEAD_SHA, HEAD_SHA))
+
+        # 5. Branch names with git-illegal/search-breaking chars rejected
+        for bad_branch in ["main:foo", 'main"bar', "main\x7f", "a//b", "/main", "main/", "main@{0}"]:
+            with self.subTest(bad_branch=bad_branch):
+                with self.assertRaises(ValueError):
+                    bad_comment_adapter.list_merged_prs(
+                        bad_branch, "2026-12-24T00:00:00Z", "2026-12-24T23:59:59Z"
+                    )
+
+    def test_e2e_pr_url_edge_cases_query_fragment_tabs_enterprise_and_fork_mismatch(
+        self,
+    ) -> None:
+        def handler(args: list[str], stdin_text: str | None) -> str:
+            if args[:4] == ["gh", "pr", "view", "42"]:
+                return json.dumps(
+                    {
+                        "number": 42,
+                        "id": "PR_42",
+                        "title": "URL Edge Case",
+                        "body": "",
+                        "url": "https://github.com/octo/repo/pull/42",
+                        "state": "OPEN",
+                        "isDraft": False,
+                        "author": {"login": "alice"},
+                        "baseRefName": "main",
+                        "headRefName": "feat",
+                    }
+                )
+            if args == ["gh", "api", "repos/octo/repo/pulls/42"]:
+                return json.dumps({"base": {"sha": BASE_SHA}, "head": {"sha": HEAD_SHA}})
+            raise AssertionError(f"Unexpected command: {args}")
+
+        adapter, _ = self._make_adapter(handler, options={"repo": "octo/repo"})
+        for valid_url in [
+            "https://github.com/octo/repo/pull/42/",
+            "https://github.com/octo/repo/pull/42?w=1",
+            "https://github.com/octo/repo/pull/42#issuecomment-999",
+            "https://github.com/octo/repo/pull/42/files",
+            "https://github.com/octo/repo/pull/42/files?w=1#diff-abc123",
+            "https://github.com/octo/repo/pull/42/commits",
+            "https://github.com/octo/repo/pull/42/checks",
+            "https://git.enterprise.internal:8443/octo/repo/pull/42/files/",
+        ]:
+            with self.subTest(valid_url=valid_url):
+                pr = adapter.get_pr(valid_url)
+                self.assertEqual(pr.number, 42)
+
+        # Fork / wrong repo URLs with query/tabs still raise SCMError
+        for wrong_repo_url in [
+            "https://github.com/fork-owner/repo/pull/42/files?w=1",
+            "https://git.enterprise.internal/other/repo/pull/42#discussion_r1",
+        ]:
+            with self.subTest(wrong_repo_url=wrong_repo_url):
+                with self.assertRaises(SCMError):
+                    adapter.get_pr(wrong_repo_url)
+
+        # Malicious or unsupported URL paths/control chars raise ValueError
+        for bad_url in [
+            "http://github.com/octo/repo/pull/42",
+            "https://github.com/octo/repo/pull/42/../43",
+            "https://github.com/octo/repo/pull/42/evil",
+            "https://github.com/octo/repo/pull/42?w=1\n",
+            "https://github.com/octo/repo/pull/42#frag with space",
+        ]:
+            with self.subTest(bad_url=bad_url):
+                with self.assertRaises(ValueError):
+                    adapter.get_pr(bad_url)
+
+    def test_e2e_list_merged_prs_bisects_when_hitting_200_cap_and_handles_tz_boundaries(
+        self,
+    ) -> None:
+        # Simulate 260 PRs merged across 2026-12-24 UTC (130 in morning, 130 in afternoon).
+        # Also include 1 PR 1s before and 1 PR 1s after the +08:00 day window.
+        all_prs: list[dict[str, Any]] = []
+        for idx in range(260):
+            hour = 2 + (idx // 20)  # 02:00..14:59 UTC (20 per hour -> 260 total)
+            minute = idx % 20
+            all_prs.append(
+                {
+                    "number": 1000 + idx,
+                    "id": f"PR_{1000 + idx}",
+                    "title": f"PR {idx}",
+                    "body": "",
+                    "url": f"https://github.com/octo/repo/pull/{1000 + idx}",
+                    "state": "MERGED",
+                    "isDraft": False,
+                    "author": {"login": "dev"},
+                    "baseRefName": "main",
+                    "headRefName": f"feat/{idx}",
+                    "mergeCommit": {"oid": MERGE_SHA},
+                    "mergedAt": f"2026-12-24T{hour:02d}:{minute:02d}:00Z",
+                }
+            )
+        # Boundary PRs relative to 2026-12-24T00:00:00Z..2026-12-24T23:59:59Z
+        all_prs.append(
+            {
+                "number": 999,
+                "id": "PR_999",
+                "title": "Just before",
+                "body": "",
+                "url": "https://github.com/octo/repo/pull/999",
+                "state": "MERGED",
+                "isDraft": False,
+                "author": {"login": "dev"},
+                "baseRefName": "main",
+                "headRefName": "before",
+                "mergeCommit": {"oid": MERGE_SHA},
+                "mergedAt": "2026-12-23T23:59:59Z",
+            }
+        )
+
+        def handler(args: list[str], stdin_text: str | None) -> str:
+            if args[:3] == ["gh", "pr", "list"]:
+                search_arg = args[args.index("--search") + 1]
+                range_token = next(t for t in search_arg.split() if t.startswith("merged:"))
+                lo, hi = range_token.removeprefix("merged:").split("..", 1)
+                limit = int(args[args.index("--limit") + 1])
+                matched = [p for p in all_prs if lo <= p["mergedAt"] <= hi]
+                return json.dumps(matched[:limit])
+            if args[:2] == ["gh", "api"] and "/pulls/" in args[2]:
+                return json.dumps({"base": {"sha": BASE_SHA}, "head": {"sha": HEAD_SHA}})
+            raise AssertionError(f"Unexpected command: {args}")
+
+        adapter, runner = self._make_adapter(handler, options={"repo": "octo/repo"})
+        prs = adapter.list_merged_prs(
+            "main", "2026-12-24T00:00:00Z", "2026-12-24T23:59:59Z"
+        )
+        self.assertEqual(len(prs), 260)
+        self.assertEqual({p.number for p in prs}, set(range(1000, 1260)))
+        list_calls = [c for c in runner.calls if c[0][:3] == ["gh", "pr", "list"]]
+        self.assertGreaterEqual(len(list_calls), 3)
+
+        # Timezone offset day-boundary check (+08:00):
+        # 2026-12-24T10:00:00+08:00 == 2026-12-24T02:00:00Z (inclusive)
+        # 2026-12-24T10:59:59+08:00 == 2026-12-24T02:59:59Z (inclusive)
+        tz_prs = adapter.list_merged_prs(
+            "main", "2026-12-24T10:00:00+08:00", "2026-12-24T10:59:59+08:00"
+        )
+        self.assertEqual(len(tz_prs), 20)
+        self.assertEqual({p.number for p in tz_prs}, set(range(1000, 1020)))
+
+    def test_e2e_real_git_repo_fallback_diff_non_utf8_and_rebased_divergence(self) -> None:
+        def _git(repo: Path, *git_args: str) -> str:
+            return subprocess.run(
+                ["git", "-C", str(repo), *git_args],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=True,
+            ).stdout.strip()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            bare = tmp_p / "origin.git"
+            subprocess.run(
+                ["git", "init", "--bare", "-b", "main", str(bare)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=True,
+            )
+            seed = tmp_p / "seed"
+            subprocess.run(
+                ["git", "clone", str(bare), str(seed)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=True,
+            )
+            _git(seed, "config", "user.name", "Test")
+            _git(seed, "config", "user.email", "test@example.com")
+            (seed / "latin1.txt").write_bytes(b"header\nval = caf\xe9\n")
+            _git(seed, "add", "latin1.txt")
+            _git(seed, "commit", "-m", "base")
+            _git(seed, "push", "origin", "main")
+            base_sha = _git(seed, "rev-parse", "HEAD")
+
+            # Linear PR commit with non-UTF-8 content
+            _git(seed, "checkout", "-b", "pr-linear")
+            (seed / "latin1.txt").write_bytes(b"header\nval = caf\xe9 \xff\xfe\n")
+            _git(seed, "add", "latin1.txt")
+            _git(seed, "commit", "-m", "non-utf8 change")
+            linear_head = _git(seed, "rev-parse", "HEAD")
+            _git(seed, "push", "origin", "HEAD:refs/pull/42/head")
+
+            # Diverged/rebased commit on separate branch
+            _git(seed, "checkout", "main")
+            _git(seed, "checkout", "-b", "pr-rebased")
+            (seed / "other.txt").write_text("rebased\n", encoding="utf-8")
+            _git(seed, "add", "other.txt")
+            _git(seed, "commit", "-m", "rebased")
+            rebased_head = _git(seed, "rev-parse", "HEAD")
+            _git(seed, "push", "origin", "HEAD:refs/pull/43/head")
+
+            local = tmp_p / "local"
+            subprocess.run(
+                ["git", "clone", str(bare), str(local)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=True,
+            )
+
+            real_adapter = GitHubAdapter(repo_root=str(local), options={"repo": "octo/repo"})
+
+            def gh_compare_fails_git_real(args: list[str], stdin_text: str | None) -> str:
+                if args[0] == "gh":
+                    raise SCMError("HTTP 406: diff exceeds limit")
+                return real_adapter._default_runner(args, stdin_text)
+
+            adapter = GitHubAdapter(
+                repo_root=str(local),
+                options={"repo": "octo/repo"},
+                runner=gh_compare_fails_git_real,
+            )
+
+            fetched_42 = adapter.fetch_pr_head("42", str(local))
+            self.assertEqual(fetched_42, linear_head)
+            fetched_43 = adapter.fetch_pr_head("43", str(local))
+            self.assertEqual(fetched_43, rebased_head)
+
+            # Linear base -> head falls back to real git diff and decodes invalid UTF-8 cleanly.
+            diff = adapter.get_pr_diff("42", base_sha=base_sha, head_sha=linear_head)
+            self.assertIn("diff --git a/latin1.txt b/latin1.txt", diff)
+            self.assertIn("\ufffd", diff)
+
+            # Diverged linear_head -> rebased_head fails real git merge-base --is-ancestor!
+            with self.assertRaises(SCMError):
+                adapter.get_pr_diff("43", base_sha=linear_head, head_sha=rebased_head)
 
 
 if __name__ == "__main__":

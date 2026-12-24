@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import tempfile
@@ -10,6 +11,7 @@ from pathlib import Path
 
 from core.models import PRInfo, SCMCapabilities, from_dict, to_dict
 from core.scm.base import SCMAdapter
+from core.scm.github import GitHubAdapter
 from core.worktree import ReviewCheckout, cleanup_checkout, prepare_checkout
 
 
@@ -504,6 +506,386 @@ class TestWorktreeLifecycle(unittest.TestCase):
             with self.assertRaises(ValueError):
                 cleanup_checkout(bad_checkout)
             self.assertTrue((repo / "app.py").exists())
+
+    def test_symlink_escapes_rejected_in_prepare_and_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            head_sha = _init_repo(repo)
+            other_sha = "a" * 40
+            outside = Path(tmp) / "victim"
+            outside.mkdir()
+            victim_sub = outside / "keep-me"
+            victim_sub.mkdir()
+            (victim_sub / "important.txt").write_text("do not delete", encoding="utf-8")
+
+            # Case 1: .csr/worktrees is a symlink pointing outside repo_root
+            (repo / ".csr").mkdir()
+            (repo / ".csr" / "worktrees").symlink_to(outside)
+
+            adapter = _FakeGitFetchAdapter(fixed_sha=head_sha)
+            pr_info = _make_pr_info("42", head_sha, other_sha)
+            with self.assertRaises(ValueError):
+                prepare_checkout(str(repo), pr_info, adapter)
+            # Fail-fast before even fetching
+            self.assertEqual(adapter.fetch_calls, [])
+
+            bad_checkout = ReviewCheckout(
+                repo_root=str(repo),
+                checkout_path=str(repo / ".csr" / "worktrees" / "keep-me"),
+                head_sha=head_sha,
+                is_temporary=True,
+                temp_ref="refs/csr/pr-42",
+                graph_project_name="repo-csr-pr-42",
+                keep_worktree=False,
+            )
+            with self.assertRaises(ValueError):
+                cleanup_checkout(bad_checkout)
+            self.assertTrue((victim_sub / "important.txt").exists())
+
+            # Case 2: wt_path itself is a symlink to a sibling worktree inside .csr/worktrees
+            (repo / ".csr" / "worktrees").unlink()
+            (repo / ".csr" / "worktrees").mkdir()
+            sibling = repo / ".csr" / "worktrees" / "pr-99-12345678"
+            sibling.mkdir()
+            (sibling / "data.txt").write_text("sibling worktree", encoding="utf-8")
+            sym_wt = repo / ".csr" / "worktrees" / f"pr-42-{head_sha[:8]}"
+            sym_wt.symlink_to(sibling)
+
+            with self.assertRaises(ValueError):
+                prepare_checkout(str(repo), pr_info, adapter)
+            self.assertTrue((sibling / "data.txt").exists())
+
+            sym_checkout = ReviewCheckout(
+                repo_root=str(repo),
+                checkout_path=str(sym_wt),
+                head_sha=head_sha,
+                is_temporary=True,
+                temp_ref="refs/csr/pr-42",
+                graph_project_name="repo-csr-pr-42",
+                keep_worktree=False,
+            )
+            with self.assertRaises(ValueError):
+                cleanup_checkout(sym_checkout)
+            self.assertTrue((sibling / "data.txt").exists())
+
+            # Case 3: empty checkout_path rejected
+            empty_checkout = ReviewCheckout(
+                repo_root=str(repo),
+                checkout_path="",
+                head_sha=head_sha,
+                is_temporary=True,
+                temp_ref="refs/csr/pr-42",
+                graph_project_name="repo-csr-pr-42",
+                keep_worktree=False,
+            )
+            with self.assertRaises(ValueError):
+                cleanup_checkout(empty_checkout)
+
+    def test_prepare_checkout_cleans_up_temp_ref_on_worktree_add_failure_and_validates_strict_sha(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            remote = Path(tmp) / "origin-repo"
+            main_sha = _init_repo(remote)
+            _git(remote, "checkout", "-b", "pr-branch")
+            (remote / "app.py").write_text("print('v2')\n", encoding="utf-8")
+            _git(remote, "add", "app.py")
+            _git(remote, "commit", "-m", "PR commit")
+            pr_sha = _git(remote, "rev-parse", "HEAD")
+            _git(remote, "checkout", "main")
+
+            local = Path(tmp) / "repo"
+            subprocess.run(
+                ["git", "clone", "--branch", "main", str(remote), str(local)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=True,
+            )
+
+            # Non-hex revspecs and control chars rejected by _validate_sha
+            for bad_sha in ["HEAD~1", "main", ".", "deadbeef\x7f", "abc"]:
+                adapter_bad = _FakeGitFetchAdapter(fixed_sha=bad_sha)
+                pr_bad = _make_pr_info("42", main_sha, pr_sha)
+                with self.subTest(bad_sha=bad_sha):
+                    with self.assertRaises(ValueError):
+                        prepare_checkout(str(local), pr_bad, adapter_bad)
+
+            # Adapter creates refs/csr/pr-77 but returns a nonexistent commit SHA -> worktree add fails
+            class _FailingAfterFetchAdapter(_FakeGitFetchAdapter):
+                def fetch_pr_head(self, pr_ref: str, repo_root: str) -> str:
+                    super().fetch_pr_head(pr_ref, repo_root)
+                    return "f" * 40
+
+            failing_adapter = _FailingAfterFetchAdapter(remote_repo=remote)
+            pr_fail = _make_pr_info("77", main_sha, pr_sha)
+            with self.assertRaises(RuntimeError):
+                prepare_checkout(str(local), pr_fail, failing_adapter)
+
+            ref_check = subprocess.run(
+                ["git", "-C", str(local), "show-ref", "--verify", "--quiet", "refs/csr/pr-77"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            self.assertNotEqual(ref_check.returncode, 0)
+
+    def test_locked_stale_worktree_recovered_and_invalid_temp_ref_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            remote = Path(tmp) / "origin-repo"
+            main_sha = _init_repo(remote)
+            _git(remote, "checkout", "-b", "pr-branch")
+            (remote / "app.py").write_text("print('locked')\n", encoding="utf-8")
+            _git(remote, "add", "app.py")
+            _git(remote, "commit", "-m", "PR commit")
+            pr_sha = _git(remote, "rev-parse", "HEAD")
+            _git(remote, "checkout", "main")
+
+            local = Path(tmp) / "repo"
+            subprocess.run(
+                ["git", "clone", "--branch", "main", str(remote), str(local)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=True,
+            )
+
+            adapter = _FakeGitFetchAdapter(remote_repo=remote)
+            pr_info = _make_pr_info("88", main_sha, pr_sha)
+            checkout = prepare_checkout(str(local), pr_info, adapter, keep_worktree=True)
+            _git(local, "worktree", "lock", checkout.checkout_path)
+
+            # prepare_checkout must recover even when the previous temporary worktree was locked.
+            checkout2 = prepare_checkout(str(local), pr_info, adapter)
+            self.assertTrue(Path(checkout2.checkout_path).is_dir())
+            _git(local, "worktree", "lock", checkout2.checkout_path)
+            cleanup_checkout(checkout2)
+            self.assertFalse(Path(checkout2.checkout_path).exists())
+
+            # Invalid temp_ref characters rejected during cleanup
+            bad_ref_checkout = ReviewCheckout(
+                repo_root=str(local),
+                checkout_path=str(local / ".csr" / "worktrees" / "pr-88-12345678"),
+                head_sha=pr_sha,
+                is_temporary=True,
+                temp_ref="refs/csr/pr-88~1",
+                graph_project_name="repo-csr-pr-88",
+                keep_worktree=False,
+            )
+            with self.assertRaises(ValueError):
+                cleanup_checkout(bad_ref_checkout)
+
+    def test_e2e_missing_locked_worktree_recovered_and_cleaned(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bare = Path(tmp) / "origin.git"
+            subprocess.run(
+                ["git", "init", "--bare", "-b", "main", str(bare)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=True,
+            )
+            seed = Path(tmp) / "seed"
+            subprocess.run(
+                ["git", "clone", str(bare), str(seed)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=True,
+            )
+            _git(seed, "config", "user.name", "Test User")
+            _git(seed, "config", "user.email", "test@example.com")
+            (seed / "app.py").write_text("v1\n", encoding="utf-8")
+            _git(seed, "add", "app.py")
+            _git(seed, "commit", "-m", "init")
+            _git(seed, "push", "origin", "main")
+            main_sha = _git(seed, "rev-parse", "HEAD")
+
+            _git(seed, "checkout", "-b", "pr-42")
+            (seed / "app.py").write_text("v2\n", encoding="utf-8")
+            _git(seed, "add", "app.py")
+            _git(seed, "commit", "-m", "pr commit")
+            pr_sha = _git(seed, "rev-parse", "HEAD")
+            _git(seed, "push", "origin", "HEAD:refs/pull/42/head")
+
+            local = Path(tmp) / "local"
+            subprocess.run(
+                ["git", "clone", str(bare), str(local)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=True,
+            )
+            adapter = GitHubAdapter(repo_root=str(local), options={"repo": "octo/repo"})
+            pr_info = _make_pr_info("42", main_sha, pr_sha)
+
+            checkout = prepare_checkout(str(local), pr_info, adapter, keep_worktree=True)
+            _git(local, "worktree", "lock", checkout.checkout_path)
+            # Delete directory manually while worktree admin entry remains locked!
+            shutil.rmtree(checkout.checkout_path)
+
+            checkout2 = prepare_checkout(str(local), pr_info, adapter)
+            self.assertTrue(Path(checkout2.checkout_path).is_dir())
+            self.assertEqual(
+                (Path(checkout2.checkout_path) / "app.py").read_text(encoding="utf-8"),
+                "v2\n",
+            )
+
+            # Lock and manually delete again, then verify cleanup_checkout clears stale entry.
+            _git(local, "worktree", "lock", checkout2.checkout_path)
+            shutil.rmtree(checkout2.checkout_path)
+            cleanup_checkout(checkout2)
+            self.assertNotIn("pr-42", _git(local, "worktree", "list", "--porcelain"))
+
+    def test_e2e_relative_repo_root_survives_cwd_change_and_unicode_spaces_force_push(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            bare = tmp_p / "bare remote 日本語.git"
+            subprocess.run(
+                ["git", "init", "--bare", "-b", "main", str(bare)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=True,
+            )
+            seed = tmp_p / "seed"
+            subprocess.run(
+                ["git", "clone", str(bare), str(seed)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=True,
+            )
+            _git(seed, "config", "user.name", "Test User")
+            _git(seed, "config", "user.email", "test@example.com")
+            (seed / "app.py").write_text("main\n", encoding="utf-8")
+            _git(seed, "add", "app.py")
+            _git(seed, "commit", "-m", "init")
+            _git(seed, "push", "origin", "main")
+            main_sha = _git(seed, "rev-parse", "HEAD")
+
+            # Push PR #10 v1
+            _git(seed, "checkout", "-b", "pr-10")
+            (seed / "app.py").write_text("pr v1\n", encoding="utf-8")
+            _git(seed, "add", "app.py")
+            _git(seed, "commit", "-m", "pr v1")
+            pr_v1_sha = _git(seed, "rev-parse", "HEAD")
+            _git(seed, "push", "origin", "HEAD:refs/pull/10/head")
+
+            # Push PR #11 concurrently on same remote
+            _git(seed, "checkout", "main")
+            _git(seed, "checkout", "-b", "pr-11")
+            (seed / "other.py").write_text("pr 11\n", encoding="utf-8")
+            _git(seed, "add", "other.py")
+            _git(seed, "commit", "-m", "pr 11")
+            pr_11_sha = _git(seed, "rev-parse", "HEAD")
+            _git(seed, "push", "origin", "HEAD:refs/pull/11/head")
+
+            local = tmp_p / "work space café"
+            subprocess.run(
+                ["git", "clone", str(bare), str(local)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=True,
+            )
+            elsewhere = tmp_p / "caller dir"
+            elsewhere.mkdir()
+
+            old_cwd = os.getcwd()
+            try:
+                # 1. Relative "../work space café" from caller dir + CWD change before cleanup
+                os.chdir(elsewhere)
+                rel_adapter = GitHubAdapter(
+                    repo_root="../work space café", options={"repo": "octo/repo"}
+                )
+                pr10_v1 = _make_pr_info("10", main_sha, pr_v1_sha)
+                ck10 = prepare_checkout("../work space café", pr10_v1, rel_adapter)
+                self.assertTrue(Path(ck10.repo_root).is_absolute())
+                self.assertEqual(
+                    (Path(ck10.checkout_path) / "app.py").read_text(encoding="utf-8"),
+                    "pr v1\n",
+                )
+
+                # Concurrently review PR #11 using relative "." from inside local repo
+                os.chdir(local)
+                dot_adapter = GitHubAdapter(repo_root=".", options={"repo": "octo/repo"})
+                pr11 = _make_pr_info("11", main_sha, pr_11_sha)
+                ck11 = prepare_checkout(".", pr11, dot_adapter)
+                self.assertTrue(Path(ck11.repo_root).is_absolute())
+                self.assertEqual(
+                    (Path(ck11.checkout_path) / "other.py").read_text(encoding="utf-8"),
+                    "pr 11\n",
+                )
+
+                # Change CWD to tmp root and clean up ck10; ck11 must remain intact!
+                os.chdir(tmp_p)
+                cleanup_checkout(ck10)
+                self.assertFalse(Path(ck10.checkout_path).exists())
+                self.assertTrue(Path(ck11.checkout_path).is_dir())
+                self.assertEqual(
+                    (Path(ck11.checkout_path) / "other.py").read_text(encoding="utf-8"),
+                    "pr 11\n",
+                )
+                cleanup_checkout(ck11)
+                self.assertFalse(Path(ck11.checkout_path).exists())
+            finally:
+                os.chdir(old_cwd)
+
+            # 2. Force-push diverged commit to refs/pull/10/head and re-prepare
+            _git(seed, "checkout", "main")
+            _git(seed, "checkout", "-b", "pr-10-rebased")
+            (seed / "app.py").write_text("pr v2 force-pushed\n", encoding="utf-8")
+            _git(seed, "add", "app.py")
+            _git(seed, "commit", "-m", "rebased commit")
+            pr_v2_sha = _git(seed, "rev-parse", "HEAD")
+            _git(seed, "push", "--force", "origin", "HEAD:refs/pull/10/head")
+
+            abs_adapter = GitHubAdapter(repo_root=str(local), options={"repo": "octo/repo"})
+            pr10_v2 = _make_pr_info("10", main_sha, pr_v2_sha)
+            ck10_v2 = prepare_checkout(str(local), pr10_v2, abs_adapter)
+            self.assertEqual(ck10_v2.head_sha, pr_v2_sha)
+            self.assertEqual(
+                (Path(ck10_v2.checkout_path) / "app.py").read_text(encoding="utf-8"),
+                "pr v2 force-pushed\n",
+            )
+            cleanup_checkout(ck10_v2)
+
+            # 3. Symlinked repo_root (like /var -> /private/var) works cleanly,
+            #    while symlinked .csr or self-referential symlink inside .csr/worktrees is rejected.
+            link_repo = tmp_p / "symlinked-repo"
+            link_repo.symlink_to(local)
+            link_adapter = GitHubAdapter(repo_root=str(link_repo), options={"repo": "octo/repo"})
+            ck_link = prepare_checkout(str(link_repo), pr10_v2, link_adapter)
+            self.assertTrue(Path(ck_link.checkout_path).is_dir())
+            cleanup_checkout(ck_link)
+            self.assertFalse(Path(ck_link.checkout_path).exists())
+
+            # Self-referential symlink inside .csr/worktrees pointing back to worktrees base
+            wt_base = local / ".csr" / "worktrees"
+            wt_base.mkdir(parents=True, exist_ok=True)
+            real_sub = wt_base / "real-sub"
+            real_sub.mkdir()
+            (real_sub / "keep.txt").write_text("keep", encoding="utf-8")
+            loop_sym = wt_base / "loop"
+            loop_sym.symlink_to(wt_base)
+            loop_checkout = ReviewCheckout(
+                repo_root=str(local),
+                checkout_path=str(loop_sym / "real-sub"),
+                head_sha=pr_v2_sha,
+                is_temporary=True,
+                temp_ref="refs/csr/pr-10",
+                graph_project_name="repo-csr-pr-10",
+                keep_worktree=False,
+            )
+            with self.assertRaises(ValueError):
+                cleanup_checkout(loop_checkout)
+            self.assertTrue((real_sub / "keep.txt").exists())
 
 
 if __name__ == "__main__":

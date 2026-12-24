@@ -6,7 +6,7 @@ import json
 import re
 import subprocess
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from core.models import (
@@ -26,14 +26,25 @@ _PR_VIEW_FIELDS = (
     "baseRefName,headRefName,baseRefOid,headRefOid,mergeCommit,mergedAt"
 )
 
-_PR_NUMBER_RE = re.compile(r"^[1-9][0-9]*$")
+_PR_NUMBER_RE = re.compile(r"\A[1-9][0-9]*\Z")
 _PR_URL_RE = re.compile(
-    r"^https://[A-Za-z0-9.-]+(?::[0-9]+)?/"
-    r"([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/([1-9][0-9]*)/?$"
+    r"\Ahttps://[A-Za-z0-9.-]+(?::[0-9]+)?/"
+    r"([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/([1-9][0-9]*)"
+    r"(?:/(?:files|commits|checks))?/?(?:[?#][^\s\x00-\x1f\x7f]*)?\Z"
 )
-_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
-_REPO_PART_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
-_COMMENT_ID_RE = re.compile(r"^[1-9][0-9]*$")
+_SHA_RE = re.compile(r"\A[0-9a-fA-F]{7,64}\Z")
+_REPO_PART_RE = re.compile(r"\A[A-Za-z0-9_.-]+\Z")
+_COMMENT_ID_RE = re.compile(r"\A[1-9][0-9]*\Z")
+_BRANCH_FORBIDDEN_CHARS = frozenset('~^:?*[\\"')
+_MERGED_PR_PAGE_LIMIT = 200
+
+
+class _NonAncestorError(SCMError):
+    """Internal marker for confirmed non-ancestor compare results (skip local fallback)."""
+
+
+def _as_dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
 
 _REACTION_CONTENT_MAP: dict[str, str] = {
     "THUMBS_UP": "+1",
@@ -62,6 +73,8 @@ query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
           path
           line
           startLine
+          originalLine
+          originalStartLine
           comments(first: 100) {
             pageInfo {
               hasNextPage
@@ -181,8 +194,20 @@ def _validate_branch(branch: str) -> str:
         not isinstance(branch, str)
         or not branch
         or branch.startswith("-")
+        or branch.startswith("/")
+        or branch.endswith("/")
+        or branch.endswith(".")
+        or branch.endswith(".lock")
         or ".." in branch
-        or any(ch.isspace() or ord(ch) < 32 for ch in branch)
+        or "//" in branch
+        or "@{" in branch
+        or any(
+            ch.isspace()
+            or ord(ch) < 32
+            or ord(ch) == 127
+            or ch in _BRANCH_FORBIDDEN_CHARS
+            for ch in branch
+        )
     ):
         raise ValueError(f"Invalid branch name: {branch!r}")
     return branch
@@ -192,7 +217,7 @@ def _parse_iso(ts: str) -> datetime:
     if not isinstance(ts, str) or not ts.strip():
         raise ValueError(f"Invalid ISO-8601 timestamp: {ts!r}")
     normalized = ts.strip()
-    if normalized.endswith("Z"):
+    if normalized.endswith(("Z", "z")):
         normalized = normalized[:-1] + "+00:00"
     dt = datetime.fromisoformat(normalized)
     if dt.tzinfo is None:
@@ -368,32 +393,51 @@ class GitHubAdapter(SCMAdapter):
         return data
 
     def _build_pr_info(self, view_data: dict[str, Any], rest_data: dict[str, Any]) -> PRInfo:
+        rest_base = _as_dict(rest_data.get("base"))
+        rest_head = _as_dict(rest_data.get("head"))
+        merged_at = view_data.get("mergedAt") or rest_data.get("merged_at") or None
         state = str(view_data.get("state") or rest_data.get("state") or "").upper()
-        base_sha = str((rest_data.get("base") or {}).get("sha") or view_data.get("baseRefOid") or "")
-        head_sha = str((rest_data.get("head") or {}).get("sha") or view_data.get("headRefOid") or "")
+        if state == "CLOSED" and merged_at:
+            state = "MERGED"
+        base_sha = str(rest_base.get("sha") or view_data.get("baseRefOid") or "")
+        head_sha = str(rest_head.get("sha") or view_data.get("headRefOid") or "")
         merge_commit_sha = (
-            (view_data.get("mergeCommit") or {}).get("oid")
+            _as_dict(view_data.get("mergeCommit")).get("oid")
             or (rest_data.get("merge_commit_sha") if state == "MERGED" else None)
             or None
         )
-        merged_at = view_data.get("mergedAt") or rest_data.get("merged_at") or None
         author_login = str(
-            (view_data.get("author") or {}).get("login")
-            or (rest_data.get("user") or {}).get("login")
+            _as_dict(view_data.get("author")).get("login")
+            or _as_dict(rest_data.get("user")).get("login")
             or ""
         )
-        number = int(view_data.get("number") or rest_data.get("number"))
+        raw_number = view_data.get("number")
+        if raw_number is None:
+            raw_number = rest_data.get("number")
+        if isinstance(raw_number, bool) or raw_number is None:
+            raise SCMError(f"GitHub PR response missing valid number: {raw_number!r}")
+        try:
+            number = int(raw_number)
+        except (TypeError, ValueError) as exc:
+            raise SCMError(f"GitHub PR response has invalid number {raw_number!r}") from exc
+        raw_is_draft = view_data.get("isDraft")
+        if raw_is_draft is None:
+            raw_is_draft = rest_data.get("draft", False)
         return PRInfo(
             id=str(view_data.get("id") or rest_data.get("node_id") or number),
             number=number,
             title=str(view_data.get("title") or rest_data.get("title") or ""),
-            body=str(view_data.get("body") if view_data.get("body") is not None else (rest_data.get("body") or "")),
+            body=str(
+                view_data.get("body")
+                if view_data.get("body") is not None
+                else (rest_data.get("body") or "")
+            ),
             url=str(view_data.get("url") or rest_data.get("html_url") or ""),
             state=state,
-            is_draft=bool(view_data.get("isDraft", rest_data.get("draft", False))),
+            is_draft=bool(raw_is_draft),
             author_login=author_login,
-            base_branch=str(view_data.get("baseRefName") or (rest_data.get("base") or {}).get("ref") or ""),
-            head_branch=str(view_data.get("headRefName") or (rest_data.get("head") or {}).get("ref") or ""),
+            base_branch=str(view_data.get("baseRefName") or rest_base.get("ref") or ""),
+            head_branch=str(view_data.get("headRefName") or rest_head.get("ref") or ""),
             base_sha=base_sha,
             head_sha=head_sha,
             merge_commit_sha=merge_commit_sha,
@@ -412,7 +456,7 @@ class GitHubAdapter(SCMAdapter):
 
     def fetch_pr_head(self, pr_ref: str, repo_root: str) -> str:
         number = self._extract_pr_number(pr_ref)
-        if not isinstance(repo_root, str) or not repo_root:
+        if not isinstance(repo_root, str) or not repo_root.strip():
             raise ValueError(f"Invalid repo_root: {repo_root!r}")
         local_ref = f"refs/csr/pr-{number}"
         self._run(
@@ -455,7 +499,7 @@ class GitHubAdapter(SCMAdapter):
                     )
                 status = str(meta.get("status") or "").strip().lower()
                 if status in ("diverged", "behind"):
-                    raise SCMError(
+                    raise _NonAncestorError(
                         f"base_sha is not an ancestor of head_sha (diverged/rebased): status={status}"
                     )
                 if status not in ("ahead", "identical"):
@@ -471,9 +515,9 @@ class GitHubAdapter(SCMAdapter):
                         f"repos/{owner}/{repo}/compare/{base}...{head}",
                     ]
                 )
+            except _NonAncestorError:
+                raise
             except SCMError as compare_exc:
-                if "not an ancestor" in str(compare_exc):
-                    raise
                 try:
                     self._run(
                         [
@@ -509,7 +553,12 @@ class GitHubAdapter(SCMAdapter):
         for item in items:
             if not isinstance(item, dict):
                 continue
-            comment_id = _validate_comment_id(str(item.get("id", "")))
+            try:
+                comment_id = _validate_comment_id(str(item.get("id", "")))
+            except ValueError as exc:
+                raise SCMError(
+                    f"GitHub comment response for PR {number} has invalid id: {item.get('id')!r}"
+                ) from exc
             raw_reactions = item.get("reactions")
             reactions: list[Reaction] = []
             should_fetch_reactions = not (
@@ -533,13 +582,13 @@ class GitHubAdapter(SCMAdapter):
                     reactions.append(
                         Reaction(
                             content=_normalize_reaction_content(str(rx.get("content") or "")),
-                            user_login=str((rx.get("user") or {}).get("login") or ""),
+                            user_login=str(_as_dict(rx.get("user")).get("login") or ""),
                         )
                     )
             comments.append(
                 PRComment(
                     id=comment_id,
-                    author_login=str((item.get("user") or {}).get("login") or ""),
+                    author_login=str(_as_dict(item.get("user")).get("login") or ""),
                     body=str(item.get("body") or ""),
                     created_at=str(item.get("created_at") or ""),
                     reactions=reactions,
@@ -596,7 +645,7 @@ class GitHubAdapter(SCMAdapter):
         reactions: list[Reaction] = [
             Reaction(
                 content=_normalize_reaction_content(str(rnode.get("content") or "")),
-                user_login=str((rnode.get("user") or {}).get("login") or ""),
+                user_login=str(_as_dict(rnode.get("user")).get("login") or ""),
             )
             for rnode in (reactions_conn.get("nodes") or [])
             if isinstance(rnode, dict)
@@ -615,7 +664,7 @@ class GitHubAdapter(SCMAdapter):
                 {"id": comment_id, "cursor": next_cursor},
                 f"graphql reactions for comment {comment_id}",
             )
-            next_conn = ((payload.get("data") or {}).get("node") or {}).get("reactions")
+            next_conn = _as_dict(_as_dict(payload.get("data")).get("node")).get("reactions")
             if not isinstance(next_conn, dict):
                 raise SCMError(
                     f"Missing reactions data in GraphQL response for comment {comment_id}"
@@ -626,7 +675,7 @@ class GitHubAdapter(SCMAdapter):
                 reactions.append(
                     Reaction(
                         content=_normalize_reaction_content(str(rnode.get("content") or "")),
-                        user_login=str((rnode.get("user") or {}).get("login") or ""),
+                        user_login=str(_as_dict(rnode.get("user")).get("login") or ""),
                     )
                 )
             next_cursor = self._next_cursor(
@@ -654,7 +703,7 @@ class GitHubAdapter(SCMAdapter):
                 thread_comments.append(
                     PRComment(
                         id=comment_id,
-                        author_login=str((cnode.get("author") or {}).get("login") or ""),
+                        author_login=str(_as_dict(cnode.get("author")).get("login") or ""),
                         body=str(cnode.get("body") or ""),
                         created_at=str(cnode.get("createdAt") or ""),
                         reactions=self._parse_comment_reactions(cnode, comment_id),
@@ -676,7 +725,7 @@ class GitHubAdapter(SCMAdapter):
                 {"id": thread_id, "cursor": next_cursor},
                 f"graphql comments for thread {thread_id}",
             )
-            next_conn = ((payload.get("data") or {}).get("node") or {}).get("comments")
+            next_conn = _as_dict(_as_dict(payload.get("data")).get("node")).get("comments")
             if not isinstance(next_conn, dict):
                 raise SCMError(
                     f"Missing comments data in GraphQL response for thread {thread_id}"
@@ -702,8 +751,8 @@ class GitHubAdapter(SCMAdapter):
                 {"owner": owner, "repo": repo, "number": number, "cursor": cursor},
                 f"graphql reviewThreads for PR {number}",
             )
-            review_threads = (
-                ((payload.get("data") or {}).get("repository") or {}).get("pullRequest") or {}
+            review_threads = _as_dict(
+                _as_dict(_as_dict(payload.get("data")).get("repository")).get("pullRequest")
             ).get("reviewThreads")
             if not isinstance(review_threads, dict):
                 raise SCMError(
@@ -714,12 +763,18 @@ class GitHubAdapter(SCMAdapter):
                 if not isinstance(node, dict):
                     continue
                 thread_id = str(node.get("id") or "")
+                line = node.get("line")
+                start_line = node.get("startLine")
+                if line is None:
+                    line = node.get("originalLine")
+                    if start_line is None:
+                        start_line = node.get("originalStartLine")
                 threads.append(
                     ReviewThread(
                         id=thread_id,
                         path=str(node.get("path") or ""),
-                        line=node.get("line"),
-                        start_line=node.get("startLine"),
+                        line=line,
+                        start_line=start_line,
                         is_resolved=bool(node.get("isResolved", False)),
                         is_outdated=bool(node.get("isOutdated", False)),
                         comments=self._parse_thread_comments(node, thread_id),
@@ -794,9 +849,11 @@ class GitHubAdapter(SCMAdapter):
 
         payload_comments: list[dict[str, Any]] = []
         for item in comments:
+            if not isinstance(item.path, str) or not item.path.strip():
+                raise ValueError(f"Invalid inline comment path: {item.path!r}")
             if item.side not in ("LEFT", "RIGHT"):
                 raise ValueError(f"Invalid inline comment side: {item.side!r}")
-            if item.line <= 0:
+            if isinstance(item.line, bool) or not isinstance(item.line, int) or item.line <= 0:
                 raise ValueError(f"Invalid inline comment line: {item.line!r}")
             entry: dict[str, Any] = {
                 "path": item.path,
@@ -805,12 +862,19 @@ class GitHubAdapter(SCMAdapter):
                 "body": item.body,
             }
             if item.start_line is not None:
-                if item.start_line <= 0 or item.start_line > item.line:
+                if (
+                    isinstance(item.start_line, bool)
+                    or not isinstance(item.start_line, int)
+                    or item.start_line <= 0
+                    or item.start_line > item.line
+                ):
                     raise ValueError(
                         f"Invalid inline comment start_line {item.start_line!r} for line {item.line!r}"
                     )
                 if item.start_line < item.line:
                     entry["start_line"] = item.start_line
+                    if item.side == "LEFT":
+                        entry["start_side"] = "LEFT"
             payload_comments.append(entry)
 
         owner, repo = self._resolve_repo()
@@ -838,7 +902,13 @@ class GitHubAdapter(SCMAdapter):
             raise SCMError(f"Expected JSON object creating review on PR {number}")
         review_comments = data.get("comments")
         if isinstance(review_comments, list) and review_comments:
-            return [str(c["id"]) for c in review_comments if isinstance(c, dict) and c.get("id") is not None]
+            comment_ids = [
+                str(c["id"])
+                for c in review_comments
+                if isinstance(c, dict) and c.get("id") is not None
+            ]
+            if comment_ids:
+                return comment_ids
         if data.get("id") is None:
             raise SCMError(f"GitHub response missing review id for PR {number}")
         return [str(data["id"])]
@@ -879,31 +949,47 @@ class GitHubAdapter(SCMAdapter):
         if since_dt > until_dt:
             raise ValueError(f"since_iso ({since_iso}) must be <= until_iso ({until_iso})")
 
-        since_query = since_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
-        until_query = until_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
-        search_query = f"is:merged base:{branch} merged:{since_query}..{until_query}"
-        cmd = [
-            "gh",
-            "pr",
-            "list",
-            "--state",
-            "merged",
-            "--base",
-            branch,
-            "--search",
-            search_query,
-            "--limit",
-            "200",
-            *self._repo_cli_args(),
-            "--json",
-            _PR_VIEW_FIELDS,
-        ]
-        raw = self._run(cmd)
-        items = _parse_json(raw, f"gh pr list --base {branch}")
-        if not isinstance(items, list):
-            raise SCMError(f"Expected JSON array from gh pr list, got {type(items).__name__}")
+        def _fetch_window(win_since: datetime, win_until: datetime) -> list[Any]:
+            since_query = win_since.strftime("%Y-%m-%dT%H:%M:%SZ")
+            until_query = win_until.strftime("%Y-%m-%dT%H:%M:%SZ")
+            search_query = f"is:merged base:{branch} merged:{since_query}..{until_query}"
+            cmd = [
+                "gh",
+                "pr",
+                "list",
+                "--state",
+                "merged",
+                "--base",
+                branch,
+                "--search",
+                search_query,
+                "--limit",
+                str(_MERGED_PR_PAGE_LIMIT),
+                *self._repo_cli_args(),
+                "--json",
+                _PR_VIEW_FIELDS,
+            ]
+            raw = self._run(cmd)
+            page_items = _parse_json(raw, f"gh pr list --base {branch}")
+            if not isinstance(page_items, list):
+                raise SCMError(
+                    f"Expected JSON array from gh pr list, got {type(page_items).__name__}"
+                )
+            span_seconds = int((win_until - win_since).total_seconds())
+            if len(page_items) >= _MERGED_PR_PAGE_LIMIT and span_seconds >= 1:
+                mid = win_since + timedelta(seconds=span_seconds // 2)
+                return _fetch_window(win_since, mid) + _fetch_window(
+                    mid + timedelta(seconds=1), win_until
+                )
+            return page_items
 
-        matched_views: list[dict[str, Any]] = []
+        items = _fetch_window(
+            since_dt.replace(microsecond=0),
+            until_dt.replace(microsecond=0),
+        )
+
+        matched_views: list[tuple[int, dict[str, Any]]] = []
+        seen_numbers: set[int] = set()
         for item in items:
             if not isinstance(item, dict):
                 continue
@@ -914,17 +1000,36 @@ class GitHubAdapter(SCMAdapter):
             merged_at = item.get("mergedAt")
             if not merged_at:
                 continue
-            merged_dt = _parse_iso(str(merged_at))
-            if since_dt <= merged_dt <= until_dt:
-                matched_views.append(item)
+            try:
+                merged_dt = _parse_iso(str(merged_at))
+            except ValueError as exc:
+                raise SCMError(
+                    f"GitHub PR list returned invalid mergedAt timestamp: {merged_at!r}"
+                ) from exc
+            if not (since_dt <= merged_dt <= until_dt):
+                continue
+            raw_number = item.get("number")
+            if isinstance(raw_number, bool) or raw_number is None:
+                raise SCMError(
+                    f"GitHub PR list item missing valid number: {raw_number!r}"
+                )
+            try:
+                number = int(raw_number)
+            except (TypeError, ValueError) as exc:
+                raise SCMError(
+                    f"GitHub PR list item has invalid number: {raw_number!r}"
+                ) from exc
+            if number in seen_numbers:
+                continue
+            seen_numbers.add(number)
+            matched_views.append((number, item))
 
         if not matched_views:
             return []
 
         owner, repo = self._resolve_repo()
         results: list[PRInfo] = []
-        for view_data in matched_views:
-            number = int(view_data["number"])
+        for number, view_data in matched_views:
             rest_data = self._fetch_rest_pr(owner, repo, number)
             results.append(self._build_pr_info(view_data, rest_data))
         return results

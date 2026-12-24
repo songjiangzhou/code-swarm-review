@@ -535,6 +535,27 @@ class TestPluginLoader(unittest.TestCase):
             register_provider("bad", _NotAnAdapter)  # type: ignore[arg-type]
         self.assertNotIn("bad", _PROVIDER_REGISTRY)
 
+    def test_relative_and_malformed_plugin_module_specs_raise_value_error(self) -> None:
+        from core.scm import _PROVIDER_REGISTRY
+
+        self.addCleanup(_PROVIDER_REGISTRY.pop, "bad-rel", None)
+        for bad_spec in [
+            ".relative:InMemorySCMAdapter",
+            "..parent.mod:InMemorySCMAdapter",
+            "pkg..mod:InMemorySCMAdapter",
+            "pkg.mod.:InMemorySCMAdapter",
+            "pkg mod:InMemorySCMAdapter",
+            "tests.test_scm_contract:Not.An.Ident",
+            "tests.test_scm_contract:123Invalid",
+        ]:
+            with self.subTest(bad_spec=bad_spec):
+                cfg = SCMConfig(provider="x", plugin_module=bad_spec, options={})
+                with self.assertRaises(ValueError):
+                    load_adapter(cfg, repo_root=".")
+                with self.assertRaises(ValueError):
+                    register_provider("bad-rel", bad_spec)
+        self.assertNotIn("bad-rel", _PROVIDER_REGISTRY)
+
 
 if __name__ == "__main__":
     unittest.main()

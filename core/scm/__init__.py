@@ -50,7 +50,13 @@ def _parse_plugin_spec(spec: str) -> tuple[str, str]:
     module_name, attr_name = spec.split(":", 1)
     module_name = module_name.strip()
     attr_name = attr_name.strip()
-    if not module_name or not attr_name or ":" in attr_name:
+    if (
+        not module_name
+        or not attr_name
+        or ":" in attr_name
+        or not all(part.isidentifier() for part in module_name.split("."))
+        or not attr_name.isidentifier()
+    ):
         raise ValueError(
             f"Invalid plugin specification {spec!r}; expected 'package.module:ClassName'"
         )
