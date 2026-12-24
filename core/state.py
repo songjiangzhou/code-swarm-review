@@ -356,11 +356,20 @@ def sync_review_state(
             start_line = int(tag.get("start_line") or 0)
             end_line = int(tag.get("end_line") or start_line)
         fallback_title = f"{tag['category']} ({finding_id})"
+        tag_title = str(tag.get("title") or "").strip()
         title = (
-            _extract_title_from_body(comment.body, fallback_title)
-            if single_tag_in_comment
-            else fallback_title
+            tag_title
+            if tag_title
+            else (
+                _extract_title_from_body(comment.body, fallback_title)
+                if single_tag_in_comment
+                else fallback_title
+            )
         )
+        claim = str(tag.get("claim") or "")
+        suggested_fix = str(tag.get("suggested_fix") or "")
+        raw_fix_code = tag.get("suggested_fix_code")
+        suggested_fix_code = raw_fix_code if isinstance(raw_fix_code, str) else None
         records_by_id[finding_id] = _FindingRecord(
             finding=TrackedFinding(
                 id=finding_id,
@@ -371,10 +380,12 @@ def sync_review_state(
                 severity=tag["severity"],
                 category=tag["category"],
                 title=title,
-                claim="",
+                claim=claim,
                 diff_scope=tag["scope"],
                 status=status,
                 round_introduced=tag["round"],
+                suggested_fix=suggested_fix,
+                suggested_fix_code=suggested_fix_code,
             ),
             thread=thread,
             root_comment=comment,

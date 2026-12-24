@@ -103,6 +103,7 @@ def _finding_tag_for(
     *,
     commit_sha: str | None = None,
     round_history: dict[str, str] | None = None,
+    include_detail: bool = False,
 ) -> str:
     tag_round = finding.round_introduced if finding.round_introduced > 0 else round_num
     tag_commit: str | None = None
@@ -124,6 +125,10 @@ def _finding_tag_for(
         file_path=finding.file,
         start_line=start_line,
         end_line=end_line,
+        title=finding.title if include_detail else None,
+        claim=finding.claim if include_detail else None,
+        suggested_fix=finding.suggested_fix if include_detail else None,
+        suggested_fix_code=finding.suggested_fix_code if include_detail else None,
     )
 
 
@@ -277,6 +282,7 @@ def _render_folded_in_diff_section(
                     round_num,
                     commit_sha=commit_sha,
                     round_history=round_history,
+                    include_detail=True,
                 )
             )
 
@@ -470,6 +476,7 @@ def render_summary_markdown(
                 round_num,
                 commit_sha=pr_info.head_sha,
                 round_history=merged_history,
+                include_detail=_is_open(finding),
             )
         )
         emitted_tag_ids.add(finding.id)
@@ -537,6 +544,7 @@ def render_inline_comments(
                     round_num,
                     commit_sha=commit_sha,
                     round_history=normalized_history,
+                    include_detail=True,
                 ),
             ]
         )
@@ -630,6 +638,7 @@ def render_outside_diff_markdown(
                     round_num,
                     commit_sha=commit_sha,
                     round_history=normalized_history,
+                    include_detail=True,
                 ),
             ]
         )
