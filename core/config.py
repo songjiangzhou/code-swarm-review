@@ -3,66 +3,30 @@
 from __future__ import annotations
 
 import json
-import subprocess
-from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from core.models import _SerializableModel
-
-DEFAULT_IGNORE_PATTERNS: tuple[str, ...] = (
-    "package-lock.json",
-    "yarn.lock",
-    "pnpm-lock.yaml",
-    "poetry.lock",
-    "Pipfile.lock",
-    "Cargo.lock",
-    "Gemfile.lock",
-    "composer.lock",
-    "go.sum",
-    "*.min.js",
-    "*.min.css",
-    "*.map",
-    "*.lock",
-    "*.generated.*",
-    "*.pb.go",
-    "vendor/**",
-    "node_modules/**",
-    "dist/**",
-    "build/**",
+from core.config_schema import (
+    DEFAULT_IGNORE_PATTERNS,
+    VALID_RISK_LEVELS,
+    AutoApproveConfig,
+    CSRConfig,
+    MemoryConfig,
+    SCMConfig,
 )
+from core.git_ops import run_git, validate_base_sha
+from core.models import RiskLevel, Strictness
 
-
-@dataclass
-class SCMConfig(_SerializableModel):
-    provider: str = "github"
-    plugin_module: str | None = None
-    options: dict[str, Any] = field(default_factory=dict)
-
-
-@dataclass
-class AutoApproveConfig(_SerializableModel):
-    enabled: bool = True
-    max_risk: str = "CRITICAL"
-    exclude_paths: list[str] = field(default_factory=list)
-
-
-@dataclass
-class MemoryConfig(_SerializableModel):
-    dismiss_threshold: int = 3
-    ignore_threshold: int = 5
-
-
-@dataclass
-class CSRConfig(_SerializableModel):
-    scm: SCMConfig = field(default_factory=SCMConfig)
-    auto_approve: AutoApproveConfig = field(default_factory=AutoApproveConfig)
-    memory: MemoryConfig = field(default_factory=MemoryConfig)
-    ignore_patterns: list[str] = field(default_factory=lambda: list(DEFAULT_IGNORE_PATTERNS))
-    strictness: int = 2
-    pass2_model: str | None = None
-    max_concurrency: int = 4
-
+__all__ = [
+    "DEFAULT_IGNORE_PATTERNS",
+    "VALID_RISK_LEVELS",
+    "AutoApproveConfig",
+    "CSRConfig",
+    "MemoryConfig",
+    "SCMConfig",
+    "load_config",
+    "read_base_file",
+]
 
 _GIT_REGULAR_FILE_MODES: frozenset[str] = frozenset({"100644", "100755"})
 
@@ -81,28 +45,6 @@ def _normalize_rel_path(rel_path: str) -> str:
     return posix.as_posix()
 
 
-def _validate_base_sha(base_sha: str) -> str:
-    if (
-        not isinstance(base_sha, str)
-        or not base_sha
-        or any(ch.isspace() or ord(ch) < 32 for ch in base_sha)
-        or base_sha.startswith("-")
-        or ":" in base_sha
-    ):
-        raise ValueError(f"Invalid base_sha: {base_sha!r}")
-    return base_sha
-
-
-def _run_git(repo_root: str, args: list[str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["git", *args],
-        cwd=repo_root,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-    )
-
-
 def read_base_file(repo_root: str, base_sha: str | None, rel_path: str) -> str | None:
     """Read a repo-relative file from ``base_sha`` via git objects, or disk when ``base_sha`` is None.
 
@@ -114,14 +56,14 @@ def read_base_file(repo_root: str, base_sha: str | None, rel_path: str) -> str |
     """
     norm_path = _normalize_rel_path(rel_path)
     if base_sha is not None:
-        sha = _validate_base_sha(base_sha)
-        commit_check = _run_git(repo_root, ["cat-file", "-e", f"{sha}^{{commit}}"])
+        sha = validate_base_sha(base_sha)
+        commit_check = run_git(repo_root, ["cat-file", "-e", f"{sha}^{{commit}}"])
         if commit_check.returncode != 0:
             raise RuntimeError(
                 f"Invalid or unavailable base commit {sha!r} in {repo_root}: {commit_check.stderr.strip()}"
             )
 
-        tree_check = _run_git(
+        tree_check = run_git(
             repo_root, ["--literal-pathspecs", "ls-tree", "-z", sha, "--", norm_path]
         )
         if tree_check.returncode != 0:
@@ -150,7 +92,7 @@ def read_base_file(repo_root: str, base_sha: str | None, rel_path: str) -> str |
         if matched_oid is None:
             return None
 
-        proc = _run_git(repo_root, ["cat-file", "blob", matched_oid])
+        proc = run_git(repo_root, ["cat-file", "blob", matched_oid])
         if proc.returncode != 0:
             raise RuntimeError(
                 f"Failed to read {sha}:{norm_path} via git cat-file: {proc.stderr.strip()}"
@@ -223,11 +165,29 @@ def _require_str_list(value: Any, name: str) -> list[str]:
     return result
 
 
-def _require_strictness(value: Any, name: str = "strictness") -> int:
+def _require_strictness(value: Any, name: str = "strictness") -> Strictness:
     parsed = _require_positive_int(value, name)
-    if parsed not in (1, 2, 3):
-        raise ValueError(f"Expected '{name}' in .csr/config.json to be 1, 2, or 3, got {value!r}")
-    return parsed
+    if parsed == 1:
+        return 1
+    if parsed == 2:
+        return 2
+    if parsed == 3:
+        return 3
+    raise ValueError(f"Expected '{name}' in .csr/config.json to be 1, 2, or 3, got {value!r}")
+
+
+def _require_risk_level(value: Any, name: str = "auto_approve.max_risk") -> RiskLevel:
+    raw = _require_str(value, name).strip().upper()
+    if raw == "LOW":
+        return "LOW"
+    if raw == "MEDIUM":
+        return "MEDIUM"
+    if raw == "HIGH":
+        return "HIGH"
+    if raw == "CRITICAL":
+        return "CRITICAL"
+    allowed = ", ".join(sorted(VALID_RISK_LEVELS))
+    raise ValueError(f"Expected '{name}' in .csr/config.json to be one of {allowed}, got {value!r}")
 
 
 def load_config(repo_root: str, base_sha: str | None = None) -> CSRConfig:
@@ -262,7 +222,7 @@ def load_config(repo_root: str, base_sha: str | None = None) -> CSRConfig:
         exclude_paths = _require_str_list(raw_exclude_paths, "auto_approve.exclude_paths")
     auto_approve = AutoApproveConfig(
         enabled=_require_bool(aa_data.get("enabled", True), "auto_approve.enabled"),
-        max_risk=_require_str(aa_data.get("max_risk", "CRITICAL"), "auto_approve.max_risk"),
+        max_risk=_require_risk_level(aa_data.get("max_risk", "CRITICAL"), "auto_approve.max_risk"),
         exclude_paths=exclude_paths,
     )
 

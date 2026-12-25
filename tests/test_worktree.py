@@ -15,9 +15,14 @@ from core.scm.github import GitHubAdapter
 from core.worktree import ReviewCheckout, cleanup_checkout, prepare_checkout
 
 
+def _clean_git_env() -> dict[str, str]:
+    return {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+
+
 def _git(repo: Path, *args: str) -> str:
     proc = subprocess.run(
         ["git", "-C", str(repo), *args],
+        env=_clean_git_env(),
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -30,6 +35,7 @@ def _git(repo: Path, *args: str) -> str:
 def _init_repo(repo: Path) -> str:
     subprocess.run(
         ["git", "init", "-b", "main", str(repo)],
+        env=_clean_git_env(),
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -360,6 +366,13 @@ class TestWorktreeLifecycle(unittest.TestCase):
             self.assertFalse(Path(checkout.checkout_path).exists())
 
     def test_review_checkout_serialization_roundtrip(self) -> None:
+        from typing import get_type_hints
+
+        from core.worktree import _run_git
+
+        hints = get_type_hints(_run_git)
+        self.assertEqual(hints["return"], subprocess.CompletedProcess[str])
+
         checkout = ReviewCheckout(
             repo_root="/tmp/repo",
             checkout_path="/tmp/repo/.csr/worktrees/pr-42-deadbeef",
@@ -608,9 +621,8 @@ class TestWorktreeLifecycle(unittest.TestCase):
             for bad_sha in ["HEAD~1", "main", ".", "deadbeef\x7f", "abc"]:
                 adapter_bad = _FakeGitFetchAdapter(fixed_sha=bad_sha)
                 pr_bad = _make_pr_info("42", main_sha, pr_sha)
-                with self.subTest(bad_sha=bad_sha):
-                    with self.assertRaises(ValueError):
-                        prepare_checkout(str(local), pr_bad, adapter_bad)
+                with self.subTest(bad_sha=bad_sha), self.assertRaises(ValueError):
+                    prepare_checkout(str(local), pr_bad, adapter_bad)
 
             # Adapter creates refs/csr/pr-77 but returns a nonexistent commit SHA -> worktree add fails
             class _FailingAfterFetchAdapter(_FakeGitFetchAdapter):

@@ -15,10 +15,10 @@ from core.fingerprints import (
     parse_state_tag,
 )
 from core.models import (
-    PRComment,
-    PRInfo,
     Pass1Finding,
     Pass2Verdict,
+    PRComment,
+    PRInfo,
     Reaction,
     ReviewState,
     ReviewThread,

@@ -571,7 +571,7 @@ def _annotate_hunk_lines(hunk: DiffHunk) -> list[_AnnotatedLine]:
 
 def _extract_outline_starts(
     file_path: str,
-    file_outlines: dict[str, list[dict]] | None,
+    file_outlines: dict[str, list[dict[str, Any]]] | None,
     hunk: DiffHunk,
 ) -> list[int]:
     if not file_outlines:
@@ -595,9 +595,8 @@ def _extract_outline_starts(
         raw_line = entry.get("start_line")
         if raw_line is None:
             raw_line = entry.get("line")
-        if isinstance(raw_line, int) and not isinstance(raw_line, bool):
-            if lower < raw_line < upper:
-                starts.add(raw_line)
+        if isinstance(raw_line, int) and not isinstance(raw_line, bool) and lower < raw_line < upper:
+            starts.add(raw_line)
     return sorted(starts)
 
 
@@ -686,7 +685,7 @@ def _split_lines_fixed(
 def _split_oversized_hunk(
     file_diff: FileDiff,
     hunk: DiffHunk,
-    file_outlines: dict[str, list[dict]] | None,
+    file_outlines: dict[str, list[dict[str, Any]]] | None,
     max_lines: int,
 ) -> tuple[list[dict[str, Any]], str]:
     annotated = _annotate_hunk_lines(hunk)
@@ -760,7 +759,7 @@ def _split_oversized_hunk(
 
 def _split_file_diff(
     file_diff: FileDiff,
-    file_outlines: dict[str, list[dict]] | None,
+    file_outlines: dict[str, list[dict[str, Any]]] | None,
     max_lines: int,
     warnings: list[str],
 ) -> list[_DiffUnit]:
@@ -875,7 +874,7 @@ def _safe_weight(raw: Any) -> float:
     return weight
 
 
-def _normalize_edges(graph_edges: list[dict]) -> list[dict[str, Any]]:
+def _normalize_edges(graph_edges: list[dict[str, Any]]) -> list[dict[str, Any]]:
     normalized: list[dict[str, Any]] = []
     for edge in graph_edges:
         if not isinstance(edge, dict):
@@ -1100,8 +1099,8 @@ def _validate_slices(
 
 def build_slices(
     diff_text: str,
-    graph_edges: list[dict],
-    file_outlines: dict[str, list[dict]] | None,
+    graph_edges: list[dict[str, Any]],
+    file_outlines: dict[str, list[dict[str, Any]]] | None,
     ignore_patterns: list[str],
     max_files: int = 10,
     max_lines: int = 499,

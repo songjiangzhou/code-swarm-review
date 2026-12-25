@@ -432,10 +432,8 @@ def parse_finding_tags(body: str) -> list[dict[str, Any]]:
         if not finding_id or not fp:
             continue
         try:
-            version = int(kv.get("version", "1"))
+            version = max(1, int(kv.get("version", "1")))
         except ValueError:
-            version = 1
-        if version < 1:
             version = 1
         try:
             round_num = int(kv.get("round", "1"))
@@ -443,13 +441,15 @@ def parse_finding_tags(body: str) -> list[dict[str, Any]]:
             round_num = 1
         if round_num < 0:
             round_num = 1
+        raw_sev = kv.get("severity", "P2").strip().upper()
+        raw_scope = kv.get("scope", "in_diff").strip().lower()
         entry: dict[str, Any] = {
             "version": version,
             "id": finding_id,
             "fp": fp,
-            "severity": kv.get("severity", "P2").strip().upper() or "P2",
+            "severity": raw_sev if raw_sev in ("P0", "P1", "P2") else "P2",
             "category": kv.get("category", "general").strip() or "general",
-            "scope": kv.get("scope", "in_diff").strip() or "in_diff",
+            "scope": raw_scope if raw_scope in ("in_diff", "outside_diff") else "in_diff",
             "round": round_num,
         }
         commit_val = kv.get("commit", "").strip()

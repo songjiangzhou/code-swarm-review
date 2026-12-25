@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import re
-import subprocess
 import sys
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -19,27 +19,32 @@ from core.fingerprints import (
     parse_finding_tags,
     parse_state_tag,
 )
+from core.git_ops import commit_exists_locally, resolve_default_branch_sha
+from core.io_ops import read_json_file, read_text_file, write_json_file
 from core.memory import (
     compute_adoption_evidence,
-    load_noise_memory,
     render_daily_digest,
+    update_noise_memory,
+)
+from core.memory_store import (
+    load_noise_memory,
     save_noise_memory,
     sync_auto_rules_md,
-    update_noise_memory,
 )
 from core.models import (
     AutoApproveDecision,
     FeedbackRecord,
     NoiseMemory,
-    PRComment,
-    PRInfo,
     Pass1Finding,
     Pass2Verdict,
+    PRComment,
+    PRInfo,
     ReviewState,
     ReviewThread,
     SCMCapabilities,
     ScoreResult,
     TrackedFinding,
+    normalize_enum_fields,
     to_dict,
 )
 from core.renderer import (
@@ -57,7 +62,7 @@ from core.state import (
     is_newer_or_equal_timestamp,
     sync_review_state,
 )
-from core.worktree import ReviewCheckout, _validate_pr_id, cleanup_checkout, prepare_checkout
+from core.worktree import ReviewCheckout, cleanup_checkout, prepare_checkout, validate_pr_id
 
 _THUMBS_UP_TOKENS: frozenset[str] = frozenset({"+1", "thumbs_up"})
 _THUMBS_DOWN_TOKENS: frozenset[str] = frozenset({"-1", "thumbs_down"})
@@ -76,36 +81,15 @@ def _resolve_repo_root(repo_root: str) -> str:
     return str(root)
 
 
-def _read_json(path: Path) -> Any:
-    if not path.is_file():
-        raise FileNotFoundError(f"JSON file not found: {path}")
-    raw = path.read_text(encoding="utf-8")
-    try:
-        return json.loads(raw)
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"Invalid JSON in {path}: {exc}") from exc
-
-
-def _write_json(path: Path, payload: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+_read_json = read_json_file
+_write_json = write_json_file
 
 
 def _emit_json(payload: dict[str, Any]) -> None:
     sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
 
 
-def _commit_exists_locally(repo_root: str, sha: str) -> bool:
-    if not sha or sha.startswith("-") or any(ch.isspace() for ch in sha) or ":" in sha:
-        return False
-    proc = subprocess.run(
-        ["git", "-C", repo_root, "cat-file", "-e", f"{sha}^{{commit}}"],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
-    return proc.returncode == 0
+_commit_exists_locally = commit_exists_locally
 
 
 def _validate_date_str(date_str: str) -> str:
@@ -192,35 +176,7 @@ def _extract_changed_paths(diff_text: str) -> list[str]:
     return paths
 
 
-def _resolve_default_branch_sha(repo_root: str) -> str | None:
-    """Resolve the default branch commit SHA (origin/HEAD, main, or master) if present."""
-    candidates: list[str] = []
-    sym = subprocess.run(
-        ["git", "-C", repo_root, "symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
-    if sym.returncode == 0 and sym.stdout.strip():
-        candidates.append(sym.stdout.strip())
-    candidates.extend(["origin/main", "main", "origin/master", "master"])
-
-    seen: set[str] = set()
-    for ref in candidates:
-        if ref in seen:
-            continue
-        seen.add(ref)
-        proc = subprocess.run(
-            ["git", "-C", repo_root, "rev-parse", "--verify", f"{ref}^{{commit}}"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
-        if proc.returncode == 0 and proc.stdout.strip():
-            return proc.stdout.strip()
-    return None
+_resolve_default_branch_sha = resolve_default_branch_sha
 
 
 def _validate_bootstrap_plugin(
@@ -293,7 +249,7 @@ def _cmd_preflight(args: argparse.Namespace) -> int:
         init_config.scm, repo_root, provider_override=args.provider
     )
     pr_info = adapter.get_pr(args.pr)
-    pr_key = _validate_pr_id(_pr_key(pr_info))
+    pr_key = validate_pr_id(_pr_key(pr_info))
 
     checkout: ReviewCheckout | None = None
     try:
@@ -385,10 +341,8 @@ def _cmd_preflight(args: argparse.Namespace) -> int:
         _write_json(out_path, preflight_payload)
     except Exception:
         if checkout is not None:
-            try:
+            with contextlib.suppress(Exception):
                 cleanup_checkout(replace(checkout, keep_worktree=False))
-            except Exception:
-                pass
         raise
 
     _emit_json(
@@ -482,7 +436,7 @@ def _load_pass1_findings(pass1_dir: Path) -> list[Pass1Finding]:
         for entry in items:
             if not isinstance(entry, dict):
                 raise ValueError(f"Expected finding object in {json_file}")
-            normalized = dict(entry)
+            normalized = normalize_enum_fields(entry, upper=("severity",), lower=("diff_scope",))
             normalized.setdefault("slice_id", slice_id)
             findings.append(Pass1Finding.from_dict(normalized))
     return findings
@@ -505,7 +459,7 @@ def _load_verdicts(verdicts_path: Path) -> tuple[list[Pass2Verdict], dict[str, s
             f"Expected JSON array or {{'verdicts': [...], 'prior_updates': {{...}}}} in {verdicts_path}"
         )
 
-    verdicts = [Pass2Verdict.from_dict(item) for item in raw_verdicts]
+    verdicts = [Pass2Verdict.from_dict(normalize_enum_fields(i, upper=("verdict", "severity"))) for i in raw_verdicts]
     prior_updates = {str(k): str(v) for k, v in raw_prior_updates.items()}
     return verdicts, prior_updates
 
@@ -589,10 +543,8 @@ def _cmd_publish(args: argparse.Namespace) -> int:
     preflight_path = Path(args.preflight)
     preflight = _read_json(preflight_path)
     final_data = _read_json(Path(args.final))
-    summary_text = Path(args.summary_text).read_text(encoding="utf-8")
-    mermaid_diagram = (
-        Path(args.mermaid_file).read_text(encoding="utf-8") if args.mermaid_file else None
-    )
+    summary_text = read_text_file(args.summary_text)
+    mermaid_diagram = read_text_file(args.mermaid_file) if args.mermaid_file else None
 
     pr_info = PRInfo.from_dict(preflight["pr_info"])
     pr_key = str(preflight.get("pr_key") or _pr_key(pr_info))
@@ -601,7 +553,10 @@ def _cmd_publish(args: argparse.Namespace) -> int:
     prior_state = ReviewState.from_dict(preflight["prior_state"])
     round_num = int(final_data.get("round", prior_state.round + 1))
 
-    findings = [TrackedFinding.from_dict(item) for item in final_data["findings"]]
+    findings = [
+        TrackedFinding.from_dict(normalize_enum_fields(i, upper=("severity",), lower=("diff_scope", "status")))
+        for i in final_data["findings"]
+    ]
     score_result = ScoreResult.from_dict(final_data["score_result"])
     risk_level = str(final_data.get("risk_level", "HIGH"))
     raw_changed_paths = final_data.get("changed_paths")
@@ -616,9 +571,7 @@ def _cmd_publish(args: argparse.Namespace) -> int:
             and full_diff_ref.strip()
             and Path(full_diff_ref).is_file()
         ):
-            changed_paths = _extract_changed_paths(
-                Path(full_diff_ref).read_text(encoding="utf-8")
-            )
+            changed_paths = _extract_changed_paths(read_text_file(full_diff_ref))
         else:
             raise ValueError(
                 "Missing or invalid 'changed_paths' in final.json and no readable "
@@ -1068,7 +1021,7 @@ def _cmd_memory_update(args: argparse.Namespace) -> int:
             f"Expected JSON array or {{'records': [...], 'pr_count': N}} in {args.classified}"
         )
 
-    records = [FeedbackRecord.from_dict(item) for item in raw_records]
+    records = [FeedbackRecord.from_dict(normalize_enum_fields(i, upper=("severity", "outcome"))) for i in raw_records]
     pr_count = pr_count_raw if pr_count_raw is not None else len({r.pr_id for r in records})
 
     csr_dir = Path(repo_root) / ".csr"
@@ -1214,19 +1167,19 @@ def _normalize_argv(argv: list[str] | None) -> list[str]:
     normalized: list[str] = []
     idx = 0
     while idx < len(raw):
-        token = raw[idx]
-        if token == "--":
+        arg = raw[idx]
+        if arg == "--":
             normalized.extend(raw[idx:])
             break
         if (
-            token == "--tz-offset"
+            arg == "--tz-offset"
             and idx + 1 < len(raw)
             and _NEG_TZ_OFFSET_ARG_RE.fullmatch(raw[idx + 1])
         ):
             normalized.append(f"--tz-offset={raw[idx + 1]}")
             idx += 2
             continue
-        normalized.append(token)
+        normalized.append(arg)
         idx += 1
     return normalized
 

@@ -8,7 +8,7 @@ import re
 from functools import lru_cache
 from pathlib import PurePosixPath
 
-from core.config import AutoApproveConfig
+from core.config_schema import AutoApproveConfig
 from core.models import (
     AutoApproveDecision,
     PRInfo,
@@ -318,17 +318,22 @@ def evaluate_auto_approve(
 
     if open_findings:
         recomputed = compute_score(open_findings, strictness=level)
-        if recomputed.score != 5 or not recomputed.merge_allowed:
-            if score_result.score == 5 and score_result.merge_allowed:
-                reasons.append(
-                    f"open findings contain unresolved blocking issues (recomputed score {recomputed.score}/5)"
-                )
+        if (
+            (recomputed.score != 5 or not recomputed.merge_allowed)
+            and score_result.score == 5
+            and score_result.merge_allowed
+        ):
+            reasons.append(
+                f"open findings contain unresolved blocking issues (recomputed score {recomputed.score}/5)"
+            )
 
     matched_paths: list[str] = []
     for path in changed_paths:
-        if any(_matches_exclude_pattern(path, pat) for pat in config.exclude_paths):
-            if path not in matched_paths:
-                matched_paths.append(path)
+        if (
+            any(_matches_exclude_pattern(path, pat) for pat in config.exclude_paths)
+            and path not in matched_paths
+        ):
+            matched_paths.append(path)
     if matched_paths:
         reasons.append(f"changed paths match exclude_paths: {', '.join(matched_paths)}")
 
