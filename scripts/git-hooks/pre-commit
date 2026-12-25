@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "$REPO_ROOT"
+
+staged_acmr=()
+while IFS= read -r staged_file; do
+  [ -n "$staged_file" ] && staged_acmr+=("$staged_file")
+done < <(git -c core.quotepath=false diff --cached --name-only --diff-filter=ACMR)
+
+staged_all=()
+while IFS= read -r staged_file; do
+  [ -n "$staged_file" ] && staged_all+=("$staged_file")
+done < <(git -c core.quotepath=false diff --cached --name-only --diff-filter=ACMRD)
+if [ "${#staged_all[@]}" -eq 0 ]; then
+  exit 0
+fi
+
+# 1. 严禁暂存敏感文件、凭据、Python 缓存、临时运行目录或 CLAUDE.md（允许删除误提交文件）
+forbidden=()
+has_core_or_skills=0
+has_scripts_or_ci=0
+has_docs=0
+
+if [ "${#staged_acmr[@]}" -gt 0 ]; then
+  for f in "${staged_acmr[@]}"; do
+    case "$f" in
+      .config.json|*/.config.json|CLAUDE.md|*/CLAUDE.md|__pycache__/*|*/__pycache__/*|*.pyc|*.pyo|.csr/worktrees/*|.csr/runs/*|.csr/feedback/*|.csr/reports/*|*.pem|*.key|.ruff_cache/*|.mypy_cache/*)
+        forbidden+=("$f")
+        ;;
+      .env|.env.*|*/.env|*/.env.*)
+        case "$f" in
+          *.example|*.sample) ;;
+          *) forbidden+=("$f") ;;
+        esac
+        ;;
+    esac
+  done
+fi
+
+for f in "${staged_all[@]}"; do
+  case "$f" in
+    core/*|skills/*|.agents/*|README.md|tests/arch/*|pyproject.toml)
+      has_core_or_skills=1
+      ;;
+  esac
+  case "$f" in
+    scripts/*|.github/workflows/*|tests/test_scripts_gates.py|pyproject.toml)
+      has_scripts_or_ci=1
+      ;;
+  esac
+  case "$f" in
+    docs/*)
+      has_docs=1
+      ;;
+  esac
+done
+
+if [ "${#forbidden[@]}" -gt 0 ]; then
+  echo "❌ 提交被拦截：检测到敏感配置、.env*、凭据、Python 缓存、CLAUDE.md 或临时运行目录：" >&2
+  for item in "${forbidden[@]}"; do
+    echo "  - $item" >&2
+  done
+  exit 1
+fi
+
+# 2. 暂存含 core/skills/.agents/README/架构守卫时：语法 + 可选 Ruff + 架构与 CLI/Skills 契约守卫
+if [ "$has_core_or_skills" -eq 1 ]; then
+  echo "==> [pre-commit] 核心语法、架构守卫与 CLI/Skills 契约检查"
+  find core -name '*.py' -type f -exec python3 -m py_compile {} +
+  if command -v ruff >/dev/null 2>&1; then
+    ruff check core tests/arch
+  fi
+  env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_PREFIX \
+    python3 -W error -m unittest \
+    tests.arch.test_architecture_guards \
+    tests.test_cli_e2e.TestCLIEndToEnd.test_docs_skills_and_prompts_cli_contract_matches_build_parser
+fi
+
+# 3. 暂存含工程脚本、门禁测试、pyproject 或 CI 工作流时：门禁脚本自检测试
+if [ "$has_scripts_or_ci" -eq 1 ]; then
+  echo "==> [pre-commit] 门禁脚本与 CI 契约测试"
+  if command -v ruff >/dev/null 2>&1; then
+    ruff check scripts tests/test_scripts_gates.py
+  fi
+  env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_PREFIX \
+    python3 -W error -m unittest tests.test_scripts_gates
+fi
+
+# 4. 暂存含文档变更时：Wiki 健康检查
+if [ "$has_docs" -eq 1 ]; then
+  echo "==> [pre-commit] LLM Wiki 健康检查"
+  python3 scripts/check_pr_docs.py --wiki-only
+fi
