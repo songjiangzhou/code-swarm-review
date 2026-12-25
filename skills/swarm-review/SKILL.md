@@ -175,21 +175,8 @@ Run `python3 -m core.cli <subcommand> --help` for full flag details.
   - `P2`: Dismissible by author or reviewer via `👎`, `dismiss <ID>: <reason>`, or silent thread resolve (plain replies such as `"Fixed in <sha>"` do not dismiss).
   - `P1`: Dismissible only via explicit `dismiss <ID>: <reason>` or `👎` paired with a non-empty rejection reply from the same actor. Plain replies (e.g., `"Fixed in <sha>"`, `"Will fix"`) and silent thread resolves keep `P1` open for Pass 2 verification.
   - `P0`: PR author **cannot** self-dismiss `P0`. Author reply / `👎` / `dismiss` sets `author_disputed_p0` (kept visible, blocks `auto_approve`). Clears only when code fix is verified `addressed` or a **non-author reviewer** explicitly dismisses it.
-- **Strictness Levels (`config.strictness`, default `2`)**:
-  - `1` (**Verbose**): `P0`, `P1`, and `in_diff` `P2` block merge (`4/5` for `in_diff` `P2`) and post inline comments.
-  - `2` (**Balanced**, default): Only `P0` and `P1` block merge and post inline comments. All `P2` findings (`in_diff` and `outside_diff`) are non-blocking advisory notes folded into the summary comment's `#### Advisory Notes` section (with preserved finding tags for dismissal/tracking).
-  - `3` (**Critical-only**): `validate-pass2` deterministically suppresses `P2` candidates (`below_strictness_threshold`); only `P0` and `P1` are reported and block merge.
-- **Deterministic Score (`1–5`)** (`outside_diff` `P0`/`P1` always block; `P2` blocks only when `strictness == 1` and `in_diff`):
-
-| Unresolved Blocking Findings | Score | Merge Gate |
-| --- | --- | --- |
-| `>= 2` P0, or critical `security` / `data-loss` P0 | `1/5` | Blocked |
-| `1` P0 (incl. `author_disputed_p0`), or `>= 3` P1 | `2/5` | Blocked |
-| `1–2` P1 (0 P0) | `3/5` | Blocked |
-| `>= 1` blocking `in_diff` P2 (`strictness == 1` only; 0 P0, 0 P1) | `4/5` | Blocked |
-| `0` blocking unresolved findings | `5/5` | Allowed (`approve_pr` if policy passes) |
-
-- **Auto-Approve Guards** (evaluated inside `publish` against live PR state): `enabled == true`, `supports_approve == true`, `score == 5`, `state == "OPEN"`, `is_draft == false`, unchanged `head_sha`, unchanged `base_branch`, zero `author_disputed_p0`, `risk_level <= config.auto_approve.max_risk`, and no changed path matching `config.auto_approve.exclude_paths`.
+- **Strictness & Deterministic Score (`core/scoring.py`)**: `config.strictness` (default `2`) controls `P2` handling — `1` blocks and posts inline on `in_diff` `P2` (`4/5`), `2` folds all `P2` into non-blocking `#### Advisory Notes`, and `3` suppresses `P2` (`below_strictness_threshold`). `validate-pass2` computes the deterministic `1–5` score (`P0`/`P1`, including `outside_diff`, always block `5/5`; see `docs/wiki/convergence-scoring-and-rendering.md` for the full score matrix).
+- **Auto-Approve Gate (`core/scoring.py` inside `publish`)**: Only triggers `approve_pr` when `score == 5` and live PR checks pass (`auto_approve.enabled`, `supports_approve`, `OPEN` & non-draft, unchanged `head_sha`/`base_branch`, zero `author_disputed_p0`, `risk_level <= max_risk`, and no changed/renamed path in `exclude_paths`).
 
 ## Hard Prohibitions
 
