@@ -12,7 +12,7 @@
 
 ## 收敛与门禁
 
-- [收敛机制、确定性评分与渲染降级](./convergence-scoring-and-rendering.md)：增量范围锁、分级异议权限、strictness 1–3 与 1–5 确定性评分、auto_approve 护栏及 Greptile 降级渲染
+- [收敛机制、确定性评分与渲染降级](./convergence-scoring-and-rendering.md)：增量范围锁、分级异议权限、strictness 1–3 与 1–5 确定性评分、auto_approve 护栏及结构化降级渲染
 
 ## 反馈与记忆
 
