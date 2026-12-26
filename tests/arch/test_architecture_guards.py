@@ -42,7 +42,8 @@ MODULE_LAYERS: dict[str, str] = {
     # L3: External SCM platform adapters
     "core.scm.github": "L3",
     "core.scm.intranet_template": "L3",
-    # L4: CLI orchestration entrypoint
+    # L4: CLI orchestration entrypoint & publish helpers
+    "core.publish_ops": "L4",
     "core.cli": "L4",
 }
 

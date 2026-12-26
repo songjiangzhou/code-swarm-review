@@ -121,6 +121,14 @@ class FileBackedSCMAdapter(InMemorySCMAdapter):
         self, pr_ref: str, commit_sha: str, comments: list[Any]
     ) -> list[str]:
         ids = super().post_inline_comments(pr_ref, commit_sha, comments)
+        if self._capabilities.supports_inline_comments and ids:
+            pr = self._require_pr(pr_ref)
+            created_set = set(ids)
+            for thread in self._review_threads.get(pr.id, []):
+                if thread.id in created_set:
+                    for comment in thread.comments:
+                        if comment.url is None:
+                            comment.url = f"{pr.url}#discussion_r{comment.id}"
         self._save_state()
         return ids
 
@@ -135,6 +143,31 @@ class FileBackedSCMAdapter(InMemorySCMAdapter):
             return super().get_pr_diff(pr_ref, base_sha=base_sha, head_sha=head_sha)
         except SCMError:
             raise
+
+
+class ThreadListFailingSCMAdapter(FileBackedSCMAdapter):
+    """Test adapter that fails list_review_threads once inline threads exist."""
+
+    def list_review_threads(self, pr_ref: str) -> list[ReviewThread]:
+        if self._review_threads.get(self._require_pr(pr_ref).id):
+            self._state_path.with_suffix(".thread_list_failed").write_text(
+                "raised\n", encoding="utf-8"
+            )
+            raise SCMError("simulated thread list failure")
+        return super().list_review_threads(pr_ref)
+
+
+class SelfApproveFailingSCMAdapter(FileBackedSCMAdapter):
+    """Test adapter simulating GitHub HTTP 422 on self-approval and counting thread listings."""
+
+    def list_review_threads(self, pr_ref: str) -> list[ReviewThread]:
+        counter_path = self._state_path.with_suffix(".thread_list_count")
+        prev = int(counter_path.read_text(encoding="utf-8").strip()) if counter_path.is_file() else 0
+        counter_path.write_text(str(prev + 1), encoding="utf-8")
+        return super().list_review_threads(pr_ref)
+
+    def approve_pr(self, pr_ref: str, commit_sha: str, body: str = "") -> None:
+        raise SCMError("HTTP 422: Can not approve your own pull request")
 
 
 def _clean_git_env() -> dict[str, str]:
@@ -411,10 +444,29 @@ class TestCLIEndToEnd(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr)
             p1_out = json.loads(pub_r1.read_text(encoding="utf-8"))
             self.assertFalse(p1_out["approved"])
-            # Under default balanced strictness=2, only blocking P1 (F-001) posts an inline comment;
-            # P2 (F-002) is folded into summary Advisory Notes with its finding tag preserved.
-            self.assertEqual(len(p1_out["inline_comment_ids"]), 1)
+            # Under default balanced strictness=2, both P1 (F-001) and in_diff P2 (F-002) post inline.
+            self.assertEqual(len(p1_out["inline_comment_ids"]), 2)
             summary_cid_r1 = p1_out["summary_comment_id"]
+
+            adapter_r1 = FileBackedSCMAdapter(str(repo), {"state_file": str(state_file)})
+            r1_summary_body = {
+                c.id: c.body for c in adapter_r1.list_pr_comments("42")
+            }[summary_cid_r1]
+            self.assertIn("**[中影响]**", r1_summary_body)
+            self.assertNotIn("What we checked", r1_summary_body)
+            self.assertNotIn("Advisory Notes", r1_summary_body)
+            r1_threads = adapter_r1.list_review_threads("42")
+            self.assertEqual(len(r1_threads), 2)
+            url_by_id: dict[str, str] = {}
+            for thread in r1_threads:
+                for comment in thread.comments:
+                    for fid in ("F-001", "F-002"):
+                        if f"id={fid} " in comment.body:
+                            self.assertIsNotNone(comment.url)
+                            url_by_id[fid] = comment.url or ""
+            self.assertEqual(set(url_by_id), {"F-001", "F-002"})
+            self.assertIn(f"[▶]({url_by_id['F-001']})", r1_summary_body)
+            self.assertIn(f"[▶]({url_by_id['F-002']})", r1_summary_body)
 
             proc = _run_cli("cleanup", "--preflight", str(preflight_r1))
             self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -526,7 +578,7 @@ class TestCLIEndToEnd(unittest.TestCase):
             self.assertEqual(len(adapter.approvals), 1)
             self.assertEqual(adapter.approvals[0][0], "42")
             self.assertEqual(adapter.approvals[0][1], head_r2)
-            self.assertEqual(len(adapter.list_review_threads("42")), 1)
+            self.assertEqual(len(adapter.list_review_threads("42")), 2)
 
             proc = _run_cli("cleanup", "--preflight", str(preflight_r2))
             self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -1823,7 +1875,7 @@ class TestCLIEndToEnd(unittest.TestCase):
             adapter = FileBackedSCMAdapter(str(repo), {"state_file": str(state_file)})
             comments_by_id = {c.id: c.body for c in adapter.list_pr_comments("701")}
             self.assertIn(
-                "All previously flagged outside-diff findings have been resolved or dismissed.",
+                "此前标记的 Diff 外问题均已解决或忽略。",
                 comments_by_id[pub1["outside_diff_comment_id"]],
             )
             self.assertNotIn("Caller passes None", comments_by_id[pub1["outside_diff_comment_id"]])
@@ -2896,7 +2948,7 @@ class TestCLIEndToEnd(unittest.TestCase):
             self.assertEqual(pub3["live_head_sha"], c3_sha)
             adapter = FileBackedSCMAdapter(str(repo), {"state_file": str(state_file)})
             summary_body = {c.id: c.body for c in adapter.list_pr_comments("911")}[pub3["summary_comment_id"]]
-            self.assertIn("#### Warnings", summary_body)
+            self.assertIn("<summary>注意事项（1）</summary>", summary_body)
             self.assertIn("falling back to FULL diff", summary_body)
             self.assertEqual(_run_cli("cleanup", "--preflight", str(pf3_p)).returncode, 0)
 
@@ -3116,7 +3168,7 @@ class TestCLIEndToEnd(unittest.TestCase):
 
             adapter = FileBackedSCMAdapter(str(repo), {"state_file": str(state_file)})
             c1_body = {c.id: c.body for c in adapter.list_pr_comments("913")}[pub1["summary_comment_id"]]
-            self.assertIn("#### Inline Findings (Grouped)", c1_body)
+            self.assertIn("### 行内问题", c1_body)
             self.assertNotIn("```suggestion", c1_body)
             self.assertIn("user.get('name', '').strip()", c1_body)
 
@@ -3390,7 +3442,7 @@ class TestCLIEndToEnd(unittest.TestCase):
             self.assertEqual(pub2["outside_diff_comment_id"], pub1["outside_diff_comment_id"])
             adapter = FileBackedSCMAdapter(str(repo), {"state_file": str(state_file)})
             out_body = {c.id: c.body for c in adapter.list_pr_comments("914")}[pub2["outside_diff_comment_id"]]
-            self.assertIn("All previously flagged outside-diff findings have been resolved or dismissed.", out_body)
+            self.assertIn("此前标记的 Diff 外问题均已解决或忽略。", out_body)
             self.assertNotIn("Caller passes None", out_body)
             self.assertEqual(len(adapter.approvals), 1)
             self.assertEqual(adapter.approvals[0][1], c2_sha)
@@ -3911,6 +3963,667 @@ class TestCLIEndToEnd(unittest.TestCase):
             by_id = {f["finding_id"]: f for f in harvest["findings"]}
             self.assertEqual(by_id["F-001"]["reviewed_commit"], "r1_utc_newer")
             self.assertEqual(by_id["F-002"]["reviewed_commit"], "r2_utc_newer")
+
+    def test_publish_degrades_gracefully_when_thread_url_hydration_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = tmp_path / "repo"
+            state_file = tmp_path / "scm-state.json"
+            base_sha = _init_repo_with_config(
+                repo,
+                state_file,
+                extra_config={
+                    "scm": {
+                        "provider": "test-plugin",
+                        "plugin_module": "tests.test_cli_e2e:ThreadListFailingSCMAdapter",
+                        "options": {"state_file": str(state_file)},
+                    }
+                },
+            )
+
+            _git(repo, "checkout", "-b", "feat/hydration-fallback")
+            (repo / "src" / "app.py").write_text(
+                "def process(user):\n"
+                "    token = refresh_token(user)\n"
+                "    return token.strip()\n",
+                encoding="utf-8",
+            )
+            _git(repo, "add", "src/app.py")
+            _git(repo, "commit", "-m", "feat: add token refresh")
+            head_sha = _git(repo, "rev-parse", "HEAD")
+            full_diff = _git(repo, "diff", f"{base_sha}..{head_sha}")
+            _git(repo, "checkout", "main")
+
+            adapter = ThreadListFailingSCMAdapter(str(repo), {"state_file": str(state_file)})
+            pr = PRInfo(
+                id="PR_933",
+                number=933,
+                title="Hydration fallback PR",
+                body="",
+                url="https://example.test/pr/933",
+                state="OPEN",
+                is_draft=False,
+                author_login="alice",
+                base_branch="main",
+                head_branch="feat/hydration-fallback",
+                base_sha=base_sha,
+                head_sha=head_sha,
+            )
+            adapter.seed_pr(pr, full_diff=full_diff)
+
+            run_dir = tmp_path / "r1"
+            run_dir.mkdir()
+            pf_path = run_dir / "preflight.json"
+            proc = _run_cli(
+                "preflight", "--pr", "933", "--repo-root", str(repo), "--out", str(pf_path)
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+            pass1_dir = run_dir / "pass1"
+            pass1_dir.mkdir()
+            (pass1_dir / "slice-01.json").write_text(
+                json.dumps(
+                    {
+                        "slice_id": "slice-01",
+                        "findings": [
+                            {
+                                "temp_id": "S01-01",
+                                "file": "src/app.py",
+                                "start_line": 2,
+                                "end_line": 3,
+                                "severity": "P1",
+                                "category": "null-safety",
+                                "title": "Unchecked None return from refresh_token",
+                                "claim": "refresh_token may return None.",
+                                "trigger_scenario": "Expired token.",
+                                "evidence_symbols": ["process", "refresh_token"],
+                                "suggested_fix": "Guard token before strip().",
+                                "diff_scope": "in_diff",
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            verdicts_path = run_dir / "verdicts.json"
+            verdicts_path.write_text(
+                json.dumps(
+                    {
+                        "verdicts": [
+                            {
+                                "temp_id": "S01-01",
+                                "verdict": "CONFIRMED",
+                                "severity": "P1",
+                                "rationale": "Confirmed None path.",
+                            }
+                        ],
+                        "prior_updates": {},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            final_path = run_dir / "final.json"
+            proc = _run_cli(
+                "validate-pass2",
+                "--preflight", str(pf_path),
+                "--pass1-dir", str(pass1_dir),
+                "--verdicts", str(verdicts_path),
+                "--risk-level", "LOW",
+                "--out", str(final_path),
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+            summary_path = run_dir / "summary.txt"
+            summary_path.write_text("Hydration fallback test.", encoding="utf-8")
+            pub_path = run_dir / "publish.json"
+            proc = _run_cli(
+                "publish",
+                "--preflight", str(pf_path),
+                "--final", str(final_path),
+                "--summary-text", str(summary_path),
+                "--out", str(pub_path),
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            pub_out = json.loads(pub_path.read_text(encoding="utf-8"))
+            self.assertEqual(len(pub_out["inline_comment_ids"]), 1)
+            self.assertTrue(state_file.with_suffix(".thread_list_failed").is_file())
+
+            reloaded = FileBackedSCMAdapter(str(repo), {"state_file": str(state_file)})
+            summary_body = {
+                c.id: c.body for c in reloaded.list_pr_comments("933")
+            }[pub_out["summary_comment_id"]]
+            self.assertIn("**[低影响]**", summary_body)
+            self.assertIn("### 问题清单", summary_body)
+            self.assertIn("· `src/app.py:2-3` (`F-001`)", summary_body)
+            self.assertNotIn("[▶](", summary_body)
+            self.assertEqual(_run_cli("cleanup", "--preflight", str(pf_path)).returncode, 0)
+
+    def test_legacy_summary_only_p2_survives_upgrade_round2_and_round3_resync(self) -> None:
+        from core.fingerprints import (
+            encode_finding_tag,
+            encode_state_tag,
+            parse_finding_tags,
+            parse_state_tag,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = tmp_path / "repo"
+            state_file = tmp_path / "scm-state.json"
+            base_sha = _init_repo_with_config(repo, state_file)
+
+            _git(repo, "checkout", "-b", "feat/legacy-upgrade")
+            (repo / "src" / "app.py").write_text(
+                "def process(user):\n"
+                "    token = refresh_token(user)\n"
+                "    return token.strip()\n",
+                encoding="utf-8",
+            )
+            _git(repo, "add", "src/app.py")
+            _git(repo, "commit", "-m", "feat: r1")
+            head_r1 = _git(repo, "rev-parse", "HEAD")
+            full_diff_r1 = _git(repo, "diff", f"{base_sha}..{head_r1}")
+
+            (repo / "src" / "app.py").write_text(
+                "def process(user):\n"
+                "    token = refresh_token(user)\n"
+                "    if token is None:\n"
+                "        return ''\n"
+                "    return token.strip()\n",
+                encoding="utf-8",
+            )
+            _git(repo, "add", "src/app.py")
+            _git(repo, "commit", "-m", "fix: guard None token")
+            head_r2 = _git(repo, "rev-parse", "HEAD")
+            full_diff_r2 = _git(repo, "diff", f"{base_sha}..{head_r2}")
+            inc_diff_r2 = _git(repo, "diff", f"{head_r1}..{head_r2}")
+
+            (repo / "src" / "app.py").write_text(
+                "def process(user):\n"
+                "    token = refresh_token(user)\n"
+                "    if not token:\n"
+                "        return ''\n"
+                "    return token.strip()\n",
+                encoding="utf-8",
+            )
+            _git(repo, "add", "src/app.py")
+            _git(repo, "commit", "-m", "refactor: simplify guard")
+            head_r3 = _git(repo, "rev-parse", "HEAD")
+            full_diff_r3 = _git(repo, "diff", f"{base_sha}..{head_r3}")
+            inc_diff_r3 = _git(repo, "diff", f"{head_r2}..{head_r3}")
+            _git(repo, "checkout", "main")
+
+            tag_f1 = encode_finding_tag(
+                "F-001", "fp_r1_p1_thr", "P1", "null-safety", "in_diff", 1,
+                commit=head_r1, file_path="src/app.py", start_line=2, end_line=3,
+                title="Unchecked None return", claim="token may be None.",
+            )
+            tag_f2 = encode_finding_tag(
+                "F-002", "fp_r1_p2_open", "P2", "correctness", "in_diff", 1,
+                commit=head_r1, file_path="src/app.py", start_line=3, end_line=3,
+                title="Legacy open P2 note", claim="strip() may alter opaque tokens.",
+                suggested_fix="Preserve trailing whitespace.", suggested_fix_code="return token",
+            )
+            tag_f3 = encode_finding_tag(
+                "F-003", "fp_r1_p2_dis", "P2", "style", "in_diff", 1,
+                commit=head_r1, file_path="src/app.py", start_line=1, end_line=1,
+                title="Legacy dismissed P2 note", claim="Old summary-only style note.",
+            )
+            legacy_summary = "\n".join(
+                [
+                    "## Confidence Score: 3/5",
+                    "",
+                    "### Advisory Notes (Non-Blocking)",
+                    "- F-002: Legacy open P2 note",
+                    "- F-003: Legacy dismissed P2 note",
+                    encode_state_tag(1, head_r1, 3, ["F-001", "F-002", "F-003"]),
+                    tag_f2,
+                    tag_f3,
+                ]
+            )
+
+            adapter = FileBackedSCMAdapter(str(repo), {"state_file": str(state_file)})
+            pr_r2 = PRInfo(
+                id="PR_940",
+                number=940,
+                title="Upgrade legacy summary PR",
+                body="",
+                url="https://example.test/pr/940",
+                state="OPEN",
+                is_draft=False,
+                author_login="alice",
+                base_branch="main",
+                head_branch="feat/legacy-upgrade",
+                base_sha=base_sha,
+                head_sha=head_r2,
+            )
+            adapter.seed_pr(
+                pr_r2,
+                full_diff=full_diff_r2,
+                range_diffs={(head_r1, head_r2): inc_diff_r2},
+                comments=[
+                    PRComment(
+                        id="c-sum-legacy",
+                        author_login="csr-bot",
+                        body=legacy_summary,
+                        created_at="2026-12-25T01:00:00Z",
+                    ),
+                    PRComment(
+                        id="c-dismiss-f003",
+                        author_login="alice",
+                        body="dismiss F-003: accepted legacy style",
+                        created_at="2026-12-25T02:00:00Z",
+                    ),
+                ],
+                threads=[
+                    ReviewThread(
+                        id="t-f1",
+                        path="src/app.py",
+                        line=3,
+                        start_line=2,
+                        comments=[
+                            PRComment(
+                                id="tc-f1",
+                                author_login="csr-bot",
+                                body=tag_f1,
+                                url="https://example.test/pr/940#discussion_r1",
+                                created_at="2026-12-25T01:00:00Z",
+                            )
+                        ],
+                    )
+                ],
+            )
+            # Keep unused variable referenced cleanly for linter symmetry.
+            self.assertTrue(full_diff_r1)
+
+            # --- Round 2 (post-upgrade) ---
+            r2_dir = tmp_path / "r2"
+            r2_dir.mkdir()
+            pf2_path = r2_dir / "preflight.json"
+            proc = _run_cli("preflight", "--pr", "940", "--repo-root", str(repo), "--out", str(pf2_path))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            pf2 = json.loads(pf2_path.read_text(encoding="utf-8"))
+            self.assertEqual(pf2["prior_state"]["summary_finding_ids"], ["F-002", "F-003"])
+            f2_by_id = {f["id"]: f for f in pf2["prior_state"]["findings"]}
+            self.assertEqual(f2_by_id["F-002"]["status"], "open")
+            self.assertEqual(f2_by_id["F-002"]["suggested_fix_code"], "return token")
+            self.assertEqual(f2_by_id["F-003"]["status"], "dismissed")
+
+            pass1_r2 = r2_dir / "pass1"
+            pass1_r2.mkdir()
+            verdicts_r2 = r2_dir / "verdicts.json"
+            verdicts_r2.write_text(
+                json.dumps({"verdicts": [], "prior_updates": {"F-001": "addressed", "F-002": "still_open"}}),
+                encoding="utf-8",
+            )
+            final_r2 = r2_dir / "final.json"
+            proc = _run_cli(
+                "validate-pass2",
+                "--preflight", str(pf2_path),
+                "--pass1-dir", str(pass1_r2),
+                "--verdicts", str(verdicts_r2),
+                "--risk-level", "LOW",
+                "--out", str(final_r2),
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+            sum_r2_txt = r2_dir / "summary.txt"
+            sum_r2_txt.write_text("Round 2 upgrade edit.", encoding="utf-8")
+            pub_r2 = r2_dir / "publish.json"
+            proc = _run_cli(
+                "publish",
+                "--preflight", str(pf2_path),
+                "--final", str(final_r2),
+                "--summary-text", str(sum_r2_txt),
+                "--out", str(pub_r2),
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            pub2_out = json.loads(pub_r2.read_text(encoding="utf-8"))
+            self.assertEqual(pub2_out["summary_comment_id"], "c-sum-legacy")
+            self.assertEqual(pub2_out["inline_comment_ids"], [])
+
+            adapter = FileBackedSCMAdapter(str(repo), {"state_file": str(state_file)})
+            edited_body = {c.id: c.body for c in adapter.list_pr_comments("940")}["c-sum-legacy"]
+            self.assertIn("<details>\n<summary>旧版摘要内遗留问题（1）</summary>", edited_body)
+            self.assertIn("Legacy open P2 note", edited_body)
+            self.assertIn("strip() may alter opaque tokens.", edited_body)
+            self.assertIn("```\nreturn token\n```", edited_body)
+            self.assertNotIn("```suggestion", edited_body)
+            self.assertIn("dismiss <ID>: <reason>", edited_body)
+            r2_tags = {t["id"]: t for t in parse_finding_tags(edited_body)}
+            self.assertEqual(set(r2_tags), {"F-002", "F-003"})
+            self.assertEqual(r2_tags["F-002"]["claim"], "strip() may alter opaque tokens.")
+            self.assertNotIn("claim", r2_tags["F-003"])
+            r2_state_tag = parse_state_tag(edited_body)
+            self.assertIsNotNone(r2_state_tag)
+            assert r2_state_tag is not None
+            self.assertEqual(r2_state_tag.get("dismissed_ids"), ["F-003"])
+            self.assertEqual(_run_cli("cleanup", "--preflight", str(pf2_path)).returncode, 0)
+
+            # --- Round 3 resync (even without original dismiss comment) ---
+            adapter = FileBackedSCMAdapter(str(repo), {"state_file": str(state_file)})
+            pr_r3 = PRInfo(**{**to_dict(pr_r2), "head_sha": head_r3})
+            adapter.set_pr(pr_r3, full_diff=full_diff_r3)
+            adapter.add_range_diff(pr_r2.id, head_r2, head_r3, inc_diff_r3)
+            adapter._pr_comments[pr_r2.id] = [
+                c for c in adapter._pr_comments[pr_r2.id] if c.id != "c-dismiss-f003"
+            ]
+            adapter._save_state()
+
+            r3_dir = tmp_path / "r3"
+            r3_dir.mkdir()
+            pf3_path = r3_dir / "preflight.json"
+            proc = _run_cli("preflight", "--pr", "940", "--repo-root", str(repo), "--out", str(pf3_path))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            pf3 = json.loads(pf3_path.read_text(encoding="utf-8"))
+            self.assertEqual(pf3["prior_state"]["summary_finding_ids"], ["F-002", "F-003"])
+            f3_by_id = {f["id"]: f for f in pf3["prior_state"]["findings"]}
+            self.assertEqual(f3_by_id["F-002"]["status"], "open")
+            self.assertEqual(f3_by_id["F-002"]["fp"], "fp_r1_p2_open")
+            self.assertEqual(f3_by_id["F-002"]["claim"], "strip() may alter opaque tokens.")
+            self.assertEqual(f3_by_id["F-002"]["suggested_fix_code"], "return token")
+            self.assertEqual(f3_by_id["F-003"]["status"], "dismissed")
+            self.assertEqual(f3_by_id["F-003"]["fp"], "fp_r1_p2_dis")
+
+            # Re-emitting dismissed F-003's fingerprint in Round 3 must be rejected already_dismissed.
+            pass1_r3 = r3_dir / "pass1"
+            pass1_r3.mkdir()
+            (pass1_r3 / "slice-01.json").write_text(
+                json.dumps(
+                    {
+                        "slice_id": "slice-01",
+                        "findings": [
+                            {
+                                "temp_id": "S01-01",
+                                "file": "src/app.py",
+                                "start_line": 1,
+                                "end_line": 1,
+                                "severity": "P2",
+                                "category": "style",
+                                "title": "Legacy dismissed P2 note",
+                                "claim": "Old summary-only style note.",
+                                "trigger_scenario": "Always.",
+                                "evidence_symbols": ["process"],
+                                "suggested_fix": "N/A",
+                                "diff_scope": "in_diff",
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            verdicts_r3 = r3_dir / "verdicts.json"
+            verdicts_r3.write_text(
+                json.dumps(
+                    {
+                        "verdicts": [
+                            {
+                                "temp_id": "S01-01",
+                                "verdict": "CONFIRMED",
+                                "severity": "P2",
+                                "fp": "fp_r1_p2_dis",
+                                "rationale": "Testing duplicate dismissal retention.",
+                            }
+                        ],
+                        "prior_updates": {"F-002": "still_open"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            final_r3 = r3_dir / "final.json"
+            proc = _run_cli(
+                "validate-pass2",
+                "--preflight", str(pf3_path),
+                "--pass1-dir", str(pass1_r3),
+                "--verdicts", str(verdicts_r3),
+                "--risk-level", "LOW",
+                "--out", str(final_r3),
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            f3 = json.loads(final_r3.read_text(encoding="utf-8"))
+            self.assertEqual(f3["validated_verdicts"][0]["verdict"], "REJECTED")
+            self.assertEqual(f3["validated_verdicts"][0]["reason_code"], "already_dismissed")
+            self.assertEqual(_run_cli("cleanup", "--preflight", str(pf3_path)).returncode, 0)
+
+    def test_publish_clamps_out_of_hunk_inline_lines_tolerates_self_approve_422_and_skips_redundant_thread_fetch(
+        self,
+    ) -> None:
+        from core.models import InlineComment
+        from core.publish_ops import clamp_inline_comments_to_diff, extract_right_side_hunk_ranges
+
+        # Unit check for clamp_inline_comments_to_diff:
+        sample_diff = (
+            "diff --git a/src/demo.py b/src/demo.py\n"
+            "index 1111111..2222222 100644\n"
+            "--- a/src/demo.py\n"
+            "+++ b/src/demo.py\n"
+            "@@ -10,4 +10,5 @@ def f():\n"
+            " line10\n"
+            " line11\n"
+            "+line12_added\n"
+            " line13\n"
+            " line14\n"
+        )
+        ranges = extract_right_side_hunk_ranges(sample_diff)
+        self.assertEqual(ranges, {"src/demo.py": [(10, 14)]})
+        clamped = clamp_inline_comments_to_diff(
+            [
+                InlineComment(
+                    path="src/demo.py",
+                    start_line=9,
+                    line=12,
+                    body="**[P2]** **Out of hunk start**\n\n```suggestion\nfixed()\n```",
+                ),
+                InlineComment(
+                    path="src/demo.py",
+                    start_line=11,
+                    line=12,
+                    body="**[P2]** **Inside hunk**\n\n```suggestion\nkept()\n```",
+                ),
+                InlineComment(
+                    path="src/unchanged.py",
+                    start_line=1,
+                    line=2,
+                    body="**[P2]** **Unchanged file**",
+                ),
+            ],
+            ranges,
+        )
+        self.assertEqual(len(clamped), 2)
+        self.assertEqual(clamped[0].start_line, 10)
+        self.assertEqual(clamped[0].line, 12)
+        self.assertNotIn("```suggestion", clamped[0].body)
+        self.assertIn("```\nfixed()\n```", clamped[0].body)
+        self.assertEqual(clamped[1].start_line, 11)
+        self.assertEqual(clamped[1].line, 12)
+        self.assertIn("```suggestion\nkept()\n```", clamped[1].body)
+
+        # E2E check: out-of-hunk P2 clamped, self-approve 422 tolerated cleanly, and
+        # Round 2 with 0 new inline comments does not call list_review_threads during publish.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = tmp_path / "repo"
+            state_file = tmp_path / "scm-state.json"
+            base_sha = _init_repo_with_config(
+                repo,
+                state_file,
+                extra_config={
+                    "scm": {
+                        "provider": "test-plugin",
+                        "plugin_module": "tests.test_cli_e2e:SelfApproveFailingSCMAdapter",
+                        "options": {"state_file": str(state_file)},
+                    }
+                },
+            )
+            _git(repo, "checkout", "-b", "feat/self-approve-and-clamp")
+            (repo / "src" / "long.py").write_text(
+                "\n".join(f"line_{i} = {i}" for i in range(1, 21)) + "\n",
+                encoding="utf-8",
+            )
+            _git(repo, "add", "src/long.py")
+            _git(repo, "commit", "-m", "chore: seed long.py")
+            _git(repo, "checkout", "main")
+            _git(repo, "merge", "--ff-only", "feat/self-approve-and-clamp")
+            base_sha = _git(repo, "rev-parse", "HEAD")
+
+            _git(repo, "checkout", "-b", "feat/edit-tail")
+            lines = [f"line_{i} = {i}" for i in range(1, 21)]
+            lines[17] = "line_18 = 180"
+            (repo / "src" / "long.py").write_text("\n".join(lines) + "\n", encoding="utf-8")
+            _git(repo, "add", "src/long.py")
+            _git(repo, "commit", "-m", "feat: update line 18")
+            head_sha = _git(repo, "rev-parse", "HEAD")
+            full_diff = _git(repo, "diff", f"{base_sha}..{head_sha}")
+            _git(repo, "checkout", "main")
+
+            pr = PRInfo(
+                id="PR_950",
+                number=950,
+                title="Self-approve and clamp test",
+                body="",
+                url="https://example.test/pr/950",
+                state="OPEN",
+                is_draft=False,
+                author_login="alice",
+                base_branch="main",
+                head_branch="feat/edit-tail",
+                base_sha=base_sha,
+                head_sha=head_sha,
+            )
+            adapter = SelfApproveFailingSCMAdapter(str(repo), {"state_file": str(state_file)})
+            adapter.set_pr(pr, full_diff=full_diff)
+
+            r1 = tmp_path / "r1"
+            r1.mkdir()
+            pf1_p = r1 / "preflight.json"
+            self.assertEqual(
+                _run_cli("preflight", "--pr", "950", "--repo-root", str(repo), "--out", str(pf1_p)).returncode,
+                0,
+            )
+            p1_dir = r1 / "pass1"
+            p1_dir.mkdir()
+            # Hunk around line 18 starts at line 15; intentionally emit start_line=14 (1 line above hunk).
+            (p1_dir / "slice-01.json").write_text(
+                json.dumps(
+                    {
+                        "slice_id": "slice-01",
+                        "findings": [
+                            {
+                                "temp_id": "S01-01",
+                                "file": "src/long.py",
+                                "start_line": 14,
+                                "end_line": 18,
+                                "severity": "P2",
+                                "category": "logic",
+                                "title": "边界行号越界测试",
+                                "claim": "测试超出 hunk 上边界 1 行的自动裁剪。",
+                                "trigger_scenario": "行号超出 diff hunk。",
+                                "evidence_symbols": ["line_18"],
+                                "suggested_fix": "调整到 hunk 范围内。",
+                                "diff_scope": "in_diff",
+                                "suggested_fix_code": "line_18 = 18",
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            v1_p = r1 / "verdicts.json"
+            v1_p.write_text(
+                json.dumps(
+                    {
+                        "verdicts": [
+                            {
+                                "temp_id": "S01-01",
+                                "verdict": "CONFIRMED",
+                                "severity": "P2",
+                                "rationale": "确认非阻塞 P2。",
+                            }
+                        ],
+                        "prior_updates": {},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            f1_p = r1 / "final.json"
+            self.assertEqual(
+                _run_cli(
+                    "validate-pass2",
+                    "--preflight", str(pf1_p),
+                    "--pass1-dir", str(p1_dir),
+                    "--verdicts", str(v1_p),
+                    "--risk-level", "LOW",
+                    "--out", str(f1_p),
+                ).returncode,
+                0,
+            )
+            sum1_p = r1 / "summary.txt"
+            sum1_p.write_text("更新第 18 行常量值。", encoding="utf-8")
+            pub1_p = r1 / "publish.json"
+            proc = _run_cli(
+                "publish",
+                "--preflight", str(pf1_p),
+                "--final", str(f1_p),
+                "--summary-text", str(sum1_p),
+                "--out", str(pub1_p),
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("auto-approve skipped", proc.stderr)
+            pub1 = json.loads(pub1_p.read_text(encoding="utf-8"))
+            self.assertEqual(pub1["score"], 5)
+            self.assertFalse(pub1["approved"])
+            self.assertTrue(
+                any("approve_pr failed:" in r for r in pub1["auto_approve"]["reasons"])
+            )
+            self.assertEqual(len(pub1["inline_comment_ids"]), 1)
+
+            reloaded = FileBackedSCMAdapter(str(repo), {"state_file": str(state_file)})
+            threads = reloaded.list_review_threads("950")
+            self.assertEqual(len(threads), 1)
+            self.assertEqual(threads[0].start_line, 15)
+            self.assertEqual(threads[0].line, 18)
+            self.assertNotIn("```suggestion", threads[0].comments[0].body)
+            self.assertIn("```\nline_18 = 18\n```", threads[0].comments[0].body)
+            self.assertEqual(_run_cli("cleanup", "--preflight", str(pf1_p)).returncode, 0)
+
+            # Round 2 with 0 new inline comments must NOT invoke list_review_threads during publish.
+            counter_path = state_file.with_suffix(".thread_list_count")
+            r2 = tmp_path / "r2"
+            r2.mkdir()
+            pf2_p = r2 / "preflight.json"
+            self.assertEqual(
+                _run_cli("preflight", "--pr", "950", "--repo-root", str(repo), "--out", str(pf2_p)).returncode,
+                0,
+            )
+            count_after_preflight = int(counter_path.read_text(encoding="utf-8").strip())
+            p1_r2 = r2 / "pass1"
+            p1_r2.mkdir()
+            v2_p = r2 / "verdicts.json"
+            v2_p.write_text(json.dumps({"verdicts": [], "prior_updates": {"F-001": "still_open"}}), encoding="utf-8")
+            f2_p = r2 / "final.json"
+            self.assertEqual(
+                _run_cli(
+                    "validate-pass2",
+                    "--preflight", str(pf2_p),
+                    "--pass1-dir", str(p1_r2),
+                    "--verdicts", str(v2_p),
+                    "--risk-level", "LOW",
+                    "--out", str(f2_p),
+                ).returncode,
+                0,
+            )
+            pub2_p = r2 / "publish.json"
+            proc2 = _run_cli(
+                "publish",
+                "--preflight", str(pf2_p),
+                "--final", str(f2_p),
+                "--summary-text", str(sum1_p),
+                "--out", str(pub2_p),
+            )
+            self.assertEqual(proc2.returncode, 0, proc2.stderr)
+            count_after_publish = int(counter_path.read_text(encoding="utf-8").strip())
+            self.assertEqual(count_after_publish, count_after_preflight)
+            self.assertEqual(_run_cli("cleanup", "--preflight", str(pf2_p)).returncode, 0)
 
     def test_readme_config_example_matches_core_config_defaults(self) -> None:
         import re

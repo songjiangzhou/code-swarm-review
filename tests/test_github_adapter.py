@@ -348,6 +348,7 @@ class TestGitHubAdapter(unittest.TestCase):
                     [
                         {
                             "id": 101,
+                            "html_url": "https://github.com/octo/repo/pull/42#issuecomment-10",
                             "user": {"login": "csr-bot"},
                             "body": "Summary <!-- csr:state round=1 -->",
                             "created_at": "2026-12-24T01:00:00Z",
@@ -385,6 +386,9 @@ class TestGitHubAdapter(unittest.TestCase):
         comments = adapter.list_pr_comments("42")
         self.assertEqual(len(comments), 2)
         self.assertEqual(comments[0].id, "101")
+        self.assertEqual(
+            comments[0].url, "https://github.com/octo/repo/pull/42#issuecomment-10"
+        )
         self.assertEqual(comments[0].author_login, "csr-bot")
         self.assertEqual(
             [(r.content, r.user_login) for r in comments[0].reactions],
@@ -425,6 +429,7 @@ class TestGitHubAdapter(unittest.TestCase):
                                                     "nodes": [
                                                         {
                                                             "id": "PRRC_1",
+                                                            "url": "https://github.com/octo/repo/pull/42#discussion_r100",
                                                             "author": {"login": "csr-bot"},
                                                             "body": "Missing check",
                                                             "createdAt": "2026-12-24T01:00:00Z",
@@ -508,6 +513,10 @@ class TestGitHubAdapter(unittest.TestCase):
         self.assertEqual(t1.start_line, 18)
         self.assertFalse(t1.is_resolved)
         self.assertFalse(t1.is_outdated)
+        self.assertEqual(
+            t1.comments[0].url,
+            "https://github.com/octo/repo/pull/42#discussion_r100",
+        )
         self.assertEqual(
             [(r.content, r.user_login) for r in t1.comments[0].reactions],
             [("+1", "alice"), ("-1", "dave")],
@@ -628,6 +637,7 @@ class TestGitHubAdapter(unittest.TestCase):
                                     "nodes": [
                                         {
                                             "id": "PRRC_2",
+                                            "url": "https://github.com/octo/repo/pull/42#discussion_r2",
                                             "author": {"login": "alice"},
                                             "body": "dismiss F-001: intentional",
                                             "createdAt": "2026-12-24T02:00:00Z",
@@ -640,7 +650,20 @@ class TestGitHubAdapter(unittest.TestCase):
                                                     {"content": "HEART", "user": {"login": "u3"}}
                                                 ],
                                             },
-                                        }
+                                        },
+                                        {
+                                            "id": "PRRC_3",
+                                            "author": {"login": "bob"},
+                                            "body": "follow-up without url",
+                                            "createdAt": "2026-12-24T02:30:00Z",
+                                            "reactions": {
+                                                "pageInfo": {
+                                                    "hasNextPage": False,
+                                                    "endCursor": None,
+                                                },
+                                                "nodes": [],
+                                            },
+                                        },
                                     ],
                                 }
                             }
@@ -653,7 +676,12 @@ class TestGitHubAdapter(unittest.TestCase):
         threads = adapter.list_review_threads("42")
         self.assertEqual(len(runner.calls), 4)
         self.assertEqual(len(threads), 1)
-        self.assertEqual([c.id for c in threads[0].comments], ["PRRC_1", "PRRC_2"])
+        self.assertEqual([c.id for c in threads[0].comments], ["PRRC_1", "PRRC_2", "PRRC_3"])
+        self.assertEqual(
+            threads[0].comments[1].url,
+            "https://github.com/octo/repo/pull/42#discussion_r2",
+        )
+        self.assertIsNone(threads[0].comments[2].url)
         self.assertEqual(
             [(r.content, r.user_login) for r in threads[0].comments[0].reactions],
             [("+1", "u1"), ("-1", "u2")],

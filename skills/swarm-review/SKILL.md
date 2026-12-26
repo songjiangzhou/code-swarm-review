@@ -130,9 +130,15 @@ PYTHONPATH="$CSR_HOME" python3 -m core.cli validate-pass2 \
    - Deduplicates against open (`duplicate`) and dismissed (`already_dismissed`) fingerprints
    - Computes the deterministic `1–5` confidence score (honoring `config.strictness`) and `auto_approve` decision
 
-2. Write `<run_dir>/summary.txt` (concise prose summary of what the PR changes). Optionally write `<run_dir>/diagram.mmd` (Mermaid diagram for non-trivial flows only; omit for small diffs).
+2. Write `<run_dir>/summary.txt` in concise **Simplified Chinese (简体中文)** Greptile style (keep code identifiers, file paths, and CLI flags verbatim):
+   - 1-sentence high-level overview of what the PR changes
+   - 2–5 short behavior bullets (`<= 25` Chinese chars each)
+   - Optional 1-sentence verification/test note
+   - Do **not** include round-by-round changelogs, finding-ID (`F-xxx`) recaps, or CI tables.
 
-3. Render Greptile-style output (`<!-- csr:state ... -->`, inline comments for newly confirmed **blocking** `in_diff` findings — `P0`/`P1` at default `strictness=2`, plus `P2` at `strictness=1` — folding advisory `P2` findings into `#### Advisory Notes`, and separate `<!-- csr:outside-diff version=1 -->` comment with `dismiss <ID>: <reason>` hint), publish via `SCMAdapter`, and run the live-SHA `approve_pr` gate:
+   Optionally write `<run_dir>/diagram.mmd` for non-trivial flows only (omit for small diffs): keep to `<= 8` nodes with concise Chinese labels and start with `%%{init: {'theme': 'neutral', 'htmlLabels': false}}%%`.
+
+3. Render Greptile-style Chinese output (`<!-- csr:state ... -->`, concise inline comments for open `in_diff` findings — `P0`/`P1` plus blocking `P2` at `strictness=1` or non-blocking `P2` at default `strictness=2`, `P0`/`P1` only at `strictness=3`, or `### 行内问题` folded fallback when `supports_inline_comments` is `false` — compact `### 问题清单` summary lines with clickable `[▶](url)` jump links falling back to location + ID when `comment_url` is absent, and a separate `<!-- csr:outside-diff version=1 -->` comment with `dismiss <ID>: <reason>` hint), publish via `SCMAdapter`, and run the live-SHA `approve_pr` gate:
 
 ```bash
 PYTHONPATH="$CSR_HOME" python3 -m core.cli publish \
@@ -175,7 +181,7 @@ Run `python3 -m core.cli <subcommand> --help` for full flag details.
   - `P2`: Dismissible by author or reviewer via `👎`, `dismiss <ID>: <reason>`, or silent thread resolve (plain replies such as `"Fixed in <sha>"` do not dismiss).
   - `P1`: Dismissible only via explicit `dismiss <ID>: <reason>` or `👎` paired with a non-empty rejection reply from the same actor. Plain replies (e.g., `"Fixed in <sha>"`, `"Will fix"`) and silent thread resolves keep `P1` open for Pass 2 verification.
   - `P0`: PR author **cannot** self-dismiss `P0`. Author reply / `👎` / `dismiss` sets `author_disputed_p0` (kept visible, blocks `auto_approve`). Clears only when code fix is verified `addressed` or a **non-author reviewer** explicitly dismisses it.
-- **Strictness & Deterministic Score (`core/scoring.py`)**: `config.strictness` (default `2`) controls `P2` handling — `1` blocks and posts inline on `in_diff` `P2` (`4/5`), `2` folds all `P2` into non-blocking `#### Advisory Notes`, and `3` suppresses `P2` (`below_strictness_threshold`). `validate-pass2` computes the deterministic `1–5` score (`P0`/`P1`, including `outside_diff`, always block `5/5`; see `docs/wiki/convergence-scoring-and-rendering.md` for the full score matrix).
+- **Strictness & Deterministic Score (`core/scoring.py`)**: `config.strictness` (default `2`) controls `P2` handling — `1` blocks and posts inline on `in_diff` `P2` (`4/5`), `2` posts concise **non-blocking** inline `P2` comments (score stays `5/5` if no blocking issues remain) with `[▶](url)` links in `### 问题清单` (or folds into `### 行内问题` when `supports_inline_comments` is `false`), and `3` suppresses `P2` (`below_strictness_threshold`). `validate-pass2` computes the deterministic `1–5` score (`P0`/`P1`, including `outside_diff`, always block `5/5`; see `docs/wiki/convergence-scoring-and-rendering.md` for the full score matrix).
 - **Auto-Approve Gate (`core/scoring.py` inside `publish`)**: Only triggers `approve_pr` when `score == 5` and live PR checks pass (`auto_approve.enabled`, `supports_approve`, `OPEN` & non-draft, unchanged `head_sha`/`base_branch`, zero `author_disputed_p0`, `risk_level <= max_risk`, and no changed/renamed path in `exclude_paths`).
 
 ## Hard Prohibitions

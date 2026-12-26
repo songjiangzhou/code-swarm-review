@@ -13,7 +13,7 @@
 - **`L1` 底层边界与基础设施**：`git_ops.py`、`io_ops.py`、`config.py`（loader + re-export L0 Schema）、`worktree.py`、`memory_store.py`。`git` 子进程调用唯一收口于 `git_ops.py`，原子文件/JSON IO 收口于 `io_ops.py`，`shutil.rmtree` 收口于 `worktree.py`。
 - **`L2` 纯核心引擎**：`slicer.py` → `state.py` → `scoring.py` → `renderer.py`；`memory.py` → `slicer.py`（仅允许依赖 L0 + L2 单向子层；100% 离线确定性，严禁依赖 L1/L3/L4、`subprocess`/磁盘 IO/`datetime.now`）。
 - **`L3` 外部平台适配层**：`scm/__init__.py`、`scm/github.py`、`scm/intranet_template.py`（仅允许依赖 L0 + L1；`gh` CLI 与其子进程严格隔离于 `scm/github.py`，禁止反向依赖 L2/L4）。
-- **`L4` 编排入口**：`cli.py`（允许依赖 L0–L3；统一经 L1 边界调用，禁止裸 `git` `subprocess` 与跨模块私有导入）。
+- **`L4` 编排入口**：`cli.py`、`publish_ops.py`（允许依赖 L0–L3；统一经 L1 边界调用，禁止裸 `git` `subprocess` 与跨模块私有导入）。
 
 ## 核心工程原则与风险分级验证
 

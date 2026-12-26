@@ -1085,6 +1085,40 @@ class TestStateSyncAndTieredDismissal(unittest.TestCase):
         )
         self.assertEqual(by_id["F-004"].status, "open")
 
+    def test_sync_review_state_hydrates_comment_url_from_thread(self) -> None:
+        pr = _make_pr()
+        thread = ReviewThread(
+            id="PRRT_77",
+            path="src/auth.py",
+            line=15,
+            comments=[
+                PRComment(
+                    id="PRRC_77",
+                    author_login="csr-bot",
+                    body=encode_finding_tag(
+                        "F-001", "fp1", "P1", "correctness", "in_diff", 1
+                    ),
+                    url="https://github.com/org/repo/pull/42#discussion_r77",
+                )
+            ],
+        )
+        summary_comment = PRComment(
+            id="c-summary",
+            author_login="csr-bot",
+            body=(
+                f"{encode_state_tag(1, pr.head_sha, 3, ['F-001', 'F-002'])}\n"
+                f"{encode_finding_tag('F-002', 'fp2', 'P2', 'validation', 'in_diff', 1, file_path='src/app.py', start_line=22)}"
+            ),
+            url="https://github.com/org/repo/pull/42#issuecomment-99",
+        )
+        synced = sync_review_state(pr, [summary_comment], [thread])
+        by_id = {f.id: f for f in synced.findings}
+        self.assertEqual(
+            by_id["F-001"].comment_url,
+            "https://github.com/org/repo/pull/42#discussion_r77",
+        )
+        self.assertIsNone(by_id["F-002"].comment_url)
+
 
 class TestDedupAndPass2(unittest.TestCase):
     def test_dedup_pass1_merges_within_5_lines_keeping_higher_severity(self) -> None:
@@ -1419,7 +1453,7 @@ class TestScoringAndAutoApprove(unittest.TestCase):
             )
 
     def test_sync_review_state_preserves_clean_title_for_single_summary_advisory_p2(self) -> None:
-        from core.renderer import render_summary_markdown
+        from core.renderer import render_inline_comments, render_summary_markdown
 
         pr = _make_pr()
         p2 = TrackedFinding(
@@ -1440,6 +1474,63 @@ class TestScoringAndAutoApprove(unittest.TestCase):
         )
         score = compute_score([p2], strictness=2)
         self.assertEqual(score.score, 5)
+
+        # Inline-capable SCM at strictness=2: in_diff P2 posts inline with detail= tag,
+        # while summary stays compact without duplicating detail=.
+        caps_inline = SCMCapabilities(supports_inline_comments=True)
+        inline_comments = render_inline_comments(
+            [p2], round_num=1, capabilities=caps_inline, commit_sha=pr.head_sha, strictness=2
+        )
+        self.assertEqual(len(inline_comments), 1)
+        self.assertIn("detail=", inline_comments[0].body)
+        summary_inline = render_summary_markdown(
+            pr_info=pr,
+            round_num=1,
+            score_result=score,
+            open_findings=[p2],
+            resolved_count=0,
+            total_count=1,
+            pr_summary_text="Round 1 summary.",
+            checked_slices=["slice-01: src/app.py"],
+            mermaid_diagram=None,
+            capabilities=caps_inline,
+            strictness=2,
+        )
+        self.assertNotIn("detail=", summary_inline)
+        self.assertEqual(parse_finding_tags(summary_inline), [])
+        synced_inline = sync_review_state(
+            pr,
+            [PRComment(id="c-sum", author_login="csr-bot", body=summary_inline)],
+            [
+                ReviewThread(
+                    id="t-1",
+                    path=inline_comments[0].path,
+                    line=inline_comments[0].line,
+                    start_line=inline_comments[0].start_line,
+                    comments=[
+                        PRComment(
+                            id="tc-1",
+                            author_login="csr-bot",
+                            body=inline_comments[0].body,
+                            url="https://example.com/org/repo/pull/42#discussion_r99",
+                        )
+                    ],
+                )
+            ],
+        )
+        self.assertEqual(len(synced_inline.findings), 1)
+        self.assertEqual(synced_inline.findings[0].title, "Check edge input")
+        self.assertEqual(synced_inline.findings[0].claim, "Negative value is not rejected.")
+        self.assertEqual(synced_inline.findings[0].suggested_fix, "Clamp to zero.")
+        self.assertEqual(synced_inline.findings[0].suggested_fix_code, "value = max(0, value)")
+        self.assertEqual(
+            synced_inline.findings[0].comment_url,
+            "https://example.com/org/repo/pull/42#discussion_r99",
+        )
+
+        # Degraded SCM (supports_inline_comments=False) at strictness=2 and score==5:
+        # in_diff P2 folds into ### Inline Findings with detail= preserved across rounds.
+        caps_folded = SCMCapabilities(supports_inline_comments=False, supports_suggestions=False)
         summary_md = render_summary_markdown(
             pr_info=pr,
             round_num=1,
@@ -1450,9 +1541,10 @@ class TestScoringAndAutoApprove(unittest.TestCase):
             pr_summary_text="Round 1 summary.",
             checked_slices=["slice-01: src/app.py"],
             mermaid_diagram=None,
-            capabilities=SCMCapabilities(supports_inline_comments=True),
+            capabilities=caps_folded,
             strictness=2,
         )
+        self.assertIn("### 行内问题", summary_md)
         self.assertIn("Negative value is not rejected.", summary_md)
         self.assertIn("Clamp to zero.", summary_md)
         self.assertIn("value = max(0, value)", summary_md)
@@ -1491,14 +1583,16 @@ class TestScoringAndAutoApprove(unittest.TestCase):
             pr_summary_text="Round 2 summary.",
             checked_slices=["slice-01: src/app.py"],
             mermaid_diagram=None,
-            capabilities=SCMCapabilities(supports_inline_comments=True),
+            capabilities=caps_folded,
             all_findings=findings_r2,
             strictness=2,
         )
+        self.assertIn("### 行内问题", summary_r2)
         self.assertIn("Check edge input", summary_r2)
         self.assertIn("Negative value is not rejected.", summary_r2)
         self.assertIn("Clamp to zero.", summary_r2)
         self.assertIn("value = max(0, value)", summary_r2)
+        self.assertIn("detail=", summary_r2)
 
         # Round 3: once addressed, closed tag omits detail payload
         findings_r3, _ = apply_pass2_verdicts(
@@ -1523,10 +1617,11 @@ class TestScoringAndAutoApprove(unittest.TestCase):
             pr_summary_text="Round 3 summary.",
             checked_slices=["slice-01: src/app.py"],
             mermaid_diagram=None,
-            capabilities=SCMCapabilities(supports_inline_comments=True),
+            capabilities=caps_folded,
             all_findings=findings_r3,
             strictness=2,
         )
+        self.assertNotIn("### Inline Findings", summary_r3)
         self.assertNotIn("detail=", summary_r3)
         self.assertEqual([t["id"] for t in parse_finding_tags(summary_r3)], ["F-001"])
 
@@ -2237,7 +2332,7 @@ class TestMultiRoundConvergenceE2E(unittest.TestCase):
             has_existing_comment=True,
         )
         assert outside_r4 is not None
-        self.assertIn("All previously flagged outside-diff findings have been resolved or dismissed.", outside_r4)
+        self.assertIn("此前标记的 Diff 外问题均已解决或忽略。", outside_r4)
         self.assertEqual({t["id"] for t in parse_finding_tags(outside_r4)}, {"F-003", "F-004"})
 
         score_r4 = compute_score(state_r4.findings)
@@ -2248,6 +2343,144 @@ class TestMultiRoundConvergenceE2E(unittest.TestCase):
                 score_r4, pr_r4, pr_r4.head_sha, [tricky_path], "LOW", cfg_aa, caps, state_r4.findings
             ).should_approve
         )
+
+    def test_sync_tracks_legacy_summary_finding_ids_and_normalizes_whitespace_url(self) -> None:
+        from core.renderer import render_summary_markdown
+
+        # Backwards compatibility: old serialized ReviewState dicts without summary_finding_ids default to [].
+        legacy_dict = {
+            "round": 1,
+            "last_reviewed_commit": "sha1",
+            "summary_comment_id": "c-1",
+            "outside_diff_comment_id": None,
+            "findings": [],
+        }
+        self.assertEqual(ReviewState.from_dict(legacy_dict).summary_finding_ids, [])
+
+        pr = _make_pr(author_login="alice", head_sha="sha_r1")
+        tag_f1 = encode_finding_tag("F-001", "fp_thr_1", "P1", "logic", "in_diff", 1, file_path="src/a.py", start_line=10, end_line=10)
+        tag_f2 = encode_finding_tag(
+            "F-002",
+            "fp_sum_open",
+            "P2",
+            "perf",
+            "in_diff",
+            1,
+            file_path="src/b.py",
+            start_line=20,
+            end_line=22,
+            title="Legacy summary open P2",
+            claim="Loop executes redundant query.",
+            suggested_fix="Batch lookup.",
+            suggested_fix_code="batch_lookup(ids)",
+        )
+        tag_f3 = encode_finding_tag("F-003", "fp_sum_out", "P2", "docs", "outside_diff", 1, file_path="src/c.py", start_line=5, end_line=5)
+        tag_f10 = encode_finding_tag(
+            "F-010",
+            "fp_sum_dis",
+            "P2",
+            "style",
+            "in_diff",
+            1,
+            file_path="src/d.py",
+            start_line=30,
+            end_line=30,
+            title="Legacy summary dismissed P2",
+            claim="Redundant cast.",
+        )
+        tag_f4 = encode_finding_tag("F-004", "fp_ws_url", "P2", "style", "in_diff", 1, file_path="src/e.py", start_line=7, end_line=7)
+
+        summary_comment = PRComment(
+            id="c-summary",
+            author_login="csr-bot",
+            body="\n".join(
+                [
+                    "Summary body",
+                    encode_state_tag(1, "sha_r1", 3, ["F-001", "F-002", "F-003", "F-004", "F-010"]),
+                    tag_f1,
+                    tag_f10,
+                    tag_f3,
+                    tag_f2,
+                ]
+            ),
+            created_at="2026-12-26T00:00:00Z",
+        )
+        t1 = ReviewThread(
+            id="t-1",
+            path="src/a.py",
+            line=10,
+            comments=[
+                PRComment(
+                    id="tc-1",
+                    author_login="csr-bot",
+                    body=tag_f1,
+                    url="  https://example.com/org/repo/pull/42#discussion_r1  ",
+                )
+            ],
+        )
+        t4 = ReviewThread(
+            id="t-4",
+            path="src/e.py",
+            line=7,
+            comments=[
+                PRComment(
+                    id="tc-4",
+                    author_login="csr-bot",
+                    body=tag_f4,
+                    url="   ",
+                )
+            ],
+        )
+        dismiss_f10 = PRComment(
+            id="c-dismiss",
+            author_login="alice",
+            body="dismiss F-010: kept for mypy",
+            created_at="2026-12-26T00:05:00Z",
+        )
+
+        state = sync_review_state(pr, [summary_comment, dismiss_f10], [t1, t4])
+        # Sorted in finding-ID order; excludes inline-thread F-001 and outside_diff F-003.
+        self.assertEqual(state.summary_finding_ids, ["F-002", "F-010"])
+        self.assertEqual(ReviewState.from_dict(state.to_dict()).summary_finding_ids, ["F-002", "F-010"])
+        by_id = {f.id: f for f in state.findings}
+        self.assertEqual(by_id["F-001"].comment_url, "https://example.com/org/repo/pull/42#discussion_r1")
+        self.assertIsNone(by_id["F-004"].comment_url)
+        self.assertEqual(by_id["F-002"].status, "open")
+        self.assertEqual(by_id["F-010"].status, "dismissed")
+
+        # Round 2 upgrade edit keeps F-002 prose/details and F-010 dismissed tag for Round 3 resync.
+        pr_r2 = _make_pr(author_login="alice", head_sha="sha_r2")
+        updated_r2, _ = apply_pass2_verdicts(
+            [], [], {"F-002": "still_open"}, state, incremental=True
+        )
+        sum_r2 = render_summary_markdown(
+            pr_info=pr_r2,
+            round_num=2,
+            score_result=compute_score(updated_r2),
+            open_findings=updated_r2,
+            resolved_count=1,
+            total_count=len(updated_r2),
+            pr_summary_text="Round 2 upgrade.",
+            checked_slices=[],
+            mermaid_diagram=None,
+            capabilities=SCMCapabilities(supports_inline_comments=True),
+            round_history=state.round_history,
+            all_findings=updated_r2,
+            preserve_summary_finding_ids=state.summary_finding_ids,
+        )
+        state_r3 = sync_review_state(
+            _make_pr(author_login="alice", head_sha="sha_r3"),
+            [PRComment(id="c-summary", author_login="csr-bot", body=sum_r2, created_at="2026-12-26T01:00:00Z")],
+            [t1, t4],
+        )
+        self.assertEqual(state_r3.summary_finding_ids, ["F-002", "F-010"])
+        r3_by_id = {f.id: f for f in state_r3.findings}
+        self.assertEqual(r3_by_id["F-002"].status, "open")
+        self.assertEqual(r3_by_id["F-002"].title, "Legacy summary open P2")
+        self.assertEqual(r3_by_id["F-002"].claim, "Loop executes redundant query.")
+        self.assertEqual(r3_by_id["F-002"].suggested_fix_code, "batch_lookup(ids)")
+        self.assertEqual(r3_by_id["F-010"].status, "dismissed")
+        self.assertEqual(r3_by_id["F-010"].fp, "fp_sum_dis")
 
 
 if __name__ == "__main__":
