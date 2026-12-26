@@ -324,13 +324,15 @@ class TestGitHubAdapter(unittest.TestCase):
     def test_get_pr_diff_rejects_diverged_and_behind_compare_status(self) -> None:
         for bad_status in ("diverged", "behind"):
             with self.subTest(status=bad_status):
-                def handler(args: list[str], stdin_text: str | None) -> str:
+                def handler(
+                    args: list[str], stdin_text: str | None, *, _status: str = bad_status
+                ) -> str:
                     if args == [
                         "gh",
                         "api",
                         f"repos/octo/repo/compare/{OLD_HEAD_SHA}...{HEAD_SHA}",
                     ]:
-                        return json.dumps({"status": bad_status})
+                        return json.dumps({"status": _status})
                     raise AssertionError(f"Unexpected fallback command: {args}")
 
                 adapter, runner = self._make_adapter(handler, options={"repo": "octo/repo"})
@@ -950,17 +952,14 @@ class TestGitHubAdapter(unittest.TestCase):
             lambda args, stdin: "", options={"repo": "octo/repo"}
         )
         for bad_pr in ["", "-1", "--help", "0", "42/../1", "abc", "42 "]:
-            with self.subTest(bad_pr=bad_pr):
-                with self.assertRaises(ValueError):
-                    adapter.get_pr(bad_pr)
+            with self.subTest(bad_pr=bad_pr), self.assertRaises(ValueError):
+                adapter.get_pr(bad_pr)
         for bad_sha in ["", "-p", "--stat", "abc", "g" * 40, f"{BASE_SHA}..{HEAD_SHA}"]:
-            with self.subTest(bad_sha=bad_sha):
-                with self.assertRaises(ValueError):
-                    adapter.approve_pr("42", bad_sha, "ok")
+            with self.subTest(bad_sha=bad_sha), self.assertRaises(ValueError):
+                adapter.approve_pr("42", bad_sha, "ok")
         for bad_repo in ["", "-bad/repo", "owner/-repo", "owner/../repo", "noslash"]:
-            with self.subTest(bad_repo=bad_repo):
-                with self.assertRaises(ValueError):
-                    GitHubAdapter(repo_root=".", options={"repo": bad_repo}, runner=runner)
+            with self.subTest(bad_repo=bad_repo), self.assertRaises(ValueError):
+                GitHubAdapter(repo_root=".", options={"repo": bad_repo}, runner=runner)
         with self.assertRaises(ValueError):
             adapter.post_pr_comment("42", "hi", existing_comment_id="../999")
         with self.assertRaises(ValueError):
@@ -1060,6 +1059,7 @@ class TestGitHubAdapter(unittest.TestCase):
 
     def test_review_threads_query_stays_within_github_graphql_node_limit(self) -> None:
         import re
+
         from core.scm.github import _REVIEW_THREADS_QUERY
 
         threads_match = re.search(r"reviewThreads\(\s*first:\s*(\d+)", _REVIEW_THREADS_QUERY)
@@ -1232,11 +1232,10 @@ class TestGitHubAdapter(unittest.TestCase):
 
         # 5. Branch names with git-illegal/search-breaking chars rejected
         for bad_branch in ["main:foo", 'main"bar', "main\x7f", "a//b", "/main", "main/", "main@{0}"]:
-            with self.subTest(bad_branch=bad_branch):
-                with self.assertRaises(ValueError):
-                    bad_comment_adapter.list_merged_prs(
-                        bad_branch, "2026-12-24T00:00:00Z", "2026-12-24T23:59:59Z"
-                    )
+            with self.subTest(bad_branch=bad_branch), self.assertRaises(ValueError):
+                bad_comment_adapter.list_merged_prs(
+                    bad_branch, "2026-12-24T00:00:00Z", "2026-12-24T23:59:59Z"
+                )
 
     def test_e2e_pr_url_edge_cases_query_fragment_tabs_enterprise_and_fork_mismatch(
         self,
@@ -1281,9 +1280,8 @@ class TestGitHubAdapter(unittest.TestCase):
             "https://github.com/fork-owner/repo/pull/42/files?w=1",
             "https://git.enterprise.internal/other/repo/pull/42#discussion_r1",
         ]:
-            with self.subTest(wrong_repo_url=wrong_repo_url):
-                with self.assertRaises(SCMError):
-                    adapter.get_pr(wrong_repo_url)
+            with self.subTest(wrong_repo_url=wrong_repo_url), self.assertRaises(SCMError):
+                adapter.get_pr(wrong_repo_url)
 
         # Malicious or unsupported URL paths/control chars raise ValueError
         for bad_url in [
@@ -1293,9 +1291,8 @@ class TestGitHubAdapter(unittest.TestCase):
             "https://github.com/octo/repo/pull/42?w=1\n",
             "https://github.com/octo/repo/pull/42#frag with space",
         ]:
-            with self.subTest(bad_url=bad_url):
-                with self.assertRaises(ValueError):
-                    adapter.get_pr(bad_url)
+            with self.subTest(bad_url=bad_url), self.assertRaises(ValueError):
+                adapter.get_pr(bad_url)
 
     def test_e2e_list_merged_prs_bisects_when_hitting_200_cap_and_handles_tz_boundaries(
         self,

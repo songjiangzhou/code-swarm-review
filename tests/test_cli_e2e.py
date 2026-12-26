@@ -137,9 +137,14 @@ class FileBackedSCMAdapter(InMemorySCMAdapter):
             raise
 
 
+def _clean_git_env() -> dict[str, str]:
+    return {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+
+
 def _git(repo: Path, *args: str) -> str:
     proc = subprocess.run(
         ["git", "-C", str(repo), *args],
+        env=_clean_git_env(),
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -149,7 +154,7 @@ def _git(repo: Path, *args: str) -> str:
 
 
 def _run_cli(*args: str, cwd: str = REPO_PROJECT_ROOT) -> subprocess.CompletedProcess[str]:
-    env = dict(os.environ)
+    env = _clean_git_env()
     existing_pp = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = (
         f"{REPO_PROJECT_ROOT}{os.pathsep}{existing_pp}"
@@ -2041,6 +2046,7 @@ class TestCLIEndToEnd(unittest.TestCase):
     def test_provider_override_blocks_tampered_options_and_persists_into_publish(self) -> None:
         import io
         from contextlib import redirect_stderr, redirect_stdout
+
         from core.cli import main as cli_main
         from core.scm import _PROVIDER_REGISTRY, register_provider
 
@@ -3393,6 +3399,7 @@ class TestCLIEndToEnd(unittest.TestCase):
     def test_e2e_daily_sync_fetch_and_memory_update_tz_provider_zero_prs_squash_and_rerun(self) -> None:
         import io
         from contextlib import redirect_stderr, redirect_stdout
+
         from core.cli import main as cli_main
         from core.scm import _PROVIDER_REGISTRY, register_provider
 
@@ -3597,6 +3604,7 @@ class TestCLIEndToEnd(unittest.TestCase):
     def test_docs_skills_and_prompts_cli_contract_matches_build_parser(self) -> None:
         import argparse
         import re
+
         from core.cli import build_parser
 
         parser = build_parser()
@@ -3903,6 +3911,155 @@ class TestCLIEndToEnd(unittest.TestCase):
             by_id = {f["finding_id"]: f for f in harvest["findings"]}
             self.assertEqual(by_id["F-001"]["reviewed_commit"], "r1_utc_newer")
             self.assertEqual(by_id["F-002"]["reviewed_commit"], "r2_utc_newer")
+
+    def test_readme_config_example_matches_core_config_defaults(self) -> None:
+        import re
+
+        from core.config import CSRConfig, load_config
+
+        root = Path(REPO_PROJECT_ROOT)
+        readme_text = (root / "README.md").read_text(encoding="utf-8")
+        json_blocks = re.findall(r"```json\s*\n(.*?)```", readme_text, re.DOTALL)
+        config_blocks = []
+        for block in json_blocks:
+            try:
+                parsed = json.loads(block)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(parsed, dict) and {"scm", "auto_approve", "memory"} <= set(parsed):
+                config_blocks.append((block, parsed))
+
+        self.assertEqual(
+            len(config_blocks),
+            1,
+            "Expected exactly one .csr/config.json example block in README.md",
+        )
+        raw_block, parsed_example = config_blocks[0]
+
+        default_dict = to_dict(CSRConfig())
+        self.assertEqual(set(parsed_example.keys()), set(default_dict.keys()))
+        for key, default_val in default_dict.items():
+            example_val = parsed_example[key]
+            self.assertIs(
+                type(example_val),
+                type(default_val),
+                f"README.md config field {key!r} type mismatch: {type(example_val)} != {type(default_val)}",
+            )
+            if isinstance(default_val, dict):
+                self.assertEqual(
+                    set(example_val.keys()),
+                    set(default_val.keys()),
+                    f"README.md nested config keys mismatch for {key!r}",
+                )
+                for sub_key, sub_default in default_val.items():
+                    self.assertIs(
+                        type(example_val[sub_key]),
+                        type(sub_default),
+                        f"README.md config field '{key}.{sub_key}' type mismatch",
+                    )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / ".csr").mkdir(parents=True, exist_ok=True)
+            (repo / ".csr" / "config.json").write_text(raw_block, encoding="utf-8")
+            loaded = load_config(str(repo), base_sha=None)
+            self.assertEqual(to_dict(loaded), default_dict)
+
+    def test_prompt_json_examples_deserialize_through_core_parsers(self) -> None:
+        import re
+
+        from core.config import MemoryConfig
+        from core.memory import render_daily_digest, update_noise_memory
+        from core.models import (
+            FeedbackRecord,
+            NoiseMemory,
+            Pass1Finding,
+            Pass2Verdict,
+            ReviewState,
+            TrackedFinding,
+        )
+        from core.scoring import compute_score
+        from core.state import apply_pass2_verdicts, dedup_pass1_findings
+
+        root = Path(REPO_PROJECT_ROOT)
+
+        def _extract_single_json_example(rel_path: str) -> dict[str, Any]:
+            text = (root / rel_path).read_text(encoding="utf-8")
+            blocks = re.findall(r"```json\s*\n(.*?)```", text, re.DOTALL)
+            self.assertEqual(len(blocks), 1, f"Expected 1 JSON example block in {rel_path}")
+            data = json.loads(blocks[0])
+            self.assertIsInstance(data, dict)
+            return data
+
+        # 1. Pass 1 slice reviewer prompt JSON example.
+        pass1_raw = _extract_single_json_example("skills/swarm-review/prompts/pass1-slice-reviewer.md")
+        self.assertIn("slice_id", pass1_raw)
+        self.assertIsInstance(pass1_raw.get("findings"), list)
+        self.assertGreaterEqual(len(pass1_raw["findings"]), 1)
+        pass1_findings = [
+            Pass1Finding.from_dict({**item, "slice_id": item.get("slice_id", pass1_raw["slice_id"])})
+            for item in pass1_raw["findings"]
+        ]
+        self.assertEqual(len(dedup_pass1_findings(pass1_findings)), len(pass1_findings))
+
+        # 2. Pass 2 adversarial verifier prompt JSON example.
+        pass2_raw = _extract_single_json_example("skills/swarm-review/prompts/pass2-adversarial.md")
+        self.assertIsInstance(pass2_raw.get("verdicts"), list)
+        self.assertIsInstance(pass2_raw.get("prior_updates"), dict)
+        verdicts = [Pass2Verdict.from_dict(item) for item in pass2_raw["verdicts"]]
+        prior_updates = {str(k): str(v) for k, v in pass2_raw["prior_updates"].items()}
+        self.assertGreaterEqual(len(verdicts), 1)
+
+        # Feed deserialized Pass 1 + Pass 2 examples through real state/scoring pipeline.
+        prior_state = ReviewState(
+            round=1,
+            last_reviewed_commit="prev0001",
+            summary_comment_id="sum-1",
+            outside_diff_comment_id=None,
+            findings=[
+                TrackedFinding(
+                    id="F-001",
+                    fp="111122223333",
+                    file="src/auth/middleware.py",
+                    start_line=10,
+                    end_line=12,
+                    severity="P1",
+                    category="null-safety",
+                    title="Prior open finding",
+                    claim="Prior claim",
+                    diff_scope="in_diff",
+                    status="open",
+                    round_introduced=1,
+                )
+            ],
+        )
+        updated_findings, validated_verdicts = apply_pass2_verdicts(
+            pass1_findings=pass1_findings,
+            verdicts=verdicts,
+            prior_updates=prior_updates,
+            prior_state=prior_state,
+            incremental=False,
+            strictness=2,
+        )
+        self.assertEqual(len(validated_verdicts), len(verdicts))
+        score_res = compute_score(updated_findings, strictness=2)
+        self.assertIn(score_res.score, (1, 2, 3, 4, 5))
+
+        # 3. Skill 2 classify-feedback prompt JSON example.
+        classified_raw = _extract_single_json_example(
+            "skills/review-feedback-sync/prompts/classify-feedback.md"
+        )
+        self.assertIsInstance(classified_raw.get("pr_count"), int)
+        self.assertIsInstance(classified_raw.get("records"), list)
+        records = [FeedbackRecord.from_dict(item) for item in classified_raw["records"]]
+        self.assertGreaterEqual(len(records), 1)
+        updated_mem, promoted = update_noise_memory(NoiseMemory(), records, MemoryConfig())
+        self.assertEqual(len(updated_mem.processed_findings), len(records))
+        report_md, commit_msg = render_daily_digest(
+            "2026-12-24", "main", classified_raw["pr_count"], records, promoted
+        )
+        self.assertIn("Daily Review Feedback Digest", report_md)
+        self.assertIn("chore(csr):", commit_msg)
 
 
 if __name__ == "__main__":

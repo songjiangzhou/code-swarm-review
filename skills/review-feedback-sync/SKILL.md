@@ -91,10 +91,7 @@ Outputs updated locally:
 | 2. Classify | `prompts/classify-feedback.md` | `<classified.json>` (`FeedbackRecord` list or `{"pr_count", "records"}`) |
 | 3. Update | `python3 -m core.cli memory-update --classified <path> --target-branch <b> --date <d> --repo-root <root>` | `.csr/noise-memory.json`, `.csr/rules.md`, `.csr/reports/<d>-<safe_b>.md`, `.csr/reports/<d>-<safe_b>.commit-msg.txt` |
 
-Default promotion thresholds from `.csr/config.json` (applied inside `memory-update`):
-- Suppress non-`P0` pattern when `dismissed + thumbs_down >= 3` (`memory.dismiss_threshold`) OR (`ignored >= 5` (`memory.ignore_threshold`) and `adopted == 0`).
-- Auto-re-enable suppressed non-`P0` pattern when `adopted > dismissed + thumbs_down`.
-- `P0` patterns stay `"active"` permanently regardless of counts.
+Promotion/re-enable thresholds (`memory.dismiss_threshold`, `memory.ignore_threshold`) and the permanent `P0` never-suppress guard are enforced deterministically inside `memory-update` (`core/memory.py`; see `docs/wiki/feedback-memory-and-rules.md`).
 
 Run `python3 -m core.cli <subcommand> --help` for full flag details.
 

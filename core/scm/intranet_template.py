@@ -14,7 +14,9 @@ from __future__ import annotations
 from typing import Any
 
 from core.models import InlineComment, PRComment, PRInfo, ReviewThread, SCMCapabilities
-from core.scm.base import SCMAdapter, SCMError  # noqa: F401 - exported for adapter authors
+from core.scm.base import SCMAdapter, SCMError
+
+__all__ = ["IntranetSCMAdapter", "SCMAdapter", "SCMError"]
 
 
 class IntranetSCMAdapter(SCMAdapter):

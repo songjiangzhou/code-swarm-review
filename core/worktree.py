@@ -2,23 +2,23 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import shutil
-import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from core.models import PRInfo, _SerializableModel
+from core.git_ops import GitCommandResult, run_git, validate_sha
+from core.models import PRInfo, SerializableModel
 from core.scm.base import SCMAdapter
 
 _PR_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._=-]*")
-_SHA_RE = re.compile(r"\A[0-9a-fA-F]{7,64}\Z")
 _REF_FORBIDDEN_CHARS = frozenset("~^:?*[\\")
 
 
 @dataclass
-class ReviewCheckout(_SerializableModel):
+class ReviewCheckout(SerializableModel):
     """Resolved local checkout target and cleanup metadata for a PR review."""
 
     repo_root: str
@@ -30,7 +30,7 @@ class ReviewCheckout(_SerializableModel):
     keep_worktree: bool = False
 
 
-def _validate_pr_id(pr_id: str) -> str:
+def validate_pr_id(pr_id: str) -> str:
     """Validate canonical PR identifier against path traversal, option injection, and unsafe ref names."""
     if (
         not isinstance(pr_id, str)
@@ -46,11 +46,7 @@ def _validate_pr_id(pr_id: str) -> str:
     return pr_id
 
 
-def _validate_sha(sha: str, label: str = "fetched_sha") -> str:
-    """Validate a git commit SHA token before passing it to filesystem or git commands."""
-    if not isinstance(sha, str) or not _SHA_RE.fullmatch(sha):
-        raise ValueError(f"Invalid {label}: {sha!r}")
-    return sha
+_validate_pr_id = validate_pr_id
 
 
 def _validate_temp_ref(temp_ref: str) -> str:
@@ -92,21 +88,8 @@ def _run_git(
     args: list[str],
     *,
     check: bool = True,
-) -> subprocess.CompletedProcess[str]:
-    proc = subprocess.run(
-        ["git", "-C", repo_root, *args],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
-    if check and proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout or "").strip()
-        raise RuntimeError(
-            f"git {' '.join(args)} failed ({proc.returncode})"
-            + (f": {detail}" if detail else "")
-        )
-    return proc
+) -> GitCommandResult:
+    return run_git(repo_root, args, check=check, errors="replace")
 
 
 def _remove_path_if_present(path: Path) -> None:
@@ -142,10 +125,9 @@ def _validate_worktree_path(
         raise ValueError(f"Refusing to operate on symlinked worktree path: {wt_path}")
     wt_resolved = wt_path.resolve()
     if (
-        wt_resolved == repo_resolved
+        wt_resolved in (repo_resolved, worktrees_base)
         or repo_resolved.is_relative_to(wt_resolved)
         or not wt_resolved.is_relative_to(worktrees_base)
-        or wt_resolved == worktrees_base
     ):
         raise ValueError(
             f"Refusing to clean up path outside .csr/worktrees: {wt_path}"
@@ -200,7 +182,7 @@ def prepare_checkout(
         and pr_info.number > 0
         else pr_info.id
     )
-    pr_id = _validate_pr_id(pr_key)
+    pr_id = validate_pr_id(pr_key)
     repo_name = repo_resolved.name
 
     head_proc = _run_git(abs_repo_root, ["rev-parse", "HEAD"], check=False)
@@ -230,7 +212,7 @@ def prepare_checkout(
 
     wt_dir_to_clean: Path | None = None
     try:
-        fetched_sha = _validate_sha(raw_fetched_sha, "fetched_sha")
+        fetched_sha = validate_sha(raw_fetched_sha, "fetched_sha")
         worktrees_base = _resolve_worktrees_base(repo_resolved)
         worktrees_base.mkdir(parents=True, exist_ok=True)
         wt_dir = worktrees_base / f"pr-{pr_id}-{fetched_sha[:8]}"
@@ -254,7 +236,7 @@ def prepare_checkout(
         )
     except Exception:
         if wt_dir_to_clean is not None and not wt_dir_to_clean.is_symlink():
-            try:
+            with contextlib.suppress(Exception):
                 _run_git(
                     abs_repo_root,
                     ["worktree", "unlock", str(wt_dir_to_clean)],
@@ -267,12 +249,8 @@ def prepare_checkout(
                 )
                 _remove_path_if_present(wt_dir_to_clean)
                 _run_git(abs_repo_root, ["worktree", "prune"], check=False)
-            except Exception:
-                pass
-        try:
+        with contextlib.suppress(Exception):
             _delete_temp_ref_if_present(abs_repo_root, temp_ref)
-        except Exception:
-            pass
         raise
 
     return ReviewCheckout(

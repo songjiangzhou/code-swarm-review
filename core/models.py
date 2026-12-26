@@ -4,9 +4,24 @@ from __future__ import annotations
 
 import types
 from dataclasses import MISSING, dataclass, field, fields, is_dataclass
-from typing import Any, TypeVar, Union, get_args, get_origin, get_type_hints
+from typing import Any, Literal, TypeVar, Union, get_args, get_origin, get_type_hints
 
 T = TypeVar("T")
+
+Severity = Literal["P0", "P1", "P2"]
+DiffScope = Literal["in_diff", "outside_diff"]
+FindingStatus = Literal["open", "still_open", "author_disputed_p0", "addressed", "dismissed"]
+Pass2VerdictKind = Literal["CONFIRMED", "REJECTED"]
+FeedbackOutcome = Literal[
+    "ADOPTED",
+    "DISMISSED_EXPLICIT",
+    "DISPUTED_FALSE_POSITIVE",
+    "IGNORED_IMPLICIT",
+]
+PatternStatus = Literal["active", "suppressed"]
+RiskLevel = Literal["LOW", "MEDIUM", "HIGH", "CRITICAL"]
+Strictness = Literal[1, 2, 3]
+InlineSide = Literal["LEFT", "RIGHT"]
 
 
 def to_dict(obj: Any) -> Any:
@@ -27,6 +42,15 @@ def _coerce_value(annotation: Any, value: Any, field_label: str = "value") -> An
 
     origin = get_origin(annotation)
     args = get_args(annotation)
+
+    if origin is Literal:
+        for allowed in args:
+            if type(value) is type(allowed) and value == allowed:
+                return value
+        allowed_repr = ", ".join(repr(a) for a in args)
+        raise ValueError(
+            f"Invalid value {value!r} for '{field_label}'; expected one of {allowed_repr}"
+        )
 
     if origin in (Union, types.UnionType):
         if value is None:
@@ -124,7 +148,28 @@ def from_dict(cls: type[T], data: dict[str, Any]) -> T:
     return cls(**kwargs)
 
 
-class _SerializableModel:
+def normalize_enum_fields(
+    data: Any,
+    *,
+    upper: tuple[str, ...] = (),
+    lower: tuple[str, ...] = (),
+) -> Any:
+    """Return a shallow copy of ``data`` with string enum fields case-normalized."""
+    if not isinstance(data, dict):
+        return data
+    normalized = dict(data)
+    for key in upper:
+        val = normalized.get(key)
+        if isinstance(val, str):
+            normalized[key] = val.strip().upper()
+    for key in lower:
+        val = normalized.get(key)
+        if isinstance(val, str):
+            normalized[key] = val.strip().lower()
+    return normalized
+
+
+class SerializableModel:
     """Mixin providing classmethod ``from_dict`` and instance ``to_dict``."""
 
     @classmethod
@@ -135,8 +180,11 @@ class _SerializableModel:
         return to_dict(self)
 
 
+_SerializableModel = SerializableModel
+
+
 @dataclass(frozen=True)
-class SCMCapabilities(_SerializableModel):
+class SCMCapabilities(SerializableModel):
     supports_inline_comments: bool = True
     supports_suggestions: bool = True
     supports_reactions: bool = True
@@ -146,7 +194,7 @@ class SCMCapabilities(_SerializableModel):
 
 
 @dataclass
-class PRInfo(_SerializableModel):
+class PRInfo(SerializableModel):
     id: str
     number: int
     title: str
@@ -164,13 +212,13 @@ class PRInfo(_SerializableModel):
 
 
 @dataclass
-class Reaction(_SerializableModel):
+class Reaction(SerializableModel):
     content: str
     user_login: str
 
 
 @dataclass
-class PRComment(_SerializableModel):
+class PRComment(SerializableModel):
     id: str
     author_login: str
     body: str
@@ -179,7 +227,7 @@ class PRComment(_SerializableModel):
 
 
 @dataclass
-class ReviewThread(_SerializableModel):
+class ReviewThread(SerializableModel):
     id: str
     path: str
     line: int | None
@@ -190,16 +238,16 @@ class ReviewThread(_SerializableModel):
 
 
 @dataclass
-class InlineComment(_SerializableModel):
+class InlineComment(SerializableModel):
     path: str
     line: int
     body: str
     start_line: int | None = None
-    side: str = "RIGHT"
+    side: InlineSide = "RIGHT"
 
 
 @dataclass
-class DiffHunk(_SerializableModel):
+class DiffHunk(SerializableModel):
     old_start: int
     old_count: int
     new_start: int
@@ -210,7 +258,7 @@ class DiffHunk(_SerializableModel):
 
 
 @dataclass
-class FileDiff(_SerializableModel):
+class FileDiff(SerializableModel):
     path: str
     old_path: str | None
     is_binary: bool
@@ -220,17 +268,17 @@ class FileDiff(_SerializableModel):
 
 
 @dataclass
-class Slice(_SerializableModel):
+class Slice(SerializableModel):
     slice_id: str
     files: list[str]
     diff_lines: int
-    hunks: list[dict]
-    graph_context: dict
+    hunks: list[dict[str, Any]]
+    graph_context: dict[str, Any]
     oversized_hunk: bool = False
 
 
 @dataclass
-class SliceManifest(_SerializableModel):
+class SliceManifest(SerializableModel):
     slices: list[Slice]
     ignored_files: list[str]
     binary_files: list[str]
@@ -239,28 +287,28 @@ class SliceManifest(_SerializableModel):
 
 
 @dataclass
-class Pass1Finding(_SerializableModel):
+class Pass1Finding(SerializableModel):
     temp_id: str
     slice_id: str
     file: str
     start_line: int
     end_line: int
-    severity: str
+    severity: Severity
     category: str
     title: str
     claim: str
     trigger_scenario: str
     evidence_symbols: list[str]
     suggested_fix: str
-    diff_scope: str = "in_diff"
+    diff_scope: DiffScope = "in_diff"
     suggested_fix_code: str | None = None
 
 
 @dataclass
-class Pass2Verdict(_SerializableModel):
+class Pass2Verdict(SerializableModel):
     temp_id: str
-    verdict: str
-    severity: str
+    verdict: Pass2VerdictKind
+    severity: Severity
     reason_code: str | None = None
     rationale: str = ""
     fp: str | None = None
@@ -268,18 +316,18 @@ class Pass2Verdict(_SerializableModel):
 
 
 @dataclass
-class TrackedFinding(_SerializableModel):
+class TrackedFinding(SerializableModel):
     id: str
     fp: str
     file: str
     start_line: int
     end_line: int
-    severity: str
+    severity: Severity
     category: str
     title: str
     claim: str
-    diff_scope: str
-    status: str
+    diff_scope: DiffScope
+    status: FindingStatus
     round_introduced: int
     suggested_fix: str = ""
     suggested_fix_code: str | None = None
@@ -288,7 +336,7 @@ class TrackedFinding(_SerializableModel):
 
 
 @dataclass
-class ReviewState(_SerializableModel):
+class ReviewState(SerializableModel):
     round: int
     last_reviewed_commit: str | None
     summary_comment_id: str | None
@@ -298,7 +346,7 @@ class ReviewState(_SerializableModel):
 
 
 @dataclass
-class ScoreResult(_SerializableModel):
+class ScoreResult(SerializableModel):
     score: int
     verdict: str
     merge_allowed: bool
@@ -307,35 +355,35 @@ class ScoreResult(_SerializableModel):
 
 
 @dataclass
-class AutoApproveDecision(_SerializableModel):
+class AutoApproveDecision(SerializableModel):
     should_approve: bool
     reasons: list[str]
 
 
 @dataclass
-class FeedbackRecord(_SerializableModel):
+class FeedbackRecord(SerializableModel):
     pr_id: str
     finding_id: str
     fp: str
-    severity: str
+    severity: Severity
     category: str
     path_glob: str
     pattern_slug: str
     summary: str
-    outcome: str
+    outcome: FeedbackOutcome
     thumbs_up: int = 0
     thumbs_down: int = 0
     human_rationale: str = ""
 
 
 @dataclass
-class MemoryPattern(_SerializableModel):
+class MemoryPattern(SerializableModel):
     pattern_key: str
     category: str
     path_glob: str
     pattern_slug: str
     summary: str
-    status: str = "active"
+    status: PatternStatus = "active"
     shown: int = 0
     adopted: int = 0
     dismissed: int = 0
@@ -348,7 +396,7 @@ class MemoryPattern(_SerializableModel):
 
 
 @dataclass
-class NoiseMemory(_SerializableModel):
+class NoiseMemory(SerializableModel):
     patterns: dict[str, MemoryPattern] = field(default_factory=dict)
     processed_findings: list[str] = field(default_factory=list)
-    false_positive_calibration: list[dict] = field(default_factory=list)
+    false_positive_calibration: list[dict[str, Any]] = field(default_factory=list)

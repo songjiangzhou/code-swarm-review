@@ -1,0 +1,27 @@
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "S", "RUF"]
+ignore = [
+  "E501",
+  "S101",
+  "S603",
+  "S607",
+  "RUF001",
+  "RUF002",
+  "RUF003",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = ["S103", "S108"]
+
+[tool.mypy]
+python_version = "3.10"
+mypy_path = "scripts"
+disallow_untyped_defs = true
+warn_return_any = true
+warn_unused_ignores = true
+strict_optional = true
+files = ["core", "scripts"]

@@ -1,13 +1,17 @@
 import dataclasses
 import json
 import os
+import stat
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
+from core.cli import _load_pass1_findings, _load_verdicts
 from core.config import CSRConfig, load_config, read_base_file
+from core.fingerprints import parse_finding_tags
+from core.io_ops import atomic_write_text
 from core.models import (
     AutoApproveDecision,
     DiffHunk,
@@ -16,20 +20,22 @@ from core.models import (
     InlineComment,
     MemoryPattern,
     NoiseMemory,
-    PRComment,
-    PRInfo,
     Pass1Finding,
     Pass2Verdict,
+    PRComment,
+    PRInfo,
     Reaction,
     ReviewState,
     ReviewThread,
     SCMCapabilities,
     ScoreResult,
+    SerializableModel,
     Slice,
     SliceManifest,
     TrackedFinding,
     to_dict,
 )
+from core.state import sync_review_state
 
 
 class TestModelsAndConfig(unittest.TestCase):
@@ -172,7 +178,7 @@ class TestModelsAndConfig(unittest.TestCase):
             suggested_fix="fix",
         )
         self.assertEqual(Pass1Finding.from_dict(to_dict(p1)), p1)
-        p2 = Pass2Verdict(temp_id="t1", verdict="confirmed", severity="P2")
+        p2 = Pass2Verdict(temp_id="t1", verdict="CONFIRMED", severity="P2")
         self.assertEqual(Pass2Verdict.from_dict(to_dict(p2)), p2)
         sr = ScoreResult(score=5, verdict="MERGE_READY", merge_allowed=True, blocking_counts={"P0": 0, "P1": 0, "P2": 0})
         self.assertEqual(ScoreResult.from_dict(to_dict(sr)), sr)
@@ -461,6 +467,7 @@ class TestModelsAndConfig(unittest.TestCase):
             {"scm": {"plugin_module": True}},
             {"auto_approve": {"max_risk": None}},
             {"auto_approve": {"max_risk": ""}},
+            {"auto_approve": {"max_risk": "EXTREME"}},
             {"auto_approve": {"max_risk": 5}},
             {"auto_approve": {"exclude_paths": [None]}},
             {"auto_approve": {"exclude_paths": [42]}},
@@ -483,9 +490,8 @@ class TestModelsAndConfig(unittest.TestCase):
             (p / ".csr").mkdir()
             for payload in bad_configs:
                 (p / ".csr/config.json").write_text(json.dumps(payload), encoding="utf-8")
-                with self.subTest(payload=payload):
-                    with self.assertRaises(ValueError):
-                        load_config(tmp, base_sha=None)
+                with self.subTest(payload=payload), self.assertRaises(ValueError):
+                    load_config(tmp, base_sha=None)
 
     def test_real_git_shallow_clone_empty_config_exec_mode_and_symlink_config(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -544,6 +550,114 @@ class TestModelsAndConfig(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 read_base_file(str(shallow), c2, ".csr/config.json")
             self.assertIsNone(read_base_file(str(shallow), c3, ".csr/config.json"))
+
+    def test_literal_enum_runtime_validation_and_public_serializable_model(self):
+        self.assertTrue(issubclass(PRInfo, SerializableModel))
+        with self.assertRaises(ValueError):
+            Pass2Verdict.from_dict({"temp_id": "t1", "verdict": "MAYBE", "severity": "P1"})
+        with self.assertRaises(ValueError):
+            InlineComment.from_dict({"path": "a.py", "line": 1, "body": "x", "side": "CENTER"})
+        with self.assertRaises(ValueError):
+            CSRConfig.from_dict({"strictness": True})
+        with self.assertRaises(ValueError):
+            CSRConfig.from_dict({"strictness": 4})
+        with self.assertRaises(ValueError):
+            CSRConfig.from_dict({"auto_approve": {"max_risk": "UNKNOWN"}})
+
+    def test_malformed_pr_comment_enum_tags_fallback_safely(self):
+        body = (
+            "<!-- csr:finding version=1 id=F-099 fp=deadbeef1234 "
+            "severity=BOGUS category=logic scope=WEIRD round=1 -->\nBody"
+        )
+        tags = parse_finding_tags(body)
+        self.assertEqual(len(tags), 1)
+        self.assertEqual(tags[0]["severity"], "P2")
+        self.assertEqual(tags[0]["scope"], "in_diff")
+
+        pr_info = PRInfo(
+            id="1",
+            number=1,
+            title="t",
+            body="",
+            url="https://example.com/pr/1",
+            state="OPEN",
+            is_draft=False,
+            author_login="alice",
+            base_branch="main",
+            head_branch="feat",
+            base_sha="a" * 40,
+            head_sha="b" * 40,
+        )
+        state = sync_review_state(
+            pr_info,
+            [PRComment(id="c1", author_login="bot", body=body, created_at="2026-01-01T00:00:00Z")],
+            [],
+        )
+        roundtripped = ReviewState.from_dict(to_dict(state))
+        self.assertEqual(len(roundtripped.findings), 1)
+        self.assertEqual(roundtripped.findings[0].severity, "P2")
+        self.assertEqual(roundtripped.findings[0].diff_scope, "in_diff")
+
+    def test_cli_loaders_normalize_lowercase_llm_enum_outputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            p1_dir = root / "pass1"
+            p1_dir.mkdir()
+            (p1_dir / "slice-1.json").write_text(
+                json.dumps(
+                    [
+                        {
+                            "temp_id": "t1",
+                            "file": "a.py",
+                            "start_line": 1,
+                            "end_line": 2,
+                            "severity": "p1",
+                            "category": "bug",
+                            "title": "t",
+                            "claim": "c",
+                            "trigger_scenario": "s",
+                            "evidence_symbols": ["fn"],
+                            "suggested_fix": "fix",
+                            "diff_scope": "OUTSIDE_DIFF",
+                        }
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            loaded_p1 = _load_pass1_findings(p1_dir)
+            self.assertEqual(loaded_p1[0].severity, "P1")
+            self.assertEqual(loaded_p1[0].diff_scope, "outside_diff")
+
+            verdicts_file = root / "verdicts.json"
+            verdicts_file.write_text(
+                json.dumps(
+                    {
+                        "verdicts": [
+                            {"temp_id": "t1", "verdict": "confirmed", "severity": "p1"},
+                            {"temp_id": "t2", "verdict": "rejected", "severity": "p2"},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            loaded_v, _ = _load_verdicts(verdicts_file)
+            self.assertEqual([v.verdict for v in loaded_v], ["CONFIRMED", "REJECTED"])
+            self.assertEqual([v.severity for v in loaded_v], ["P1", "P2"])
+
+    def test_atomic_write_text_preserves_existing_mode_and_respects_umask(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            new_file = root / "new.txt"
+            current_umask = os.umask(0o022)
+            os.umask(current_umask)
+            expected_new_mode = 0o666 & ~current_umask
+
+            atomic_write_text(new_file, "hello\n")
+            self.assertEqual(stat.S_IMODE(new_file.stat().st_mode), expected_new_mode)
+
+            os.chmod(new_file, 0o640)
+            atomic_write_text(new_file, "updated\n")
+            self.assertEqual(stat.S_IMODE(new_file.stat().st_mode), 0o640)
 
 
 if __name__ == "__main__":

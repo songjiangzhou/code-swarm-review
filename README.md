@@ -205,10 +205,17 @@ See [`skills/review-feedback-sync/SKILL.md`](skills/review-feedback-sync/SKILL.m
 ## Running Tests
 
 ```bash
-python3 -m unittest discover -s tests -v
+# Fast local inner loop (syntax, architecture/contract guards, wiki check, unittest)
+python3 scripts/check.py
+
+# Full verification with strict warnings, property invariants, and verify-pass-tree stamp
+python3 scripts/verify.py
 ```
+
+For targeted runs without wrapper scripts: `python3 -W error -m unittest discover -s tests -v`.
 
 ## Documentation & Intranet Integration
 
+- Evergreen project wiki: [`docs/wiki/index.md`](docs/wiki/index.md)
+- Engineering rules & architecture map: [`AGENTS.md`](AGENTS.md)
 - Intranet SCM adapter guide: [`docs/intranet-adapter-guide.md`](docs/intranet-adapter-guide.md)
-- Design specification: [`docs/superpowers/specs/2026-12-24-code-swarm-review-design.md`](docs/superpowers/specs/2026-12-24-code-swarm-review-design.md)

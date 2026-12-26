@@ -6,6 +6,7 @@ import posixpath
 import re
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from typing import Any
 
 from core.fingerprints import (
     compute_finding_fp,
@@ -17,10 +18,10 @@ from core.fingerprints import (
     slugify_claim,
 )
 from core.models import (
-    PRComment,
-    PRInfo,
     Pass1Finding,
     Pass2Verdict,
+    PRComment,
+    PRInfo,
     ReviewState,
     ReviewThread,
     TrackedFinding,
@@ -262,7 +263,7 @@ def sync_review_state(
     threads: list[ReviewThread],
 ) -> ReviewState:
     """Reconstruct review convergence state and apply tiered online dismissals."""
-    best_state: dict | None = None
+    best_state: dict[str, Any] | None = None
     best_state_ts = ""
     summary_comment_id: str | None = None
     outside_diff_comment_id: str | None = None
@@ -326,7 +327,7 @@ def sync_review_state(
     records_by_id: dict[str, _FindingRecord] = {}
 
     def _register_tag(
-        tag: dict,
+        tag: dict[str, Any],
         comment: PRComment,
         *,
         thread: ReviewThread | None,
@@ -377,11 +378,11 @@ def sync_review_state(
                 file=file_path,
                 start_line=start_line,
                 end_line=end_line,
-                severity=tag["severity"],
+                severity=tag["severity"] if tag.get("severity") in _VALID_SEVERITIES else "P2",
                 category=tag["category"],
                 title=title,
                 claim=claim,
-                diff_scope=tag["scope"],
+                diff_scope="outside_diff" if tag.get("scope") == "outside_diff" else "in_diff",
                 status=status,
                 round_introduced=tag["round"],
                 suggested_fix=suggested_fix,

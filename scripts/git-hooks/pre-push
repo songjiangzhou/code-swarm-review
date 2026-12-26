@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "$REPO_ROOT"
+
+ZERO_SHA="0000000000000000000000000000000000000000"
+
+resolve_base_ref() {
+  local remote_ref="$1"
+  local remote_sha="$2"
+  # 特性分支始终以主干为基线，避免增量推送漏检前序高危提交；仅推 main 时优先使用远端 main SHA。
+  if [ "$remote_ref" = "refs/heads/main" ] && [ -n "$remote_sha" ] && [ "$remote_sha" != "$ZERO_SHA" ] && git cat-file -e "${remote_sha}^{commit}" 2>/dev/null; then
+    echo "$remote_sha"
+  elif git rev-parse --verify "origin/main" >/dev/null 2>&1; then
+    echo "origin/main"
+  elif git rev-parse --verify "main" >/dev/null 2>&1; then
+    echo "main"
+  elif [ -n "$remote_sha" ] && [ "$remote_sha" != "$ZERO_SHA" ] && git cat-file -e "${remote_sha}^{commit}" 2>/dev/null; then
+    echo "$remote_sha"
+  else
+    echo ""
+  fi
+}
+
+check_verify_stamp() {
+  local local_sha="$1"
+  local remote_ref="$2"
+  local remote_sha="$3"
+
+  if [ "${SKIP_VERIFY_GUARD:-0}" = "1" ]; then
+    echo "⚠️  警告：已通过 SKIP_VERIFY_GUARD=1 跳过本地全量 verify 印章校验。" >&2
+    return 0
+  fi
+
+  local base_ref
+  base_ref=$(resolve_base_ref "$remote_ref" "$remote_sha")
+  if [ -z "$base_ref" ]; then
+    echo "❌ 推送被拦截：无法解析基线引用（origin/main 或 main），已按 fail-closed 阻断。" >&2
+    echo "请先执行 \`git fetch origin main\`；如确需紧急跳过，请显式执行：SKIP_VERIFY_GUARD=1 git push ..." >&2
+    exit 1
+  fi
+
+  local merge_base
+  merge_base=$(git merge-base "$base_ref" "$local_sha" 2>/dev/null || true)
+  if [ -z "$merge_base" ]; then
+    echo "❌ 推送被拦截：无法计算 ${base_ref} 与 ${local_sha} 的 merge-base，已按 fail-closed 阻断。" >&2
+    echo "请先同步完整历史（如 \`git fetch --unshallow origin main\`）；紧急跳过请用 SKIP_VERIFY_GUARD=1。" >&2
+    exit 1
+  fi
+
+  local changed_files
+  changed_files=$(git -c core.quotepath=false diff --name-only --no-renames "$merge_base" "$local_sha")
+  if [ -z "$changed_files" ]; then
+    return 0
+  fi
+
+  local high_risk_reason=""
+  while IFS= read -r file; do
+    case "$file" in
+      core/*|scripts/*|tests/arch/*|tests/test_scripts_gates.py|.github/workflows/*|skills/*/SKILL.md|pyproject.toml)
+        high_risk_reason="$file"
+        break
+        ;;
+    esac
+  done <<EOF
+$changed_files
+EOF
+
+  if [ -z "$high_risk_reason" ]; then
+    return 0
+  fi
+
+  local stamp_file target_tree recorded_tree
+  stamp_file=$(git rev-parse --git-path verify-pass-tree)
+  target_tree=$(git rev-parse "${local_sha}^{tree}")
+  recorded_tree=$(cat "$stamp_file" 2>/dev/null || true)
+
+  if [ "$recorded_tree" != "$target_tree" ]; then
+    echo "❌ 推送被拦截：本次改动命中高风险范围（${high_risk_reason}），尚未通过当前树对应的本地全量验证。" >&2
+    echo "请先执行 \`python3 scripts/verify.py\` 后再推送。" >&2
+    echo "如确需紧急跳过，请显式执行：SKIP_VERIFY_GUARD=1 git push ..." >&2
+    exit 1
+  fi
+}
+
+while read -r local_ref local_sha remote_ref remote_sha; do
+  if [ -z "$local_sha" ] || [ "$local_sha" = "$ZERO_SHA" ]; then
+    continue
+  fi
+  case "$remote_ref" in
+    refs/tags/*)
+      continue
+      ;;
+    refs/heads/main)
+      echo "==> [pre-push main] 严格零残留文档门禁"
+      env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_PREFIX \
+        python3 scripts/check_pr_docs.py --head "$local_sha"
+      check_verify_stamp "$local_sha" "$remote_ref" "$remote_sha"
+      ;;
+    *)
+      if [ "${SKIP_COMMIT_GUARD:-0}" = "1" ]; then
+        echo "⚠️  警告：已通过 SKIP_COMMIT_GUARD=1 跳过 PR Commit 卫生检查。" >&2
+      else
+        echo "==> [pre-push branch] PR Commit 卫生检查"
+        env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_PREFIX \
+          python3 scripts/check_pr_commits.py --head "$local_sha"
+      fi
+      echo "==> [pre-push branch] 文档门禁（允许纯方案 Draft RFC）"
+      env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_PREFIX \
+        python3 scripts/check_pr_docs.py --head "$local_sha" --allow-draft-rfc
+      check_verify_stamp "$local_sha" "$remote_ref" "$remote_sha"
+      ;;
+  esac
+done

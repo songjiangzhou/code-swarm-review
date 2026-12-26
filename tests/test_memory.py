@@ -9,14 +9,16 @@ from pathlib import Path
 
 from core.config import MemoryConfig
 from core.memory import (
+    compute_adoption_evidence,
+    render_daily_digest,
+    update_noise_memory,
+)
+from core.memory_store import (
     AUTO_RULES_END,
     AUTO_RULES_START,
-    compute_adoption_evidence,
     load_noise_memory,
-    render_daily_digest,
     save_noise_memory,
     sync_auto_rules_md,
-    update_noise_memory,
 )
 from core.models import FeedbackRecord, MemoryPattern, NoiseMemory
 
@@ -333,7 +335,8 @@ class TestUpdateNoiseMemory(unittest.TestCase):
         self.assertEqual([p.pattern_key for p in promoted5], [key])
 
         # With at least one adoption, 5 ignores must NOT suppress.
-        mixed = ignores + [
+        mixed = [
+            *ignores,
             _make_record("305", "F-001", outcome="ADOPTED"),
             _make_record("306", "F-001", outcome="IGNORED_IMPLICIT"),
         ]
@@ -342,6 +345,24 @@ class TestUpdateNoiseMemory(unittest.TestCase):
         self.assertEqual(mem_mixed.patterns[key].adopted, 1)
         self.assertEqual(mem_mixed.patterns[key].status, "active")
         self.assertEqual(promoted_mixed, [])
+
+    def test_update_noise_memory_status_is_order_independent_within_batch(self) -> None:
+        cfg = MemoryConfig(dismiss_threshold=3, ignore_threshold=5)
+        batch_a = [
+            *[_make_record(str(400 + i), "F-001", outcome="IGNORED_IMPLICIT") for i in range(5)],
+            _make_record("405", "F-001", outcome="DISMISSED_EXPLICIT"),
+            _make_record("406", "F-001", outcome="ADOPTED"),
+        ]
+        batch_b = list(reversed(batch_a))
+
+        mem_a, _ = update_noise_memory(NoiseMemory(), batch_a, cfg)
+        mem_b, _ = update_noise_memory(NoiseMemory(), batch_b, cfg)
+        key = "error-handling|src/service/**|broad-except"
+        self.assertEqual(mem_a.patterns[key].status, "active")
+        self.assertEqual(mem_a.patterns[key].status, mem_b.patterns[key].status)
+        self.assertEqual(mem_a.patterns[key].ignored, mem_b.patterns[key].ignored)
+        self.assertEqual(mem_a.patterns[key].dismissed, mem_b.patterns[key].dismissed)
+        self.assertEqual(mem_a.patterns[key].adopted, mem_b.patterns[key].adopted)
 
     def test_p0_never_promoted_to_suppressed_routes_to_calibration(self) -> None:
         cfg = MemoryConfig(dismiss_threshold=3, ignore_threshold=5)
@@ -678,7 +699,7 @@ class TestSyncAutoRulesMd(unittest.TestCase):
                 fh.write(original_paired)
 
             updated_paired = sync_auto_rules_md(str(paired), mem)
-            with open(paired, "r", encoding="utf-8", newline="") as fh:
+            with open(paired, encoding="utf-8", newline="") as fh:
                 disk_paired = fh.read()
             self.assertEqual(disk_paired, updated_paired)
             self.assertTrue(updated_paired.startswith(prefix))
@@ -693,7 +714,7 @@ class TestSyncAutoRulesMd(unittest.TestCase):
                 fh.write(human)
 
             updated_no_markers = sync_auto_rules_md(str(no_markers), mem)
-            with open(no_markers, "r", encoding="utf-8", newline="") as fh:
+            with open(no_markers, encoding="utf-8", newline="") as fh:
                 disk_no_markers = fh.read()
             self.assertEqual(disk_no_markers, updated_no_markers)
             self.assertTrue(updated_no_markers.startswith(human))
@@ -895,7 +916,7 @@ class TestSyncAutoRulesMd(unittest.TestCase):
             self.assertEqual(mem3.patterns[p2_key].status, "active")
             save_noise_memory(mem3, str(mem_path))
             rules3 = sync_auto_rules_md(str(rules_path), mem3)
-            with open(rules_path, "r", encoding="utf-8", newline="") as fh:
+            with open(rules_path, encoding="utf-8", newline="") as fh:
                 disk_rules3 = fh.read()
             self.assertEqual(disk_rules3, rules3)
             self.assertTrue(rules3.startswith(human_crlf))

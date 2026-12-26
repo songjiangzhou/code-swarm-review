@@ -6,7 +6,7 @@ import importlib
 from collections.abc import Callable
 from typing import Any
 
-from core.config import SCMConfig
+from core.config_schema import SCMConfig
 from core.scm.base import SCMAdapter, SCMError
 
 ProviderFactory = str | type[SCMAdapter] | Callable[..., SCMAdapter]
@@ -18,8 +18,8 @@ _PROVIDER_REGISTRY: dict[str, ProviderFactory] = {
 __all__ = [
     "SCMAdapter",
     "SCMError",
-    "register_provider",
     "load_adapter",
+    "register_provider",
 ]
 
 

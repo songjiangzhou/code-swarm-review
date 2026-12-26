@@ -1,0 +1,12 @@
+{
+  "defaultMaxSourceLines": 500,
+  "fileMaxLines": {
+    "core/cli.py": 1207,
+    "core/slicer.py": 1248,
+    "core/scm/github.py": 1035,
+    "core/state.py": 725,
+    "core/renderer.py": 656,
+    "core/fingerprints.py": 513
+  },
+  "escapeHatchesMax": {}
+}
