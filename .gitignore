@@ -2,6 +2,7 @@ __pycache__/
 *.pyc
 .ruff_cache/
 .mypy_cache/
+/.agents/
 .superpowers/
 .csr/worktrees/
 .csr/runs/

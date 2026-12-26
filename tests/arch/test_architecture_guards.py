@@ -529,24 +529,24 @@ class TestArchitectureGuards(unittest.TestCase):
                 )
         self.assertEqual(violations, [], "\n".join(violations))
 
-    def test_arch_008_project_local_skills_contract(self) -> None:
+    def test_arch_008_skills_contract(self) -> None:
         violations: list[str] = []
         for skill in ("swarm-review", "review-feedback-sync"):
-            link = REPO_ROOT / ".agents" / "skills" / skill / "SKILL.md"
-            if not link.is_file():
+            skill_doc = REPO_ROOT / "skills" / skill / "SKILL.md"
+            if not skill_doc.is_file():
                 violations.append(
-                    f"[ARCH-008] 缺少项目级 Skill 软链或文件：{link.relative_to(REPO_ROOT)}。"
-                    "替代路径：确保 `.agents/skills/<skill>` 指向 `../../skills/<skill>`。"
+                    f"[ARCH-008] 缺少 Skill 契约文件：{skill_doc.relative_to(REPO_ROOT)}。"
+                    "替代路径：确保 `skills/<skill>/SKILL.md` 存在且符合 Skill 契约。"
                 )
                 continue
-            text = link.read_text(encoding="utf-8")
+            text = skill_doc.read_text(encoding="utf-8")
             if not text.startswith("---\n"):
-                violations.append(f"[ARCH-008] {link} 缺少 YAML frontmatter 起始标记 `---`。")
+                violations.append(f"[ARCH-008] {skill_doc} 缺少 YAML frontmatter 起始标记 `---`。")
             if f"name: {skill}" not in text:
-                violations.append(f"[ARCH-008] {link} frontmatter 缺少 `name: {skill}`。")
+                violations.append(f"[ARCH-008] {skill_doc} frontmatter 缺少 `name: {skill}`。")
             if "description: Use when " not in text:
                 violations.append(
-                    f"[ARCH-008] {link} frontmatter `description` 须以 `Use when ` 开头以触发 Skill 路由。"
+                    f"[ARCH-008] {skill_doc} frontmatter `description` 须以 `Use when ` 开头以触发 Skill 路由。"
                 )
         self.assertEqual(violations, [], "\n".join(violations))
 
