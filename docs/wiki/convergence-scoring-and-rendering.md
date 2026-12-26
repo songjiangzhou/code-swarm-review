@@ -31,10 +31,10 @@ summary: 增量范围锁、分级异议权限、strictness 1–3 与 1–5 确�
 ### Strictness 档位（`.csr/config.json` 的 `strictness`，默认 `2`）
 
 - **`1`（Verbose）**：`P0`、`P1` 与 `in_diff` `P2` 均阻塞合并（`in_diff` `P2` 对应 `4/5`）并发布行内评论。
-- **`2`（Balanced，默认）**：仅 `P0` 与 `P1`（含 `outside_diff`）阻塞合并并发布行内评论；全部 `P2`（含 `in_diff` 与 `outside_diff`）作为非阻塞建议折叠进 PR Summary 的 `#### Advisory Notes`（保留 `<!-- csr:finding ... -->` 指纹便于异议与追踪）。
+- **`2`（Balanced，默认）**：仅 `P0` 与 `P1`（含 `outside_diff`）阻塞合并；`in_diff` `P2` 以精简非阻塞行内评论发布（不扣 `5/5` 分也不阻断 `auto_approve`），主评论 `### 问题清单` 统一以 `[▶](url)` 跳转链接索引；不支持行内评论的平台自动折叠至 `### 行内问题`。`outside_diff` `P2` 仍在 Diff 外评论中作为参考项。
 - **`3`（Critical-only）**：`validate-pass2` 确定性抑制全部 `P2` 候选（原因码 `below_strictness_threshold`），仅报告与阻塞 `P0`/`P1`。
 
-> 演进：[2026-12-24] 早期设计稿曾将默认模式下的 `in_diff` `P2` 视为 `4/5` 阻塞项；后续演进引入 `strictness 1–3`（默认 `2`），将常规 `P2` 转为非阻塞 `Advisory Notes`，仅在 `strictness == 1` 时保留 `4/5` 阻塞行为，并将评分口径统一为 `1–5`。
+> 演进：[2026-12-26] 对齐 Greptile 精简中文评论风格：主评论移除 `What we checked` 切片列表与大段 `Advisory Notes`，默认 `strictness=2` 改为发布精简非阻塞行内 `P2` 并回填跳转链接；发布前自动裁剪越界 hunk 行号并容错 `approve_pr` 自批 422，同时通过 `ReviewState.summary_finding_ids` 兼容升级前在途 PR 的旧版摘要内 `P2` 标签。
 
 ### 确定性评分表
 
@@ -60,11 +60,11 @@ summary: 增量范围锁、分级异议权限、strictness 1–3 与 1–5 确�
 
 `core/renderer.py` 与 `core/fingerprints.py` 产出结构化、可无损往返解析的 Markdown 评论：
 
-- **顶层 PR Summary**：含 `Confidence Score: X/5`、结论、`#### Findings`（`5/5` 时替换为 `#### What we checked`）、`#### Advisory Notes`（`strictness=2` 下的非阻塞 `P2`）、`#### Summary`、可选 Mermaid 图、页脚（`Reviews (N)` | `Last reviewed commit` | `Resolved: X/Y`）及隐藏状态标签 `<!-- csr:state version=1 round=... commit=... score=... open=... -->`。
-- **行内评论与独立 Outside-Diff 评论**：每条发现携带 12 位确定性 `sha256` 指纹 `<!-- csr:finding version=1 id=... fp=... severity=... category=... scope=... round=... -->`；`outside_diff` 发现统一归入带 `<!-- csr:outside-diff version=1 -->` 标记的独立评论，并附 `dismiss <ID>: <reason>` 语法提示。
-- **能力降级矩阵**：
-  - `supports_inline_comments=False`：行内发现按文件与行号折叠进 Summary（保留指纹与 `dismiss` 提示），`render_inline_comments` 返回空列表。
-  - `supports_suggestions=False`：将 GitHub `suggestion` 块降级为标准带语言标记的代码块。
+- **顶层 PR Summary**：精简中文 Greptile 排版——`## 置信度评分：X/5`、影响级别与一句话结论、折叠式 `注意事项`（过滤内部 `Oversized hunk` 拆分提示）、单行编号 `### 问题清单`（带 `[▶](url)` 行内跳转链接，无链接回退 `` `path:lines` (`F-xxx`) ``）、`### 变更摘要`、可选 `### 流程图`、紧凑 `<sub>` 页脚与隐藏 `<!-- csr:state ... -->` 状态标签。
+- **行内评论与独立 Diff 外评论**：行内标题仅保留 `**[P0|P1|P2]** **短标题**` + 精简中文正文 + 可选 `suggestion` 块 + `<sub>\`F-xxx\`</sub>` 角标与 `<!-- csr:finding ... -->` 指纹；`outside_diff` 发现归入带 `<!-- csr:outside-diff version=1 -->` 标记的 `### Diff 外问题` 评论。
+- **能力降级矩阵与发布容错**：
+  - `supports_inline_comments=False`：行内发现按文件与行号折叠进 `### 行内问题`（含 `5/5` 场景，保留指纹与 `dismiss` 提示），`render_inline_comments` 返回空列表。
+  - `supports_suggestions=False`（或行号经 hunk 裁剪发生变化）：将 `suggestion` 块降级为普通代码块，避免错位一键补丁。
   - `supports_comment_edit=False`：每轮发新顶层评论，`state` 同步读取最新 `csr:state`。
   - `supports_reactions=False` / `supports_thread_resolution=False`：平滑退化为依赖 `dismiss <ID>: <reason>` 回复与 commit diff 证据。
-  - `supports_approve=False`：仍发布 `5/5` 结论，跳过 `approve_pr`。
+  - `supports_approve=False` 或平台拒绝自批（如 GitHub HTTP 422）：保留已发布的评论并记录原因于 `publish.json`，不中断发布退出码。

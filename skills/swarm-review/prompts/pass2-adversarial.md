@@ -9,7 +9,7 @@ You are the Pass 2 adversarial verifier for `code-swarm-review`. Your sole job i
 - All Pass 1 JSON files in `<run_dir>/pass1/*.json`
 - `preflight.json`:
   - `mode` (`"FULL"` or `"INCREMENTAL"`)
-  - `config.strictness` (`1` = verbose, `2` = balanced [default], `3` = critical-only; at level `3`, `core.cli validate-pass2` deterministically suppresses `P2` findings with `below_strictness_threshold`)
+  - `config.strictness` (`1` = verbose, `2` = balanced [default]: `P0`/`P1` block merge and `in_diff` `P2` posts concise non-blocking inline comments, `3` = critical-only: `core.cli validate-pass2` deterministically suppresses `P2` findings with `below_strictness_threshold`)
   - `prior_state.findings` (prior findings with `id`, `fp`, `file`, `start_line`, `end_line`, `severity`, `category`, `title`, `status`)
   - `base_rules_md` (authoritative base-branch `.csr/rules.md`, including `<!-- csr:auto-rules:start/end -->`)
   - `base_noise_memory` (authoritative base-branch `.csr/noise-memory.json`)
@@ -44,6 +44,7 @@ For every candidate across `<run_dir>/pass1/*.json`, try to **disprove** it usin
 6. **Incremental Scope Lock (`mode == "INCREMENTAL"`)**: Reject `P1`/`P2` candidates on unchanged code/symbols with `reason_code: "out_of_incremental_scope"`. Do not downgrade them to advisory notes or optional follow-ups. Verified `P0` regressions/misses break the lock and remain `CONFIRMED`.
 7. **Same-Pattern Deduplication**: Check duplicates against other confirmed Pass 1 candidates or already-open/dismissed findings in `prior_state.findings`. When multiple candidates report the **same underlying defect pattern** across sibling functions or files (e.g., identical missing validation or boundary handling in two helpers), confirm only the single highest-impact representative finding and reject sibling repeats with `"duplicate"`.
 8. **Severity Calibration**: Adjust `severity` (`P0`, `P1`, `P2`) strictly by real-world impact AND reachability. `P1` requires **both** high impact and realistic reachability in normal production/developer usage; low-probability defensive gaps must be `P2` (or rejected as `implausible_edge_case`), never inflated to `P1`.
+9. **Inline P2 Signal Bar (`strictness <= 2`)**: Because `in_diff` `P2` findings post inline comments at `strictness=1` (where they also block merge) and default `strictness=2` (non-blocking), only confirm `P2` defects that a senior engineer would genuinely want an inline thread for (concrete bug, broken check, leak, or contract mismatch). Reject low-ROI defensive nitpicks, minor wording/style tweaks (`trivial_nit` or `implausible_edge_case`), and sibling repeats (`duplicate`) so PRs stay focused (typically 0–3 high-value `P2`s, never a laundry list).
 
 ### Allowed Verdicts and Reason Codes
 
@@ -71,7 +72,7 @@ Write valid JSON to `out_path` matching this exact schema (consumable by `python
   - `"verdict"`: `"CONFIRMED"` or `"REJECTED"`
   - `"severity"`: `"P0"`, `"P1"`, or `"P2"`
   - `"reason_code"`: `null` (when `CONFIRMED`) or one of the allowed reason codes above (when `REJECTED`)
-  - `"rationale"`: concise evidence citing inspected symbols/files/guards
+  - `"rationale"`: concise Simplified Chinese (简体中文) evidence citing inspected symbols/files/guards verbatim
   - `"fp"`: optional 12-hex fingerprint string or `null` (recommended: `null` so `core.cli validate-pass2` computes it deterministically)
 - Do NOT set `"finding_id"` — `core.cli validate-pass2` assigns canonical IDs (`F-001`, `F-002`, ...).
 
@@ -85,7 +86,7 @@ Write valid JSON to `out_path` matching this exact schema (consumable by `python
       "verdict": "CONFIRMED",
       "severity": "P1",
       "reason_code": null,
-      "rationale": "Inspected auth.session.refresh_token; no lock or single-flight guard exists and two concurrent callers revoke each other's token.",
+      "rationale": "已检查 `auth.session.refresh_token`，缺少锁或 single-flight 保护，并发调用会互相撤销令牌。",
       "fp": null
     },
     {
@@ -93,7 +94,7 @@ Write valid JSON to `out_path` matching this exact schema (consumable by `python
       "verdict": "REJECTED",
       "severity": "P2",
       "reason_code": "upstream_guarded",
-      "rationale": "Caller auth.middleware.parse_header strips and validates non-empty tokens before calling refresh_token.",
+      "rationale": "上游 `auth.middleware.parse_header` 在调用 `refresh_token` 前已裁剪并校验非空令牌。",
       "fp": null
     }
   ],

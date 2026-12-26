@@ -48,14 +48,16 @@ Write valid JSON to `out_path` matching this exact schema (consumable by `python
   - `"end_line"`: integer line number (`>= start_line`)
   - `"severity"`: `"P0"`, `"P1"`, or `"P2"`
   - `"category"`: lowercase hyphenated slug (e.g., `"security"`, `"data-loss"`, `"concurrency"`, `"null-safety"`, `"logic"`, `"contract"`, `"validation"`, `"performance"`, `"resource-leak"`)
-  - `"title"`: concise one-line defect title
-  - `"claim"`: specific statement of what fails and why
-  - `"trigger_scenario"`: concrete input, sequence, or caller path that triggers the defect
+  - `"title"`: **简体中文短语（6–16 字）**，直接概括故障现象，不带文件路径或句号（例如 `"并发刷新导致有效会话失效"`）
+  - `"claim"`: **简体中文 1–3 句（≤100 字）**，说明触发路径与具体后果；不逐行复述 diff，不堆砌无关符号（代码标识符、路径、参数保留原文）
+  - `"trigger_scenario"`: 简明简体中文，描述触发该缺陷的具体输入、时序或调用路径
   - `"evidence_symbols"`: non-empty array of symbol names inspected (put the primary symbol first; it seeds the deterministic finding fingerprint)
-  - `"suggested_fix"`: actionable fix description
+  - `"suggested_fix"`: **简体中文 1 句祈使句（≤50 字）**，直接给出修改动作，不重复 `claim`（代码标识符、路径、参数保留原文）
 - Optional keys per finding object:
   - `"diff_scope"`: `"in_diff"` (default) or `"outside_diff"`
-  - `"suggested_fix_code"`: replacement code string or `null`
+  - `"suggested_fix_code"`: drop-in replacement code string only when small and self-contained (`<= 12` lines, matching exact `start_line..end_line` inside the diff hunk); otherwise `null`
+- Language rule: write all human-facing prose (`title`, `claim`, `trigger_scenario`, `suggested_fix`) in concise **Simplified Chinese (简体中文)** while keeping code identifiers, file paths, symbol names, CLI flags, and `category` slugs verbatim.
+- Diff hunk line rule: for `"diff_scope": "in_diff"`, `start_line` and `end_line` **must** fall strictly inside the changed diff hunk's visible new-file line range so GitHub inline comments are never rejected with HTTP 422.
 
 ## Example Output
 
@@ -71,11 +73,11 @@ Write valid JSON to `out_path` matching this exact schema (consumable by `python
       "end_line": 55,
       "severity": "P1",
       "category": "concurrency",
-      "title": "Concurrent token refresh race condition",
-      "claim": "Two simultaneous expired-token requests both invoke refresh_token() and invalidate each other's session.",
-      "trigger_scenario": "Client sends parallel API requests immediately after access token expiry.",
+      "title": "并发刷新导致有效会话失效",
+      "claim": "两个过期的并发请求同时调用 `refresh_token()` 会互相撤销对方刚签发的会话，导致正常重试返回 401。",
+      "trigger_scenario": "访问令牌刚过期时，客户端并发发出多个 API 请求。",
       "evidence_symbols": ["auth.middleware.verify", "auth.session.refresh_token"],
-      "suggested_fix": "Guard refresh_token() with a per-session lock or single-flight deduplication.",
+      "suggested_fix": "为 `refresh_token()` 增加按会话粒度的锁或 single-flight 并发去重。",
       "diff_scope": "in_diff",
       "suggested_fix_code": null
     }
