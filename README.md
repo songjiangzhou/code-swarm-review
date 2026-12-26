@@ -41,18 +41,11 @@ Two-skill, graph-backed, strictly converging AI code review system built on a ze
 
 ## Installation
 
-### Project-Local (Default — Already Configured in This Repo)
+The two skill definitions live in `skills/swarm-review` and `skills/review-feedback-sync` (`.agents/` is gitignored so local agent skill symlinks stay out of version control).
 
-Both skills are exposed inside this repository under `.agents/skills/` (relative symlinks to `skills/`), so Antigravity / Gemini CLI / Codex discover them automatically when working inside `code-swarm-review`:
+### Global or Project-Local Symlink
 
-```text
-.agents/skills/swarm-review -> ../../skills/swarm-review
-.agents/skills/review-feedback-sync -> ../../skills/review-feedback-sync
-```
-
-### Global Install (Optional — Use Across Other Repositories)
-
-To make both skills available globally in every repository on your machine, symlink them into `~/.agents/skills/`:
+To make both skills available globally in every repository on your machine, symlink them into `~/.agents/skills/` (or into a repo's gitignored `.agents/skills/`):
 
 ```bash
 git clone <repo-url> ~/code/code-swarm-review
