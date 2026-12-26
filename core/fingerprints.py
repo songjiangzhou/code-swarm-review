@@ -7,6 +7,7 @@ import hashlib
 import json
 import posixpath
 import re
+import unicodedata
 import urllib.parse
 from typing import Any
 
@@ -130,9 +131,7 @@ def _normalize_file_path(path: str) -> str:
     if not cleaned:
         return ""
     norm = posixpath.normpath(cleaned.lstrip("/"))
-    if norm == ".":
-        return ""
-    return norm
+    return "" if norm == "." else norm
 
 
 def _normalize_symbol(symbol: str) -> str:
@@ -146,7 +145,8 @@ def _normalize_category(category: str) -> str:
 
 def slugify_claim(text: str, max_len: int = 48) -> str:
     """Normalize a claim or title into a stable lowercase hyphenated slug."""
-    slug = re.sub(r"[^a-z0-9]+", "-", text.strip().lower()).strip("-")
+    normalized = unicodedata.normalize("NFKC", text).strip().lower()
+    slug = re.sub(r"(?:[^\w]|_)+", "-", normalized).strip("-")
     if max_len > 0 and len(slug) > max_len:
         slug = slug[:max_len].rstrip("-")
     return slug

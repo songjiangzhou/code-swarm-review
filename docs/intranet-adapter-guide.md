@@ -42,7 +42,7 @@ def __init__(self, repo_root: str, options: dict[str, Any] | None = None) -> Non
 | 能力开关 | 为 `True` 时的行为 | 为 `False` 时的降级行为 |
 |---|---|---|
 | `supports_inline_comments` | 通过 `post_inline_comments` 发布行内评论，并通过 `list_review_threads` 读取审阅线程 | `post_inline_comments` / 渲染器将行内发现按文件与行号折叠进顶层总结评论，同时完整保留 `<!-- csr:finding ... -->` 指纹；作者通过 `dismiss <ID>: <reason>` 提出异议 |
-| `supports_suggestions` | 使用平台原生的 `suggestion` 代码建议块 | 降级为标准的带语言标记代码块 |
+| `supports_suggestions` | 使用平台原生的 `suggestion` 代码建议块 | 降级为标准的普通围栏代码块（不带语言标记） |
 | `supports_reactions` | 采集评论上的 `+1`/`-1` 表情反应及操作者信息 | 退化为依赖 `dismiss <ID>: <reason>` 回复与提交 diff 采纳校验 |
 | `supports_thread_resolution` | 在状态同步期间读取线程的 resolved / outdated 状态 | 退化为依赖评论回复、提交 diff 以及 `<!-- csr:state ... -->` 历史记录 |
 | `supports_comment_edit` | 通过 `existing_comment_id` 原地更新顶层总结与 Outside-Diff 评论 | `post_pr_comment` 每轮发布新的顶层评论；状态同步自动读取最新的 `<!-- csr:state ... -->` 评论 |

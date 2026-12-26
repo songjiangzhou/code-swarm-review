@@ -13,6 +13,7 @@ from core.fingerprints import (
     parse_dismiss_commands,
     parse_finding_tags,
     parse_state_tag,
+    slugify_claim,
 )
 from core.models import (
     Pass1Finding,
@@ -258,6 +259,92 @@ class TestFingerprints(unittest.TestCase):
         self.assertEqual(state.findings[0].file, "src/my module/check #1?a-->b café.py")
         self.assertEqual(state.findings[0].start_line, 12)
         self.assertEqual(state.findings[0].end_line, 18)
+
+    def test_unicode_chinese_titles_avoid_fingerprint_collision_and_false_dedup(self) -> None:
+        self.assertEqual(slugify_claim("Token Race Condition!"), "token-race-condition")
+        self.assertEqual(slugify_claim("foo_bar__baz"), "foo-bar-baz")
+        self.assertEqual(slugify_claim("a _ b"), "a-b")
+
+        zh_a = "中文标题导致缺陷指纹碰撞误去重"
+        zh_b = "并发刷新导致有效会话提前失效"
+        slug_a = slugify_claim(zh_a)
+        slug_b = slugify_claim(zh_b)
+        self.assertEqual(slug_a, zh_a)
+        self.assertEqual(slug_b, zh_b)
+        self.assertEqual(slugify_claim(f"  {zh_a}！"), slug_a)
+        self.assertEqual(slugify_claim(slug_a, max_len=0), slug_a)
+        self.assertEqual(slugify_claim("Ｔｏｋｅｎ_校验失败！"), "token-校验失败")
+
+        fp_a = compute_finding_fp("core/fingerprints.py", "slugify_claim", "contract", zh_a)
+        fp_b = compute_finding_fp("core/fingerprints.py", "slugify_claim", "contract", zh_b)
+        self.assertNotEqual(fp_a, fp_b)
+        self.assertRegex(fp_a, r"^[0-9a-f]{12}$")
+        self.assertRegex(fp_b, r"^[0-9a-f]{12}$")
+
+        # End-to-end Pass 2 check: distinct Chinese titles on the same file/symbol/category
+        # must neither collide as duplicates nor be falsely rejected as already_dismissed.
+        dismissed_prior = ReviewState(
+            round=1,
+            last_reviewed_commit="aaa111",
+            summary_comment_id=None,
+            outside_diff_comment_id=None,
+            findings=[
+                TrackedFinding(
+                    id="F-001",
+                    fp=fp_a,
+                    file="core/fingerprints.py",
+                    start_line=10,
+                    end_line=12,
+                    severity="P1",
+                    category="contract",
+                    title=zh_a,
+                    claim="先前已异议的中文缺陷。",
+                    diff_scope="in_diff",
+                    status="dismissed",
+                    round_introduced=1,
+                )
+            ],
+        )
+        p1_findings = [
+            _make_pass1(
+                temp_id="S01-01",
+                file="core/fingerprints.py",
+                start_line=40,
+                end_line=45,
+                severity="P1",
+                category="contract",
+                title=zh_b,
+                claim="另一条不同中文标题的缺陷。",
+                evidence_symbols=["slugify_claim"],
+            ),
+            _make_pass1(
+                temp_id="S01-02",
+                file="core/fingerprints.py",
+                start_line=80,
+                end_line=85,
+                severity="P1",
+                category="contract",
+                title="空值返回未校验导致运行时异常",
+                claim="第三条不同中文标题的缺陷。",
+                evidence_symbols=["slugify_claim"],
+            ),
+        ]
+        verdicts = [
+            Pass2Verdict(temp_id="S01-01", verdict="CONFIRMED", severity="P1", rationale="已核实"),
+            Pass2Verdict(temp_id="S01-02", verdict="CONFIRMED", severity="P1", rationale="已核实"),
+        ]
+        updated, validated = apply_pass2_verdicts(
+            pass1_findings=p1_findings,
+            verdicts=verdicts,
+            prior_updates={},
+            prior_state=dismissed_prior,
+            incremental=False,
+        )
+        self.assertEqual([v.verdict for v in validated], ["CONFIRMED", "CONFIRMED"])
+        self.assertEqual([v.reason_code for v in validated], [None, None])
+        open_new = [f for f in updated if f.status == "open"]
+        self.assertEqual(len(open_new), 2)
+        self.assertNotEqual(open_new[0].fp, open_new[1].fp)
 
     def test_parse_dismiss_commands_ignores_markdown_quotes_code_and_prose(self) -> None:
         body = (
