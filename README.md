@@ -1,51 +1,53 @@
 # code-swarm-review
 
-Two-skill, graph-backed, strictly converging AI code review system built on a zero-dependency Python 3.10+ deterministic core (`core/`), local code-graph intelligence via `codebase-memory-mcp`, and a pluggable `SCMAdapter` interface for GitHub and internal intranet Git platforms.
+图增强、两阶段强收敛 AI 代码审查双 Skill 系统，基于零外部运行时依赖的 Python 3.10+ 确定性核心（`core/`）、本地代码图谱能力（`codebase-memory-mcp`）以及面向 GitHub 与内网 Git 平台的可插拔 `SCMAdapter` 适配层构建。
 
-## Overview
+> **语言约定**：本项目全部文档及由本系统驱动的 AI 代理问答、对话交互、PR 审查总结、缺陷说明与反馈分类说明，均**默认使用简体中文**（除非用户明确要求其他语言）；代码标识符、CLI 参数、JSON 字段名与机器协议枚举值保持原格式。
 
-- **`swarm-review` (Skill 1)**: Reviews PRs/MRs in isolated temporary `git worktree` checkouts (when `HEAD != pr.head_sha`), slices diffs deterministically with `codebase-memory-mcp` coupling (`<= 10` files and `< 500` diff lines per slice), runs parallel Pass 1 recall subagents into JSON files, runs Pass 2 strict filter-only adversarial falsification, computes a deterministic `1–5` confidence score, publishes Greptile-style comments with hidden HTML convergence fingerprints, and conditionally calls `approve_pr` at `5/5`.
-- **`review-feedback-sync` (Skill 2)**: Daily feedback-mining skill that harvests merged PR findings, replies, reactions, and squash/rebase-safe adoption evidence on a target branch, updates `.csr/noise-memory.json` and the auto-managed block in `.csr/rules.md` idempotently (never suppressing `P0`), and writes a daily digest plus a ready-to-use `.commit-msg.txt`.
-- **Pluggable SCM Layer (`core/scm/`)**: Built-in `GitHubAdapter` (`gh` CLI) plus a clean `SCMAdapter` ABC, capability degradation matrix, and reusable contract test suite for intranet Git platforms.
+## 核心概览
 
-## Architecture
+- **`swarm-review`（Skill 1）**：在隔离的临时 `git worktree` 检出目录中审查 PR/MR（当本地 `HEAD != pr.head_sha` 或工作区不干净时自动隔离），结合 `codebase-memory-mcp` 图耦合边执行确定性切片（每个切片严格满足 `<= 10` 个文件且 `< 500` 行变更），并行运行 Pass 1 高召回子代理输出 JSON 文件，再由 Pass 2 执行严格仅过滤的对抗证伪，计算确定性 `1–5` 置信度评分，发布带隐藏 HTML 收敛指纹的结构化 Markdown 审查评论，并在 `5/5` 且满足全部安全护栏时调用 `approve_pr`。
+- **`review-feedback-sync`（Skill 2）**：每日反馈同步与自学习 Skill，面向目标分支采集已合并 PR 的历史审查发现、开发者回复、表情反应以及防 squash/rebase 污染的采纳证据，幂等更新 `.csr/noise-memory.json` 与 `.csr/rules.md` 中的自动维护区块（永不抑制 `P0`），并生成每日反馈摘要与可直接用于提交的 `.commit-msg.txt`。
+- **可插拔 SCM 适配层（`core/scm/`）**：内置 `GitHubAdapter`（基于 `gh` CLI），同时提供清晰的 `SCMAdapter` 抽象基类、平台能力降级矩阵以及可复用的内网 Git 平台契约测试套件。
+
+## 系统架构
 
 ```text
 +-----------------------------------+    +--------------------------------------+
 |  Skill 1: swarm-review            |    |  Skill 2: review-feedback-sync       |
-|  - Pass 1 parallel slice recall   |    |  - classify-feedback.md              |
-|  - Pass 2 filter-only verifier    |    |    (ADOPTED/DISMISSED/DISPUTED/      |
+|  - Pass 1 并行切片高召回           |    |  - classify-feedback.md              |
+|  - Pass 2 仅过滤对抗证伪           |    |    (ADOPTED/DISMISSED/DISPUTED/      |
 +-----------------+-----------------+    |     IGNORED)                         |
                   |                      +------------------+-------------------+
                   v                                         v
 +------------------------------------------------------------------------------------+
-|                        python3 -m core.cli  (Python 3.10+ stdlib)                  |
+|                        python3 -m core.cli  (Python 3.10+ 标准库)                   |
 | preflight | slice | validate-pass2 | publish | cleanup | sync-fetch | memory-update|
 +--------+-----------------------------------+---------------------------------------+
          |                                   |
          v                                   v
 +------------------------+       +----------------------------------------------+
 | codebase-memory-mcp    |       | SCMAdapter (core/scm/base.py)                |
-| - index_repository     |       | - Built-in: GitHubAdapter (`gh` CLI)         |
-| - detect_changes       |       | - Plugin: `module:ClassName` via config      |
-| - trace_path / query   |       | - Capabilities & graceful degradation        |
+| - index_repository     |       | - 内置: GitHubAdapter (`gh` CLI)              |
+| - detect_changes       |       | - 插件: 通过配置加载 `module:ClassName`        |
+| - trace_path / query   |       | - 能力声明与优雅降级                           |
 +------------------------+       +----------------------------------------------+
 ```
 
-## Prerequisites
+## 前置依赖
 
-- **Python 3.10+** (standard library only; no `pip install` dependencies)
-- **`git`** with `git worktree` support
-- **`gh` CLI** (authenticated) for the built-in GitHub SCM adapter (intranet teams can replace this with a custom `SCMAdapter` plugin)
-- **`codebase-memory-mcp`** configured in your agent host for local graph indexing and multi-hop tracing
+- **Python 3.10+**（仅使用 Python 标准库，无需 `pip install` 任何第三方依赖）
+- **`git`**（需支持 `git worktree`）
+- **`gh` CLI**（已完成登录认证，仅内置 GitHub SCM 适配器需要；内网团队可替换为自定义 `SCMAdapter` 插件）
+- **`codebase-memory-mcp`**（已在 Agent 宿主中配置，用于本地代码图谱索引与多跳调用链追踪）
 
-## Installation
+## 安装配置
 
-The two skill definitions live in `skills/swarm-review` and `skills/review-feedback-sync` (`.agents/` is gitignored so local agent skill symlinks stay out of version control).
+两个 Skill 的定义分别位于 `skills/swarm-review` 与 `skills/review-feedback-sync`（`.agents/` 已加入 `.gitignore`，避免本机软链接进入版本控制）。
 
-### Global or Project-Local Symlink
+### 全局或项目级软链接
 
-To make both skills available globally in every repository on your machine, symlink them into `~/.agents/skills/` (or into a repo's gitignored `.agents/skills/`):
+如需在当前机器的所有仓库中全局使用这两个 Skill，可将其软链接到 `~/.agents/skills/`（或软链接到目标仓库已忽略的 `.agents/skills/` 中）：
 
 ```bash
 git clone <repo-url> ~/code/code-swarm-review
@@ -54,17 +56,17 @@ ln -s ~/code/code-swarm-review/skills/swarm-review ~/.agents/skills/swarm-review
 ln -s ~/code/code-swarm-review/skills/review-feedback-sync ~/.agents/skills/review-feedback-sync
 ```
 
-When invoking `python3 -m core.cli` from another repository, pass `PYTHONPATH=~/code/code-swarm-review` (or run from the `code-swarm-review` directory with `--repo-root /path/to/repo`).
+在其他仓库中调用 `python3 -m core.cli` 时，传入 `PYTHONPATH=~/code/code-swarm-review`（或在 `code-swarm-review` 目录下执行并传入 `--repo-root /path/to/repo`）。
 
-## Target Repository Configuration (`.csr/`)
+## 被审查仓库配置（`.csr/`）
 
-Committed files inside the reviewed repository (always read from the PR **base branch** during `swarm-review` so a PR cannot weaken its own review or auto-approve policy):
+需要提交到被审查仓库中的持久化文件（在 `swarm-review` 执行期间**始终从 PR 的 base 分支读取**，防止 PR 通过修改 `.csr/` 削弱自身审查或自动批准策略）：
 
-- `.csr/config.json` — SCM provider, auto-approve policy, memory thresholds, ignore patterns, concurrency, and optional Pass 2 model override
-- `.csr/rules.md` — human-authored review rules plus the auto-managed block delimited by `<!-- csr:auto-rules:start -->` and `<!-- csr:auto-rules:end -->`
-- `.csr/noise-memory.json` — idempotent cross-PR pattern counters, `processed_findings`, and `false_positive_calibration`
+- `.csr/config.json`：SCM 适配器配置、自动批准策略、记忆抑制阈值、忽略规则、并发度及可选的 Pass 2 模型覆写。
+- `.csr/rules.md`：团队人工编写的审查规范，以及由 `<!-- csr:auto-rules:start -->` 和 `<!-- csr:auto-rules:end -->` 包裹的自动维护区块。
+- `.csr/noise-memory.json`：幂等的跨 PR 噪音模式计数器、`processed_findings` 与 `false_positive_calibration`。
 
-Gitignored ephemeral run directories (add to `.gitignore`):
+需加入 `.gitignore` 的临时运行目录：
 
 ```gitignore
 .csr/worktrees/
@@ -73,7 +75,7 @@ Gitignored ephemeral run directories (add to `.gitignore`):
 .csr/reports/
 ```
 
-### `.csr/config.json` Reference
+### `.csr/config.json` 参数参考
 
 ```json
 {
@@ -118,39 +120,39 @@ Gitignored ephemeral run directories (add to `.gitignore`):
 }
 ```
 
-| Field | Default | Purpose |
+| 字段 | 默认值 | 说明 |
 | --- | --- | --- |
-| `scm.provider` | `"github"` | Registered SCM provider name |
-| `scm.plugin_module` | `null` | Optional `package.module:ClassName` external `SCMAdapter` plugin |
-| `scm.options` | `{}` | Adapter-specific options passed to `cls(repo_root=..., options=...)` |
-| `auto_approve.enabled` | `true` | Set `false` for comment-only mode |
-| `auto_approve.max_risk` | `"CRITICAL"` | Maximum allowed risk level (`LOW`, `MEDIUM`, `HIGH`, `CRITICAL`) |
-| `auto_approve.exclude_paths` | `[]` | Glob list that always withholds auto-approval even at `5/5` |
-| `memory.dismiss_threshold` | `3` | Non-`P0` suppression threshold for `dismissed + thumbs_down` |
-| `memory.ignore_threshold` | `5` | Non-`P0` suppression threshold for `ignored` when `adopted == 0` |
-| `ignore_patterns` | *(see above)* | POSIX globs excluded from slicing |
-| `strictness` | `2` | Review strictness (`1` = verbose / `in_diff` P2 blocks & posts inline; `2` = balanced default / `P0`–`P1` block, `in_diff` `P2` posts non-blocking inline comments; `3` = critical-only / P2 suppressed) |
-| `pass2_model` | `null` | Optional model hint for Pass 2 adversarial verification |
-| `max_concurrency` | `4` | Maximum parallel Pass 1 slice subagents |
+| `scm.provider` | `"github"` | 已注册的 SCM 平台提供方名称 |
+| `scm.plugin_module` | `null` | 可选外部 `SCMAdapter` 插件路径，格式为 `package.module:ClassName` |
+| `scm.options` | `{}` | 透传给 `cls(repo_root=..., options=...)` 的适配器专属参数 |
+| `auto_approve.enabled` | `true` | 设为 `false` 时切换为仅评论模式（永不自动批准） |
+| `auto_approve.max_risk` | `"CRITICAL"` | 允许自动批准的最高图风险等级（`LOW`、`MEDIUM`、`HIGH`、`CRITICAL`） |
+| `auto_approve.exclude_paths` | `[]` | 命中这些 glob 路径（含重命名旧/新路径）时，即便 `5/5` 也不自动批准 |
+| `memory.dismiss_threshold` | `3` | 非 `P0` 模式的 `dismissed + thumbs_down` 抑制晋升阈值 |
+| `memory.ignore_threshold` | `5` | 非 `P0` 模式在 `adopted == 0` 时的 `ignored` 抑制晋升阈值 |
+| `ignore_patterns` | *（见上）* | 切片时排除的 POSIX glob 路径规则 |
+| `strictness` | `2` | 审查严格度（`1` = 详细模式，`in_diff` `P2` 阻塞合并并发布行内评论；`2` = 平衡默认，`P0`–`P1` 阻塞合并，`in_diff` `P2` 发布非阻塞行内评论；`3` = 仅关键问题，确定性抑制全部 `P2`） |
+| `pass2_model` | `null` | 可选的 Pass 2 对抗验证模型提示（用于模型反转） |
+| `max_concurrency` | `4` | Pass 1 切片子代理的最大并发数 |
 
-## Running Skill 1: `swarm-review`
+## 运行 Skill 1：`swarm-review`
 
-Ask your agent to run `swarm-review` on a PR reference (e.g., PR `128` in `/path/to/repo`). Under the hood, the skill executes:
+直接向你的 AI 代理下达指令，对指定 PR 执行 `swarm-review`（例如审查 `/path/to/repo` 中的 PR `128`）。该 Skill 在底层依次执行以下步骤：
 
-1. `python3 -m core.cli preflight --pr <pr-ref> --repo-root <repo-root>` (`--full` forces full diff; `--keep-worktree` keeps temp checkout)
-2. `codebase-memory-mcp` indexing + `detect_changes` / `trace_path` / `query_graph` / `get_file_outline`
+1. `python3 -m core.cli preflight --pr <pr-ref> --repo-root <repo-root>`（`--full` 强制全量 diff；`--keep-worktree` 保留临时检出目录）
+2. 调用 `codebase-memory-mcp` 建立图索引并执行 `detect_changes` / `trace_path` / `query_graph` / `get_file_outline`
 3. `python3 -m core.cli slice --diff-file ... --out ... --graph-edges ... --outlines ... --repo-root ... --base-sha ...`
-4. Parallel Pass 1 subagents writing `<run_dir>/pass1/<slice_id>.json`
-5. Pass 2 filter-only adversarial falsification writing `<run_dir>/pass2/verdicts.json`
+4. 并行调度 Pass 1 子代理，写入 `<run_dir>/pass1/<slice_id>.json`
+5. 运行 Pass 2 仅过滤对抗证伪，写入 `<run_dir>/pass2/verdicts.json`
 6. `python3 -m core.cli validate-pass2 --preflight ... --pass1-dir ... --verdicts ... --risk-level ... --out ...`
 7. `python3 -m core.cli publish --preflight ... --final ... --summary-text ... [--mermaid-file ...] --out ...`
-8. `python3 -m core.cli cleanup --preflight ...` + `codebase-memory-mcp` `delete_project` on temporary graph indexes
+8. `python3 -m core.cli cleanup --preflight ...` + 调用 `codebase-memory-mcp` 的 `delete_project` 清理临时图索引
 
-See [`skills/swarm-review/SKILL.md`](skills/swarm-review/SKILL.md) for full contracts, scoring rules, and tiered dismissal authority (`P0` cannot be self-dismissed by the PR author).
+完整的执行契约、评分规则与分级异议权限（PR 作者不可自消 `P0`）详见 [`skills/swarm-review/SKILL.md`](skills/swarm-review/SKILL.md)。
 
-## Scheduling Skill 2: `review-feedback-sync` Daily via Cron
+## 通过 Cron 每日定时运行 Skill 2：`review-feedback-sync`
 
-Skill 2 writes updated `.csr/noise-memory.json`, `.csr/rules.md`, `.csr/reports/<date>-<safe_branch>.md`, and `.csr/reports/<date>-<safe_branch>.commit-msg.txt` locally without pushing. Wrap it in a cron script that invokes your agent CLI and handles git commit/push/PR creation:
+Skill 2 仅在本地更新 `.csr/noise-memory.json`、`.csr/rules.md`、`.csr/reports/<date>-<safe_branch>.md` 与 `.csr/reports/<date>-<safe_branch>.commit-msg.txt`，不在内部执行推送。可按如下方式用外层 Cron 脚本调用 Agent CLI 并处理 Git 提交、推送或创建 PR：
 
 ```bash
 #!/usr/bin/env bash
@@ -162,53 +164,53 @@ BRANCH="main"
 DATE="$(date -u +%F)"
 SAFE_BRANCH="${BRANCH//\//__}"
 
-# 1. Harvest merged PR feedback (squash/rebase-safe)
+# 1. 采集已合并 PR 反馈（防 squash/rebase 污染）
 PYTHONPATH="$CSR_HOME" python3 -m core.cli sync-fetch \
   --target-branch "$BRANCH" \
   --date "$DATE" \
   --tz-offset "Z" \
   --repo-root "$REPO_ROOT"
 
-# 2. Run your agent with skills/review-feedback-sync/prompts/classify-feedback.md
-#    to produce .csr/feedback/${DATE}-${SAFE_BRANCH}.classified.json
+# 2. 使用 skills/review-feedback-sync/prompts/classify-feedback.md 调用代理
+#    生成 .csr/feedback/${DATE}-${SAFE_BRANCH}.classified.json
 
-# 3. Idempotently update noise memory, rules.md, and daily digest
+# 3. 幂等更新噪音记忆、rules.md 与每日反馈报告
 PYTHONPATH="$CSR_HOME" python3 -m core.cli memory-update \
   --classified "$REPO_ROOT/.csr/feedback/${DATE}-${SAFE_BRANCH}.classified.json" \
   --target-branch "$BRANCH" \
   --date "$DATE" \
   --repo-root "$REPO_ROOT"
 
-# 4. External wrapper commits/pushes using generated commit message if changed
+# 4. 如有变更，由外层包装脚本使用自动生成的提交说明进行提交与推送
 if [[ -n "$(git -C "$REPO_ROOT" status --porcelain -- .csr/noise-memory.json .csr/rules.md)" ]]; then
   git -C "$REPO_ROOT" add .csr/noise-memory.json .csr/rules.md
   git -C "$REPO_ROOT" commit -F "$REPO_ROOT/.csr/reports/${DATE}-${SAFE_BRANCH}.commit-msg.txt"
-  # Push or open a PR according to your repo policy
+  # 按仓库策略执行 push 或创建 PR
 fi
 ```
 
-Example crontab entry (runs daily at 02:00 UTC):
+Crontab 配置示例（每日 UTC 02:00 运行）：
 
 ```cron
 0 2 * * * /usr/local/bin/csr-daily-sync.sh >> /var/log/csr-daily-sync.log 2>&1
 ```
 
-See [`skills/review-feedback-sync/SKILL.md`](skills/review-feedback-sync/SKILL.md) for the full skill contract and P0 protection guarantees.
+完整的 Skill 契约与 `P0` 永不抑制保障详见 [`skills/review-feedback-sync/SKILL.md`](skills/review-feedback-sync/SKILL.md)。
 
-## Running Tests
+## 运行测试
 
 ```bash
-# Fast local inner loop (syntax, architecture/contract guards, wiki check, unittest)
+# 秒级本地内循环（语法检查、架构与契约守卫、Wiki 检查、全量单测）
 python3 scripts/check.py
 
-# Full verification with strict warnings, property invariants, and verify-pass-tree stamp
+# 全量严格验收（严格告警模式、属性对抗测试、零残留门禁并写入 verify-pass-tree 印章）
 python3 scripts/verify.py
 ```
 
-For targeted runs without wrapper scripts: `python3 -W error -m unittest discover -s tests -v`.
+如需不通过包装脚本直接定点运行测试：`python3 -W error -m unittest discover -s tests -v`。
 
-## Documentation & Intranet Integration
+## 文档与内网集成
 
-- Evergreen project wiki: [`docs/wiki/index.md`](docs/wiki/index.md)
-- Engineering rules & architecture map: [`AGENTS.md`](AGENTS.md)
-- Intranet SCM adapter guide: [`docs/intranet-adapter-guide.md`](docs/intranet-adapter-guide.md)
+- 项目常青知识库目录：[`docs/wiki/index.md`](docs/wiki/index.md)
+- 工程规范与架构分层地图：[`AGENTS.md`](AGENTS.md)
+- 内网 SCM 适配器开发指南：[`docs/intranet-adapter-guide.md`](docs/intranet-adapter-guide.md)

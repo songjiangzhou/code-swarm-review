@@ -1,27 +1,32 @@
 ---
 name: swarm-review
-description: Use when reviewing a pull request or merge request, re-reviewing after author fixes or comment dismissals, or checking merge readiness across multi-file diffs, including repositories using internal Git platforms.
+description: Use when 需要审查 Pull Request 或 Merge Request、在作者修复或异议后进行复审，或针对多文件 Diff 检查合并就绪度（包括使用内网 Git 平台的仓库）时使用。
 ---
 
-# Swarm Review
+# Swarm Review（图增强两阶段强收敛 PR 审查）
 
-Graph-backed, two-pass, strictly converging PR review orchestrated through `python3 -m core.cli` and `codebase-memory-mcp`.
+基于 `python3 -m core.cli` 与 `codebase-memory-mcp` 编排的图增强、两阶段、强收敛代码审查工作流。
 
-**Violating the letter of the rules is violating the spirit of the rules.**
+**违反规则字面要求即等同于违反规则精神。**
 
-## Core Architecture
+## 语言要求
 
-- **SCM Decoupling**: Every Git-hosting operation goes through `python3 -m core.cli` (`SCMAdapter`). Never hardcode `gh` commands or ad-hoc `git fetch` / `git worktree` commands.
-- **Hard Slice Bounds**: `python3 -m core.cli slice` enforces `<= 10` files and `< 500` diff lines (`max_lines=499`) per slice deterministically. Never slice manually by domain or arbitrary estimate.
-- **Two-Pass Separation**: Pass 1 maximizes recall and writes JSON files; Pass 2 is **strictly filter-only** adversarial falsification and never invents new findings.
-- **Base-Branch Policy**: Configuration, rules, and noise memory are loaded from the PR's base branch via `preflight.json`, never from the PR head branch.
-- **Cleanup Guarantee**: Temporary detached worktrees and temporary `codebase-memory-mcp` project indexes are always cleaned up on exit (success or failure).
+- **全程使用简体中文**：在整个审查流程中，与用户的**一切问答、进度汇报、异常说明、最终结论**，以及写入 `<run_dir>/summary.txt` 的 PR 总结、Mermaid 图标签、Pass 1 缺陷描述和 Pass 2 证伪依据，**必须默认使用简体中文**（除非用户明确要求其他语言）。
+- **保持机器协议字段原格式**：CLI 命令与参数、代码标识符、文件路径、JSON 键名、协议枚举值（如 `P0`/`P1`/`P2`、`FULL`/`INCREMENTAL`、`in_diff`/`outside_diff`、`CONFIRMED`/`REJECTED`、`reason_code`、`dismiss <ID>: <reason>` 以及 `<!-- csr:... -->` 标签）保持原格式，不得翻译。
 
-## Pipeline
+## 核心架构约束
 
-Set `CSR_HOME` to the `code-swarm-review` repository path and pass `PYTHONPATH="$CSR_HOME"` when invoking `python3 -m core.cli` from outside `CSR_HOME`.
+- **SCM 平台解耦**：一切 Git 托管平台操作必须通过 `python3 -m core.cli`（`SCMAdapter`）完成。严禁硬编码 `gh` 命令或私自执行临时 `git fetch` / `git worktree` 命令。
+- **确定性切片硬边界**：`python3 -m core.cli slice` 确定性强制每个切片满足 `<= 10` 个文件且 `< 500` 行变更（`max_lines=499`）。严禁按业务模块手工拆分或估算切片。
+- **两阶段严格隔离**：Pass 1 专注高召回并输出 JSON 文件；Pass 2 **严格仅做过滤与对抗证伪**，绝不发明新发现。
+- **基线分支策略安全**：配置、审查规则与噪音记忆统一由 `preflight.json` 从 PR 的 base 分支读取，严禁信任 PR head 分支上的 `.csr/` 文件。
+- **强制清理保障**：无论成功还是失败退出，临时 detached worktree 与临时 `codebase-memory-mcp` 图索引都必须清理干净。
 
-### Step 0: Preflight, Checkout & State Sync
+## 审查流水线
+
+从 `code-swarm-review` 仓库外部调用 `python3 -m core.cli` 时，将 `CSR_HOME` 设为本仓库路径，并传入 `PYTHONPATH="$CSR_HOME"`。
+
+### Step 0：Preflight、工作区检出与状态同步
 
 ```bash
 PYTHONPATH="$CSR_HOME" python3 -m core.cli preflight \
@@ -29,27 +34,27 @@ PYTHONPATH="$CSR_HOME" python3 -m core.cli preflight \
   --repo-root <repo-root>
 ```
 
-Optional flags: `--full` (force `FULL` diff on Round 2+), `--provider <name>` (override SCM provider), `--trust-working-tree-plugin` (allow executing an unverified working-tree `scm.plugin_module` before `base_sha` is fetched), `--keep-worktree` (preserve temp worktree after cleanup), `--out <path>` (override output path).
+可选参数：`--full`（在第 2 轮及以上强制全量 `FULL` diff）、`--provider <name>`（覆盖 SCM 提供方）、`--trust-working-tree-plugin`（允许在拉取 `base_sha` 之前执行未校验的工作区 `scm.plugin_module`）、`--keep-worktree`（清理时保留临时 worktree）、`--out <path>`（自定义输出路径）。
 
-Read the emitted `preflight.json` (default: `<repo-root>/.csr/runs/pr-<pr_key>/round-<round>/preflight.json`). Record:
-- `run_dir`: parent directory of `preflight.json`
-- `round`, `mode` (`FULL` or `INCREMENTAL`)
-- `pr_info.base_sha`, `pr_info.head_sha`
-- `checkout.checkout_path`, `checkout.is_temporary`, `checkout.graph_project_name`, `checkout.keep_worktree`
-- `config` (base-branch `.csr/config.json`), `base_rules_md` (base-branch `.csr/rules.md`), `base_noise_memory` (base-branch `.csr/noise-memory.json`)
-- `prior_state` (synced `<!-- csr:state -->`, `<!-- csr:finding -->`, and tiered dismissals including `author_disputed_p0`)
-- `diff_path` (incremental diff in Round 2+ when available, otherwise `full.diff`) and `full_diff_path`
+读取生成的 `preflight.json`（默认路径：`<repo-root>/.csr/runs/pr-<pr_key>/round-<round>/preflight.json`），记录以下关键字段：
+- `run_dir`：`preflight.json` 所在目录
+- `round`、`mode`（`FULL` 或 `INCREMENTAL`）
+- `pr_info.base_sha`、`pr_info.head_sha`
+- `checkout.checkout_path`、`checkout.is_temporary`、`checkout.graph_project_name`、`checkout.keep_worktree`
+- `config`（基线分支 `.csr/config.json`）、`base_rules_md`（基线分支 `.csr/rules.md`）、`base_noise_memory`（基线分支 `.csr/noise-memory.json`）
+- `prior_state`（已同步的 `<!-- csr:state -->`、`<!-- csr:finding -->` 及分级异议状态，含 `author_disputed_p0`）
+- `diff_path`（第 2 轮及以上且可用时为增量 diff，否则为 `full.diff`）与 `full_diff_path`
 
-### Step 1: Graph Indexing & Deterministic Slicing
+### Step 1：图索引与确定性切片
 
-Run every `codebase-memory-mcp` indexing and query call against `checkout.checkout_path` (never a dirty main branch when `checkout.is_temporary` is `true`).
+所有 `codebase-memory-mcp` 索引与查询均须针对 `checkout.checkout_path` 执行（当 `checkout.is_temporary` 为 `true` 时，绝不对脏主工作区建索引）。
 
-1. Check index state with `index_status` / `check_index_coverage` for `checkout.graph_project_name`.
-2. If missing or stale, run `index_repository` on `checkout.checkout_path` under project name `checkout.graph_project_name` (poll `index_status` if running asynchronously).
-3. If `codebase-memory-mcp` is unavailable, run Step 4 cleanup and stop with a clear error. Only run without graph edges if the user explicitly approves degraded directory-proximity slicing by passing `--allow-no-graph` to `core.cli slice` (which records a visible warning in `slices.json` and the PR summary).
-4. Call `detect_changes`, `trace_path`, and `query_graph` to inspect blast radius, coupling edges, and change risk (`LOW`, `MEDIUM`, `HIGH`, or `CRITICAL`). For any changed file with `>= 500` diff lines, also call `get_file_outline`.
-5. Export coupling metadata and outlines:
-   - `<run_dir>/graph_edges.json` — JSON array (or `{"edges": [...]}`) of objects:
+1. 使用 `index_status` / `check_index_coverage` 检查 `checkout.graph_project_name` 的索引状态。
+2. 若索引缺失或过期，在 `checkout.checkout_path` 上以项目名 `checkout.graph_project_name` 运行 `index_repository`（若异步运行则等待或检查 `index_status`）。
+3. 若 `codebase-memory-mcp` 不可用，立即执行 Step 4 清理并用中文向用户报错停止。仅当用户明确同意降级为目录邻近度切片时，才允许向 `core.cli slice` 传入 `--allow-no-graph`（这会在 `slices.json` 与 PR 总结中写入可见告警）。
+4. 调用 `detect_changes`、`trace_path` 与 `query_graph` 分析影响面、耦合边与变更风险等级（`LOW`、`MEDIUM`、`HIGH` 或 `CRITICAL`）。对任意变更行数 `>= 500` 的文件，额外调用 `get_file_outline`。
+5. 导出图耦合元数据与大文件大纲：
+   - `<run_dir>/graph_edges.json`：对象数组（或 `{"edges": [...]}`），示例如下：
      ```json
      [
        {
@@ -61,14 +66,14 @@ Run every `codebase-memory-mcp` indexing and query call against `checkout.checko
        }
      ]
      ```
-     Optional field: `"risk_labels": ["auth", "concurrency"]`.
-   - `<run_dir>/outlines.json` — JSON object mapping repo-relative file path to outline entries containing `"start_line"` (integer) or `"line"` (write `{}` if no changed file has `>= 500` diff lines):
+     可选字段：`"risk_labels": ["auth", "concurrency"]`。
+   - `<run_dir>/outlines.json`：以仓库相对路径为键，映射到含整数 `"start_line"` 或 `"line"` 的大纲项列表（若没有变更行数 `>= 500` 的文件，写入 `{}`）：
      ```json
      {
        "src/billing/engine.py": [{"start_line": 120}, {"start_line": 310}]
      }
      ```
-6. Run deterministic slicing (always pass `--base-sha <pr_info.base_sha>` so `ignore_patterns` come from the base branch):
+6. 执行确定性切片（必须传入 `--base-sha <pr_info.base_sha>`，确保 `ignore_patterns` 来自基线分支）：
 
 ```bash
 PYTHONPATH="$CSR_HOME" python3 -m core.cli slice \
@@ -80,39 +85,39 @@ PYTHONPATH="$CSR_HOME" python3 -m core.cli slice \
   --base-sha <pr_info.base_sha>
 ```
 
-Confirm `<run_dir>/slices.json` exists and verify `slice_count` and `total_diff_lines` from stdout. Every emitted slice is guaranteed to have `1 <= len(files) <= 10` and `1 <= diff_lines <= 499`. `core.cli slice` exits non-zero if `--graph-edges` is omitted unless `--allow-no-graph` is explicitly passed.
+确认 `<run_dir>/slices.json` 已生成，并从标准输出核对 `slice_count` 与 `total_diff_lines`。每个输出的切片均确定性保证 `1 <= len(files) <= 10` 且 `1 <= diff_lines <= 499`。若省略 `--graph-edges` 且未显式传入 `--allow-no-graph`，`core.cli slice` 会非零退出。
 
-### Step 2: Pass 1 — Parallel Subagent Recall
+### Step 2：Pass 1 — 并行子代理高召回
 
-1. Always create the output directory first so `validate-pass2` succeeds even on zero-slice diffs:
+1. 先创建输出目录，确保即使零切片 diff 也能让 `validate-pass2` 正常执行：
 
 ```bash
 mkdir -p <run_dir>/pass1
 ```
 
-2. If `<run_dir>/slices.json` has `"slices": []` (e.g., only ignored/lockfile/binary files or an empty incremental diff), skip Pass 1 dispatch and proceed directly to Step 3 with the empty `<run_dir>/pass1/` directory so Pass 2 still evaluates `prior_updates` and `validate-pass2` completes cleanly.
-3. Otherwise, for each slice in `<run_dir>/slices.json`, dispatch one subagent (parallel up to `config.max_concurrency`, default `4`) using `prompts/pass1-slice-reviewer.md`.
-4. Give each subagent only:
-   - Its single `slice` object from `slices.json`
-   - `checkout.checkout_path` and `checkout.graph_project_name`
-   - `mode` (`FULL` or `INCREMENTAL`)
-   - Output file path: `<run_dir>/pass1/<slice_id>.json`
-5. Wait until every slice has written `<run_dir>/pass1/<slice_id>.json` matching the `Pass1Finding` contract (clean slices write `{"slice_id": "<slice_id>", "findings": []}`).
+2. 若 `<run_dir>/slices.json` 中 `"slices": []`（例如仅修改了忽略文件/锁文件/二进制文件，或增量 diff 为空），跳过 Pass 1 分发并带着空的 `<run_dir>/pass1/` 直接进入 Step 3，以便 Pass 2 仍能复核 `prior_updates` 并完成 `validate-pass2`。
+3. 否则，按 `<run_dir>/slices.json` 中的每个切片各派发一个子代理（并发度上限为 `config.max_concurrency`，默认 `4`），使用 `prompts/pass1-slice-reviewer.md`。
+4. 仅向每个子代理提供：
+   - `slices.json` 中对应的单个 `slice` 对象
+   - `checkout.checkout_path` 与 `checkout.graph_project_name`
+   - `mode`（`FULL` 或 `INCREMENTAL`）
+   - 目标输出文件路径：`<run_dir>/pass1/<slice_id>.json`
+5. 等待全部切片写出符合 `Pass1Finding` 契约的 `<run_dir>/pass1/<slice_id>.json`（无缺陷切片同样必须写出 `{"slice_id": "<slice_id>", "findings": []}`）。
 
-### Step 3: Pass 2 — Filter-Only Adversarial Falsification
+### Step 3：Pass 2 — 仅过滤对抗证伪
 
-1. Dispatch a Pass 2 verifier subagent (using `config.pass2_model` when configured and supported by the host runtime) with `prompts/pass2-adversarial.md`.
-2. Give Pass 2:
-   - All files in `<run_dir>/pass1/*.json`
-   - `preflight.json` (`mode`, `prior_state`, `base_rules_md`, `base_noise_memory`, `checkout`)
-   - `checkout.checkout_path` and `checkout.graph_project_name`
-   - Output file path: `<run_dir>/pass2/verdicts.json`
-3. Pass 2 ONLY emits `CONFIRMED` / `REJECTED` verdicts for `temp_id` entries from `<run_dir>/pass1/*.json` plus `prior_updates` (`"addressed"` or `"still_open"`) for open findings in `prior_state.findings`. Pass 2 NEVER adds new findings.
-4. Wait until `<run_dir>/pass2/verdicts.json` is written.
+1. 派发单个 Pass 2 验证子代理（当 `config.pass2_model` 已配置且宿主运行时支持时使用对应模型），提示词使用 `prompts/pass2-adversarial.md`。
+2. 向 Pass 2 提供：
+   - `<run_dir>/pass1/*.json` 全部文件
+   - `preflight.json`（含 `mode`、`prior_state`、`base_rules_md`、`base_noise_memory`、`checkout`）
+   - `checkout.checkout_path` 与 `checkout.graph_project_name`
+   - 目标输出文件路径：`<run_dir>/pass2/verdicts.json`
+3. Pass 2 **只能**针对 `<run_dir>/pass1/*.json` 中存在的 `temp_id` 输出 `CONFIRMED` / `REJECTED` 裁决，并对 `prior_state.findings` 中的未关闭项输出 `prior_updates`（`"addressed"` 或 `"still_open"`）。Pass 2 **严禁**新增任何发现。
+4. 等待 `<run_dir>/pass2/verdicts.json` 写出完成。
 
-### Step 4: Validate, Publish & Clean Up
+### Step 4：确定性校验、发布与强制清理
 
-1. Validate Pass 2 verdicts, apply deterministic guards, compute score (`1–5`), and evaluate auto-approve policy:
+1. 校验 Pass 2 裁决、应用确定性护栏、计算 `1–5` 评分并评估自动批准条件：
 
 ```bash
 PYTHONPATH="$CSR_HOME" python3 -m core.cli validate-pass2 \
@@ -123,22 +128,22 @@ PYTHONPATH="$CSR_HOME" python3 -m core.cli validate-pass2 \
   --out <run_dir>/final.json
 ```
 
-   `validate-pass2` deterministically:
-   - Rejects any `temp_id` absent from Pass 1 (`invented_by_pass2`)
-   - Overrides `noise_suppressed`, `implausible_edge_case`, and `out_of_incremental_scope` when `severity == "P0"` (P0 never-suppress and incremental lock break)
-   - Suppresses `P2` candidates with `below_strictness_threshold` when `config.strictness == 3`
-   - Deduplicates against open (`duplicate`) and dismissed (`already_dismissed`) fingerprints
-   - Computes the deterministic `1–5` confidence score (honoring `config.strictness`) and `auto_approve` decision
+   `validate-pass2` 会确定性执行：
+   - 拦截任何未出现在 Pass 1 中的 `temp_id`（`invented_by_pass2`）
+   - 对 `severity == "P0"` 覆盖 `noise_suppressed`、`implausible_edge_case` 与 `out_of_incremental_scope` 拒绝（保证 `P0` 永不抑制且可打破增量锁）
+   - 当 `config.strictness == 3` 时以 `below_strictness_threshold` 抑制全部 `P2` 候选
+   - 与历史未关闭项（`duplicate`）及已授权异议指纹（`already_dismissed`）去重
+   - 按 `config.strictness` 计算确定性 `1–5` 评分与 `auto_approve` 决策
 
-2. Write `<run_dir>/summary.txt` in concise **Simplified Chinese (简体中文)** Greptile style (keep code identifiers, file paths, and CLI flags verbatim):
-   - 1-sentence high-level overview of what the PR changes
-   - 2–5 short behavior bullets (`<= 25` Chinese chars each)
-   - Optional 1-sentence verification/test note
-   - Do **not** include round-by-round changelogs, finding-ID (`F-xxx`) recaps, or CI tables.
+2. 使用精简的**简体中文**撰写 `<run_dir>/summary.txt`（代码标识符、文件路径与 CLI 参数保留原样）：
+   - 1 句话高层概括本次 PR 的核心变更
+   - 2–5 条简短行为变更要点（每条 `<= 25` 个汉字）
+   - 可选 1 句话验证/测试说明
+   - **不要**包含逐轮变更日志、问题编号（`F-xxx`）复盘或 CI 表格。
 
-   Optionally write `<run_dir>/diagram.mmd` for non-trivial flows only (omit for small diffs): keep to `<= 8` nodes with concise Chinese labels and start with `%%{init: {'theme': 'neutral', 'htmlLabels': false}}%%`.
+   仅在存在较复杂调用流或架构变更时，可选撰写 `<run_dir>/diagram.mmd`（小改动直接省略）：节点数控制在 `<= 8` 个、使用简明中文标签，并以 `%%{init: {'theme': 'neutral', 'htmlLabels': false}}%%` 开头。
 
-3. Render Greptile-style Chinese output (`<!-- csr:state ... -->`, concise inline comments for open `in_diff` findings — `P0`/`P1` plus blocking `P2` at `strictness=1` or non-blocking `P2` at default `strictness=2`, `P0`/`P1` only at `strictness=3`, or `### 行内问题` folded fallback when `supports_inline_comments` is `false` — compact `### 问题清单` summary lines with clickable `[▶](url)` jump links falling back to location + ID when `comment_url` is absent, and a separate `<!-- csr:outside-diff version=1 -->` comment with `dismiss <ID>: <reason>` hint), publish via `SCMAdapter`, and run the live-SHA `approve_pr` gate:
+3. 渲染结构化精简中文 Markdown 审查输出（包含 `<!-- csr:state ... -->`、面向未关闭 `in_diff` 发现的精简行内评论——`strictness=1` 下为 `P0`/`P1` 与阻塞型 `P2`，默认 `strictness=2` 下为阻塞型 `P0`/`P1` 与非阻塞型 `P2`，`strictness=3` 下仅 `P0`/`P1`，当 `supports_inline_comments` 为 `false` 时自动折叠进 `### 行内问题`——主评论中的紧凑单行 `### 问题清单` 带可点击 `[▶](url)` 跳转链接并在缺失 `comment_url` 时回退为位置与编号，以及面向 `outside_diff` 发现、带 `dismiss <ID>: <reason>` 提示的独立 `<!-- csr:outside-diff version=1 -->` 评论），经 `SCMAdapter` 发布并执行线上实时 SHA 的 `approve_pr` 门禁：
 
 ```bash
 PYTHONPATH="$CSR_HOME" python3 -m core.cli publish \
@@ -148,73 +153,73 @@ PYTHONPATH="$CSR_HOME" python3 -m core.cli publish \
   --out <run_dir>/publish.json
 ```
 
-   Add `--mermaid-file <run_dir>/diagram.mmd` when a diagram was written (and optional `--provider <name>` if overriding `preflight.json`'s recorded provider).
+   如生成了 Mermaid 图，追加 `--mermaid-file <run_dir>/diagram.mmd`（如需覆盖 `preflight.json` 中记录的提供方，可追加 `--provider <name>`）。
 
-4. **Always clean up** (even if Steps 1–3 or `publish` failed):
+4. **必须始终执行清理**（即使 Step 1–3 或 `publish` 失败也不例外）：
 
 ```bash
 PYTHONPATH="$CSR_HOME" python3 -m core.cli cleanup \
   --preflight <run_dir>/preflight.json
 ```
 
-   Then, when `checkout.is_temporary` is `true` and `checkout.keep_worktree` is `false`, call `codebase-memory-mcp`'s `delete_project` for `checkout.graph_project_name`.
+   随后，当 `checkout.is_temporary` 为 `true` 且 `checkout.keep_worktree` 为 `false` 时，调用 `codebase-memory-mcp` 的 `delete_project` 删除 `checkout.graph_project_name`。
 
-## Quick Reference
+## 速查表
 
-| Step | Command / Tool | Artifact |
+| 步骤 | 命令 / 工具 | 产物 |
 | --- | --- | --- |
-| 0. Preflight | `python3 -m core.cli preflight --pr <ref> --repo-root <root>` | `<run_dir>/preflight.json`, `full.diff`, optional `incremental.diff` |
-| 1a. Graph | `codebase-memory-mcp`: `index_status`, `check_index_coverage`, `index_repository`, `detect_changes`, `trace_path`, `query_graph`, `get_file_outline` | `<run_dir>/graph_edges.json`, `<run_dir>/outlines.json` |
-| 1b. Slice | `python3 -m core.cli slice --diff-file ... --out ... --graph-edges ... [--allow-no-graph] --outlines ... --repo-root ... --base-sha ...` | `<run_dir>/slices.json` (`<= 10` files, `<= 499` diff lines) |
-| 2. Pass 1 | Parallel subagents (`prompts/pass1-slice-reviewer.md`) | `<run_dir>/pass1/<slice_id>.json` |
-| 3. Pass 2 | Filter-only verifier (`prompts/pass2-adversarial.md`) | `<run_dir>/pass2/verdicts.json` |
-| 4a. Validate | `python3 -m core.cli validate-pass2 --preflight ... --pass1-dir ... --verdicts ... --risk-level ... --out ...` | `<run_dir>/final.json` |
-| 4b. Publish | `python3 -m core.cli publish --preflight ... --final ... --summary-text ... [--mermaid-file ...] --out ...` | `<run_dir>/publish.json` |
-| 4c. Cleanup | `python3 -m core.cli cleanup --preflight ...` + `delete_project(checkout.graph_project_name)` | Temp worktree & graph index removed |
+| 0. Preflight | `python3 -m core.cli preflight --pr <ref> --repo-root <root>` | `<run_dir>/preflight.json`、`full.diff`、可选 `incremental.diff` |
+| 1a. 图分析 | `codebase-memory-mcp`：`index_status`、`check_index_coverage`、`index_repository`、`detect_changes`、`trace_path`、`query_graph`、`get_file_outline` | `<run_dir>/graph_edges.json`、`<run_dir>/outlines.json` |
+| 1b. 切片 | `python3 -m core.cli slice --diff-file ... --out ... --graph-edges ... [--allow-no-graph] --outlines ... --repo-root ... --base-sha ...` | `<run_dir>/slices.json`（`<= 10` 文件、`<= 499` 变更行） |
+| 2. Pass 1 | 并行子代理（`prompts/pass1-slice-reviewer.md`） | `<run_dir>/pass1/<slice_id>.json` |
+| 3. Pass 2 | 仅过滤验证代理（`prompts/pass2-adversarial.md`） | `<run_dir>/pass2/verdicts.json` |
+| 4a. 校验 | `python3 -m core.cli validate-pass2 --preflight ... --pass1-dir ... --verdicts ... --risk-level ... --out ...` | `<run_dir>/final.json` |
+| 4b. 发布 | `python3 -m core.cli publish --preflight ... --final ... --summary-text ... [--mermaid-file ...] --out ...` | `<run_dir>/publish.json` |
+| 4c. 清理 | `python3 -m core.cli cleanup --preflight ...` + `delete_project(checkout.graph_project_name)` | 移除临时 worktree 与临时图索引 |
 
-Run `python3 -m core.cli <subcommand> --help` for full flag details.
+运行 `python3 -m core.cli <subcommand> --help` 查看完整参数说明。
 
-## Convergence, Dismissal Authority & Scoring
+## 收敛机制、分级异议权限与评分
 
-- **Incremental Scope Lock (Round 2+)**: `preflight` sets `mode: "INCREMENTAL"` using `last_reviewed_commit..head_sha` (unless `--full`). Unchanged files/symbols are locked against new `P1`/`P2` findings; reject them with `out_of_incremental_scope`. Do NOT leave "optional follow-up" or `[nit]` comments on untouched code. Only a verified `P0` breaks the lock.
-- **Tiered Online Dismissal** (enforced by `preflight`):
-  - `P2`: Dismissible by author or reviewer via `👎`, `dismiss <ID>: <reason>`, or silent thread resolve (plain replies such as `"Fixed in <sha>"` do not dismiss).
-  - `P1`: Dismissible only via explicit `dismiss <ID>: <reason>` or `👎` paired with a non-empty rejection reply from the same actor. Plain replies (e.g., `"Fixed in <sha>"`, `"Will fix"`) and silent thread resolves keep `P1` open for Pass 2 verification.
-  - `P0`: PR author **cannot** self-dismiss `P0`. Author reply / `👎` / `dismiss` sets `author_disputed_p0` (kept visible, blocks `auto_approve`). Clears only when code fix is verified `addressed` or a **non-author reviewer** explicitly dismisses it.
-- **Strictness & Deterministic Score (`core/scoring.py`)**: `config.strictness` (default `2`) controls `P2` handling — `1` blocks and posts inline on `in_diff` `P2` (`4/5`), `2` posts concise **non-blocking** inline `P2` comments (score stays `5/5` if no blocking issues remain) with `[▶](url)` links in `### 问题清单` (or folds into `### 行内问题` when `supports_inline_comments` is `false`), and `3` suppresses `P2` (`below_strictness_threshold`). `validate-pass2` computes the deterministic `1–5` score (`P0`/`P1`, including `outside_diff`, always block `5/5`; see `docs/wiki/convergence-scoring-and-rendering.md` for the full score matrix).
-- **Auto-Approve Gate (`core/scoring.py` inside `publish`)**: Only triggers `approve_pr` when `score == 5` and live PR checks pass (`auto_approve.enabled`, `supports_approve`, `OPEN` & non-draft, unchanged `head_sha`/`base_branch`, zero `author_disputed_p0`, `risk_level <= max_risk`, and no changed/renamed path in `exclude_paths`).
+- **增量范围锁（第 2 轮及以上）**：`preflight` 默认基于 `last_reviewed_commit..head_sha` 进入 `mode: "INCREMENTAL"`（除非传入 `--full`）。未改动文件与符号对新的 `P1`/`P2` 上锁，一律以 `out_of_incremental_scope` 拒绝。严禁在未改动代码上留“可选后续优化”或 `[nit]` 评论。仅经证实的 `P0` 可打破范围锁。
+- **分级线上异议权限**（由 `preflight` 强制执行）：
+  - `P2`：作者或任意审阅者均可通过 `👎`、`dismiss <ID>: <reason>` 或静默 resolve 线程消解（普通回复如 `"Fixed in <sha>"` 不构成异议）。
+  - `P1`：仅接受显式 `dismiss <ID>: <reason>`，或**同一操作者**的 `👎` 加非空拒绝理由回复。普通回复（如 `"Fixed in <sha>"`、`"Will fix"`）或静默 resolve 线程均保持 `P1` 打开，交由 Pass 2 复核代码是否真正修复。
+  - `P0`：PR 作者**不可**自消 `P0`。作者的回复、`👎` 或 `dismiss` 仅会将其标为 `author_disputed_p0`（持续可见并阻断 `auto_approve`）。仅在代码修复经 Pass 2 验证为 `addressed`，或由**非作者审阅者**显式异议时才可关闭。
+- **Strictness 与确定性评分（`core/scoring.py`）**：`config.strictness`（默认 `2`）控制 `P2` 处置方式——`1` 对 `in_diff` `P2` 阻塞合并并发布行内评论（对应 `4/5`）；`2` 发布精简的**非阻塞**行内 `P2` 评论（无其他阻塞项时仍保持 `5/5`），并在主评论 `### 问题清单` 中附 `[▶](url)` 跳转链接（不支持行内评论的平台自动折叠至 `### 行内问题`）；`3` 直接抑制 `P2`（`below_strictness_threshold`）。`validate-pass2` 计算确定性 `1–5` 分（任何未解决的 `P0`/`P1`，含 `outside_diff`，均阻塞 `5/5`；完整评分表见 `docs/wiki/convergence-scoring-and-rendering.md`）。
+- **Auto-Approve 实时护栏（`publish` 内部调用 `core/scoring.py`）**：仅当 `score == 5` 且实时 PR 检查全部通过时触发 `approve_pr`（`auto_approve.enabled`、`supports_approve`、PR 处于 `OPEN` 且非 draft、`head_sha`/`base_branch` 未漂移、零 `author_disputed_p0`、`risk_level <= max_risk`，且变更/重命名旧新路径均未命中 `exclude_paths`）。
 
-## Hard Prohibitions
+## 硬性禁令
 
-- **Never** run `gh pr view`, `gh pr diff`, `gh pr review`, `gh api`, or direct `git fetch origin pull/...` — always use `python3 -m core.cli`.
-- **Never** create ad-hoc worktrees outside `.csr/worktrees/` or review against a dirty local checkout — always use `checkout.checkout_path` from `preflight.json`.
-- **Never** skip `core.cli slice`, slice manually by domain, or exceed `10` files / `499` diff lines per slice.
-- **Never** skip exporting `<run_dir>/pass1/<slice_id>.json` or collapse Pass 1 and Pass 2 into one pass or 3+ ad-hoc passes.
-- **Never** let Pass 2 invent new findings or bypass `validate-pass2`.
-- **Never** read `.csr/config.json`, `.csr/rules.md`, or `.csr/noise-memory.json` from the PR head branch / worktree disk — use `preflight.json` and `--base-sha`.
-- **Never** leave comments (even tagged `[nit]`, `non-blocking`, or `optional follow-up`) on untouched files for `P1`/`P2` in `INCREMENTAL` mode.
-- **Never** post manual `Request Changes` or `Approve` reviews bypassing `core.cli publish`.
-- **Never** skip `core.cli cleanup` or `delete_project` on temporary graph indexes.
+- **严禁**直接执行 `gh pr view`、`gh pr diff`、`gh pr review`、`gh api` 或裸 `git fetch origin pull/...`——一律通过 `python3 -m core.cli`。
+- **严禁**在 `.csr/worktrees/` 之外私自创建临时 worktree 或直接审查脏本地工作区——一律使用 `preflight.json` 给出的 `checkout.checkout_path`。
+- **严禁**跳过 `core.cli slice`、按模块手工切片，或让单个切片超过 `10` 个文件 / `499` 行变更。
+- **严禁**跳过导出 `<run_dir>/pass1/<slice_id>.json`，或将 Pass 1 与 Pass 2 合并为单阶段，或擅自增加第 3+ 轮润色阶段。
+- **严禁**允许 Pass 2 发明新发现或绕过 `validate-pass2`。
+- **严禁**直接从 PR head 分支或 worktree 磁盘读取 `.csr/config.json`、`.csr/rules.md` 或 `.csr/noise-memory.json`——一律使用 `preflight.json` 与 `--base-sha`。
+- **严禁**在 `INCREMENTAL` 模式下对未改动文件留 `P1`/`P2` 评论（即使贴上 `[nit]`、`non-blocking` 或“可选后续优化”标签也不允许）。
+- **严禁**绕过 `core.cli publish` 手动发送 `Request Changes` 或 `Approve`。
+- **严禁**跳过 `core.cli cleanup` 或跳过对临时图索引调用 `delete_project`。
 
-## Rationalizations to Reject
+## 必须拒绝的常见借口
 
-| Excuse | Reality |
+| 借口 | 事实 |
 | --- | --- |
-| "`gh pr diff` is faster than setting up `core.cli`." | Breaks intranet `SCMAdapter` decoupling, base-branch security loading, and fingerprint state sync. |
-| "I'll just create `../review-pr-N` and clean it later." | Leaves stale worktrees outside `.csr/worktrees/` and leaks `codebase-memory-mcp` indexes. `preflight` + `cleanup` + `delete_project` handle lifecycle cleanly. |
-| "Grouping by Auth/Billing/API/Migrations is cleaner than `core.cli slice`." | Manual slices silently blow past `<= 10` files / `< 500` diff lines and miss graph-coupled edges. |
-| "Adding a 3rd polish pass finds more bugs." | Violates the two-pass architecture; extra unverified passes reintroduce noise and break convergence. |
-| "Pass 2 spotted a real bug Pass 1 missed—I'll include it." | Violates filter-only falsification; `validate-pass2` rejects it as `invented_by_pass2`. |
-| "I'll just mention untouched-file nits as `[nit / optional follow-up]`." | Breaks Round 2+ convergence. Reject non-P0 untouched-file candidates with `out_of_incremental_scope`, `trivial_nit`, or `speculative_or_intent`. |
-| "The PR author reacted 👎 on the P0, so it's dismissed." | Authors cannot self-dismiss `P0`. It stays `author_disputed_p0` and blocks `auto_approve` until fixed or dismissed by a non-author reviewer. |
-| "The author silently resolved the P1 thread, so it's resolved." | Silent resolve clears `P2` only. `P1` stays open without `dismiss <ID>: <reason>` or `👎` paired with a rejection reply from the same actor. |
+| “直接跑 `gh pr diff` 比走 `core.cli` 更快。” | 会破坏内网 `SCMAdapter` 解耦、基线安全策略加载与评论指纹状态同步。 |
+| “我先在 `../review-pr-N` 建个临时目录，待会儿删。” | 会在 `.csr/worktrees/` 之外残留脏 worktree 并泄漏 `codebase-memory-mcp` 索引。应由 `preflight` + `cleanup` + `delete_project` 统一管理生命周期。 |
+| “按 Auth/Billing/API/Migrations 分组比 `core.cli slice` 更清楚。” | 手工分组会悄无声息突破 `<= 10` 文件 / `< 500` 行上限，且会丢失代码图耦合边。 |
+| “再加第 3 轮润色可以多找几个 Bug。” | 违背两阶段隔离架构；未经对抗证伪的额外轮次会重新引入噪音并破坏收敛性。 |
+| “Pass 2 发现了个 Pass 1 漏掉的真 Bug，顺手加上吧。” | 违背仅过滤证伪契约，`validate-pass2` 会将其以 `invented_by_pass2` 直接拦截。 |
+| “我在未改动文件上只留个 `[nit / 可选后续优化]`。” | 会破坏第 2 轮及以上的强收敛保证。未改动文件上的非 `P0` 候选必须以 `out_of_incremental_scope`、`trivial_nit` 或 `speculative_or_intent` 拒绝。 |
+| “PR 作者给这个 `P0` 点了 👎，说明已异议消除。” | 作者不可自消 `P0`。它必须保持 `author_disputed_p0` 并持续阻断 `auto_approve`，直到代码修复或由非作者审阅者显式异议。 |
+| “作者把这条 `P1` 线程静默 resolve 了，算已解决。” | 静默 resolve 仅对 `P2` 生效。没有 `dismiss <ID>: <reason>` 或同一操作者的 `👎` + 拒绝理由回复时，`P1` 必须保持打开状态交由 Pass 2 复核。 |
 
-## Red Flags — STOP and Correct Course
+## 红旗信号 — 立即停手并纠偏
 
-- Running any `gh` command or `git worktree add` directly
-- Slicing files in prose instead of reading `slices.json`
-- Any slice with `> 10` files or `>= 500` diff lines
-- Writing a Pass 2 verdict whose `temp_id` is absent from `pass1/*.json`
-- Hedging with "optional follow-up" or "non-blocking nit" on untouched code during Round 2+
-- Treating an author's `👎` or reply on a `P0` as `dismissed`
-- Ending the review without running `core.cli cleanup` and `delete_project`
+- 准备直接执行任何 `gh` 命令或 `git worktree add`
+- 试图用自然语言手工分组切片，而不是读取 `slices.json`
+- 任一切片出现 `> 10` 个文件或 `>= 500` 行变更
+- 写出 `temp_id` 不存在于 `pass1/*.json` 的 Pass 2 裁决
+- 在第 2 轮及以上对未改动代码用“可选后续优化”或“非阻塞建议”打擦边球
+- 将作者对 `P0` 的 `👎` 或回复当成 `dismissed`
+- 结束审查时忘记执行 `core.cli cleanup` 与 `delete_project`

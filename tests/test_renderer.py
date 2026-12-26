@@ -1,4 +1,4 @@
-"""Unit tests for Greptile-style Markdown renderer and capability degradation."""
+"""Unit tests for structured Markdown review renderer and capability degradation."""
 
 from __future__ import annotations
 

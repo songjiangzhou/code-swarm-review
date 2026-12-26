@@ -1,4 +1,4 @@
-"""Greptile-style Markdown renderer with SCM capability degradation."""
+"""Structured Markdown review renderer with SCM capability degradation."""
 
 from __future__ import annotations
 
@@ -416,7 +416,7 @@ def render_summary_markdown(
     risk_level: str | None = None,
     preserve_summary_finding_ids: set[str] | list[str] | tuple[str, ...] | None = None,
 ) -> str:
-    """Render the Greptile-style top-level PR summary comment."""
+    """Render the structured top-level PR summary comment."""
     level = _validate_strictness(strictness)
     del checked_slices  # Retained in signature for caller compatibility.
     preserve_ids = set(preserve_summary_finding_ids or ())

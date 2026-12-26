@@ -1,7 +1,7 @@
 ---
 title: 收敛机制、确定性评分与渲染降级
 category: 收敛与门禁
-summary: 增量范围锁、分级异议权限、strictness 1–3 与 1–5 确定性评分、auto_approve 护栏及 Greptile 降级渲染
+summary: 增量范围锁、分级异议权限、strictness 1–3 与 1–5 确定性评分、auto_approve 护栏及结构化降级渲染
 ---
 
 # 收敛机制、确定性评分与渲染降级
@@ -34,7 +34,7 @@ summary: 增量范围锁、分级异议权限、strictness 1–3 与 1–5 确�
 - **`2`（Balanced，默认）**：仅 `P0` 与 `P1`（含 `outside_diff`）阻塞合并；`in_diff` `P2` 以精简非阻塞行内评论发布（不扣 `5/5` 分也不阻断 `auto_approve`），主评论 `### 问题清单` 统一以 `[▶](url)` 跳转链接索引；不支持行内评论的平台自动折叠至 `### 行内问题`。`outside_diff` `P2` 仍在 Diff 外评论中作为参考项。
 - **`3`（Critical-only）**：`validate-pass2` 确定性抑制全部 `P2` 候选（原因码 `below_strictness_threshold`），仅报告与阻塞 `P0`/`P1`。
 
-> 演进：[2026-12-26] 对齐 Greptile 精简中文评论风格：主评论移除 `What we checked` 切片列表与大段 `Advisory Notes`，默认 `strictness=2` 改为发布精简非阻塞行内 `P2` 并回填跳转链接；发布前自动裁剪越界 hunk 行号并容错 `approve_pr` 自批 422，同时通过 `ReviewState.summary_finding_ids` 兼容升级前在途 PR 的旧版摘要内 `P2` 标签。
+> 演进：[2026-12-26] 采用精简中文结构化评论排版：主评论移除 `What we checked` 切片列表与大段 `Advisory Notes`，默认 `strictness=2` 改为发布精简非阻塞行内 `P2` 并回填跳转链接；发布前自动裁剪越界 hunk 行号并容错 `approve_pr` 自批 422，同时通过 `ReviewState.summary_finding_ids` 兼容升级前在途 PR 的旧版摘要内 `P2` 标签。
 
 ### 确定性评分表
 
@@ -56,11 +56,11 @@ summary: 增量范围锁、分级异议权限、strictness 1–3 与 1–5 确�
 4. 图风险等级满足 `risk_rank(risk_level) <= risk_rank(config.auto_approve.max_risk)`（默认 `"CRITICAL"`，可按仓收紧为 `LOW`/`MEDIUM`/`HIGH`）；
 5. 变更路径（**同时检查重命名的旧路径与新路径**）无一命中 `config.auto_approve.exclude_paths`。
 
-## 5. Greptile 风格渲染与平台能力降级
+## 5. 结构化评论渲染与平台能力降级
 
 `core/renderer.py` 与 `core/fingerprints.py` 产出结构化、可无损往返解析的 Markdown 评论：
 
-- **顶层 PR Summary**：精简中文 Greptile 排版——`## 置信度评分：X/5`、影响级别与一句话结论、折叠式 `注意事项`（过滤内部 `Oversized hunk` 拆分提示）、单行编号 `### 问题清单`（带 `[▶](url)` 行内跳转链接，无链接回退 `` `path:lines` (`F-xxx`) ``）、`### 变更摘要`、可选 `### 流程图`、紧凑 `<sub>` 页脚与隐藏 `<!-- csr:state ... -->` 状态标签。
+- **顶层 PR Summary**：精简中文结构化排版——`## 置信度评分：X/5`、影响级别与一句话结论、折叠式 `注意事项`（过滤内部 `Oversized hunk` 拆分提示）、单行编号 `### 问题清单`（带 `[▶](url)` 行内跳转链接，无链接回退 `` `path:lines` (`F-xxx`) ``）、`### 变更摘要`、可选 `### 流程图`、紧凑 `<sub>` 页脚与隐藏 `<!-- csr:state ... -->` 状态标签。
 - **行内评论与独立 Diff 外评论**：行内标题仅保留 `**[P0|P1|P2]** **短标题**` + 精简中文正文 + 可选 `suggestion` 块 + `<sub>\`F-xxx\`</sub>` 角标与 `<!-- csr:finding ... -->` 指纹；`outside_diff` 发现归入带 `<!-- csr:outside-diff version=1 -->` 标记的 `### Diff 外问题` 评论。
 - **能力降级矩阵与发布容错**：
   - `supports_inline_comments=False`：行内发现按文件与行号折叠进 `### 行内问题`（含 `5/5` 场景，保留指纹与 `dismiss` 提示），`render_inline_comments` 返回空列表。

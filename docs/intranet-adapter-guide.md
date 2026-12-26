@@ -1,18 +1,18 @@
-# Intranet SCM Adapter Guide
+# 内网 SCM 适配器开发指南
 
-`code-swarm-review` isolates every Git-hosting API behind [`SCMAdapter`](../core/scm/base.py). Core review slicing, scoring, rendering, and daily feedback learning never depend on a specific Git host, allowing internal intranet Git platforms to integrate cleanly.
+`code-swarm-review` 将所有 Git 托管平台 API 严格隔离在 [`SCMAdapter`](../core/scm/base.py) 之后。核心审查切片、评分、渲染与每日反馈自学习引擎不依赖任何具体代码托管平台，使内网自建或私有化部署的 Git 平台可以零侵入接入。
 
-## 1. Two Integration Modes
+## 1. 两种接入模式
 
-Every adapter class must subclass `SCMAdapter` and implement:
+所有适配器类均须继承 `SCMAdapter`，并实现如下构造函数签名：
 
 ```python
 def __init__(self, repo_root: str, options: dict[str, Any] | None = None) -> None: ...
 ```
 
-### Mode A: Zero-Fork External Plugin (Recommended)
+### 模式 A：零 Fork 外部插件模式（推荐）
 
-Implement your adapter in an internal Python package installed on `PYTHONPATH`, and point the target repository's `.csr/config.json` at `module:ClassName`:
+在企业内部独立的 Python 包中实现适配器并安装到 `PYTHONPATH`，然后在被审查仓库的 `.csr/config.json` 中通过 `module:ClassName` 指定插件类：
 
 ```json
 {
@@ -27,30 +27,30 @@ Implement your adapter in an internal Python package installed on `PYTHONPATH`, 
 }
 ```
 
-`core.scm.load_adapter(scm_config, repo_root)` imports `internal_csr_adapter.client`, verifies `issubclass(cls, SCMAdapter)`, and instantiates `cls(repo_root=repo_root, options=scm_config.options)`.
+`core.scm.load_adapter(scm_config, repo_root)` 会动态导入 `internal_csr_adapter.client`，校验 `issubclass(cls, SCMAdapter)`，并调用 `cls(repo_root=repo_root, options=scm_config.options)` 完成实例化。
 
-### Mode B: In-Repo Adapter
+### 模式 B：仓内适配器模式
 
-1. Copy [`core/scm/intranet_template.py`](../core/scm/intranet_template.py) to `core/scm/<company>.py`.
-2. Implement all `SCMAdapter` methods and raise `SCMError` on transport/API failures.
-3. Either register the provider at startup via `register_provider("<company>", "core.scm.<company>:<Class>")` or set `"plugin_module": "core.scm.<company>:<Class>"` in `.csr/config.json`.
+1. 复制 [`core/scm/intranet_template.py`](../core/scm/intranet_template.py) 为 `core/scm/<company>.py`。
+2. 实现 `SCMAdapter` 定义的全部抽象方法，并在网络传输或平台 API 调用失败时抛出 `SCMError`。
+3. 在启动时调用 `register_provider("<company>", "core.scm.<company>:<Class>")` 注册提供方，或在 `.csr/config.json` 中设置 `"plugin_module": "core.scm.<company>:<Class>"`。
 
-## 2. Capability Degradation Matrix
+## 2. 平台能力降级矩阵
 
-Adapters declare their platform features via `SCMCapabilities`:
+适配器通过返回 `SCMCapabilities` 声明所在平台支持的特性，系统会按以下矩阵自动完成优雅降级：
 
-| Capability Flag | Behavior when `True` | Degradation when `False` |
+| 能力开关 | 为 `True` 时的行为 | 为 `False` 时的降级行为 |
 |---|---|---|
-| `supports_inline_comments` | Posts line-level comments via `post_inline_comments` and reads `list_review_threads` | `post_inline_comments` / renderer folds inline findings into a grouped top-level comment preserving `<!-- csr:finding ... -->`; authors dismiss via `dismiss <ID>: <reason>` |
-| `supports_suggestions` | Uses platform-native `suggestion` code blocks | Falls back to standard fenced code blocks |
-| `supports_reactions` | Harvests `+1`/`-1` actor reactions on comments | Relies on `dismiss <ID>: <reason>` replies and commit-diff adoption checks |
-| `supports_thread_resolution` | Uses thread resolved/outdated state during sync | Relies on replies, commit diffs, and `<!-- csr:state ... -->` history |
-| `supports_comment_edit` | Updates summary/outside-diff comments in place via `existing_comment_id` | `post_pr_comment` posts a new comment each round; state sync reads the latest `<!-- csr:state ... -->` comment |
-| `supports_approve` | Calls `approve_pr` when score reaches `5/5` and policy allows | Skips `approve_pr` cleanly while still publishing the `5/5` merge-ready verdict |
+| `supports_inline_comments` | 通过 `post_inline_comments` 发布行内评论，并通过 `list_review_threads` 读取审阅线程 | `post_inline_comments` / 渲染器将行内发现按文件与行号折叠进顶层总结评论，同时完整保留 `<!-- csr:finding ... -->` 指纹；作者通过 `dismiss <ID>: <reason>` 提出异议 |
+| `supports_suggestions` | 使用平台原生的 `suggestion` 代码建议块 | 降级为标准的普通围栏代码块（不带语言标记） |
+| `supports_reactions` | 采集评论上的 `+1`/`-1` 表情反应及操作者信息 | 退化为依赖 `dismiss <ID>: <reason>` 回复与提交 diff 采纳校验 |
+| `supports_thread_resolution` | 在状态同步期间读取线程的 resolved / outdated 状态 | 退化为依赖评论回复、提交 diff 以及 `<!-- csr:state ... -->` 历史记录 |
+| `supports_comment_edit` | 通过 `existing_comment_id` 原地更新顶层总结与 Outside-Diff 评论 | `post_pr_comment` 每轮发布新的顶层评论；状态同步自动读取最新的 `<!-- csr:state ... -->` 评论 |
+| `supports_approve` | 当评分达到 `5/5` 且满足全部策略护栏时调用 `approve_pr` | 干净跳过 `approve_pr`，但仍正常发布 `5/5` 可合并结论 |
 
-## 3. Verifying Your Adapter with `SCMAdapterContractMixin`
+## 3. 使用 `SCMAdapterContractMixin` 校验适配器契约
 
-Reuse [`SCMAdapterContractMixin`](../tests/test_scm_contract.py) to verify PR metadata normalization, head fetch + diff ranges, comment fingerprint round-trips, merged PR date-window filtering, and capability degradation:
+复用 [`SCMAdapterContractMixin`](../tests/test_scm_contract.py) 验证 PR 元数据归一化、head 拉取与区间 diff、评论指纹往返解析、已合并 PR 日期窗口过滤以及平台能力降级：
 
 ```python
 import unittest
@@ -75,7 +75,7 @@ class TestIntranetAdapterContract(SCMAdapterContractMixin, unittest.TestCase):
         )
 ```
 
-Run the contract suite:
+运行契约测试套件：
 
 ```bash
 python3 -m unittest path/to/test_intranet_adapter.py -v
