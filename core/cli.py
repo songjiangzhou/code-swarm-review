@@ -47,6 +47,11 @@ from core.models import (
     normalize_enum_fields,
     to_dict,
 )
+from core.publish_ops import (
+    clamp_inline_comments_to_diff,
+    extract_right_side_hunk_ranges,
+    hydrate_inline_comment_urls,
+)
 from core.renderer import (
     render_inline_comments,
     render_outside_diff_markdown,
@@ -559,24 +564,21 @@ def _cmd_publish(args: argparse.Namespace) -> int:
     ]
     score_result = ScoreResult.from_dict(final_data["score_result"])
     risk_level = str(final_data.get("risk_level", "HIGH"))
+    full_diff_text: str | None = None
+    full_diff_ref = preflight.get("full_diff_path")
+    if isinstance(full_diff_ref, str) and full_diff_ref.strip() and Path(full_diff_ref).is_file():
+        full_diff_text = read_text_file(full_diff_ref)
+
     raw_changed_paths = final_data.get("changed_paths")
-    if isinstance(raw_changed_paths, list) and all(
-        isinstance(p, str) for p in raw_changed_paths
-    ):
+    if isinstance(raw_changed_paths, list) and all(isinstance(p, str) for p in raw_changed_paths):
         changed_paths = list(raw_changed_paths)
+    elif full_diff_text is not None:
+        changed_paths = _extract_changed_paths(full_diff_text)
     else:
-        full_diff_ref = preflight.get("full_diff_path")
-        if (
-            isinstance(full_diff_ref, str)
-            and full_diff_ref.strip()
-            and Path(full_diff_ref).is_file()
-        ):
-            changed_paths = _extract_changed_paths(read_text_file(full_diff_ref))
-        else:
-            raise ValueError(
-                "Missing or invalid 'changed_paths' in final.json and no readable "
-                "'full_diff_path' available in preflight.json."
-            )
+        raise ValueError(
+            "Missing or invalid 'changed_paths' in final.json and no readable "
+            "'full_diff_path' available in preflight.json."
+        )
 
     if "new_finding_ids" in final_data:
         raw_new_ids = final_data["new_finding_ids"]
@@ -586,9 +588,7 @@ def _cmd_publish(args: argparse.Namespace) -> int:
     else:
         new_finding_ids = {f.id for f in findings if f.round_introduced == round_num}
 
-    raw_provider_override = (
-        args.provider if args.provider is not None else preflight.get("provider_override")
-    )
+    raw_provider_override = args.provider if args.provider is not None else preflight.get("provider_override")
     if raw_provider_override is not None and not isinstance(raw_provider_override, str):
         raise ValueError("Expected string or null for 'provider_override' in preflight.json")
     adapter = _load_adapter_with_override(
@@ -605,44 +605,29 @@ def _cmd_publish(args: argparse.Namespace) -> int:
     addressed_ids = [f.id for f in findings if f.status.strip().lower() == "addressed"]
 
     # Post inline comments only for newly confirmed in_diff findings to avoid duplicates across rounds.
-    new_in_diff = [
-        f
-        for f in findings
-        if f.id in new_finding_ids and f.diff_scope.strip().lower() == "in_diff"
-    ]
+    new_in_diff = [f for f in findings if f.id in new_finding_ids and f.diff_scope.strip().lower() == "in_diff"]
     inline_comments = render_inline_comments(
-        new_in_diff,
-        round_num,
-        capabilities,
-        commit_sha=pr_info.head_sha,
-        round_history=round_history,
-        strictness=base_config.strictness,
+        new_in_diff, round_num, capabilities,
+        commit_sha=pr_info.head_sha, round_history=round_history, strictness=base_config.strictness,
     )
+    if full_diff_text:
+        inline_comments = clamp_inline_comments_to_diff(
+            inline_comments, extract_right_side_hunk_ranges(full_diff_text)
+        )
     inline_comment_ids: list[str] = []
     if capabilities.supports_inline_comments and inline_comments:
-        inline_comment_ids = adapter.post_inline_comments(
-            pr_key, pr_info.head_sha, inline_comments
-        )
+        inline_comment_ids = adapter.post_inline_comments(pr_key, pr_info.head_sha, inline_comments)
+        hydrate_inline_comment_urls(adapter, pr_key, new_in_diff)
 
-    outside_findings = [
-        f for f in findings if f.diff_scope.strip().lower() == "outside_diff"
-    ]
+    outside_findings = [f for f in findings if f.diff_scope.strip().lower() == "outside_diff"]
     outside_body = render_outside_diff_markdown(
-        outside_findings,
-        round_num,
-        commit_sha=pr_info.head_sha,
-        round_history=round_history,
-        has_existing_comment=bool(prior_state.outside_diff_comment_id),
+        outside_findings, round_num, commit_sha=pr_info.head_sha,
+        round_history=round_history, has_existing_comment=bool(prior_state.outside_diff_comment_id),
     )
     outside_comment_id: str | None = None
     if outside_body:
-        outside_comment_id = adapter.post_pr_comment(
-            pr_key,
-            outside_body,
-            existing_comment_id=(
-                prior_state.outside_diff_comment_id if capabilities.supports_comment_edit else None
-            ),
-        )
+        existing_out = prior_state.outside_diff_comment_id if capabilities.supports_comment_edit else None
+        outside_comment_id = adapter.post_pr_comment(pr_key, outside_body, existing_comment_id=existing_out)
 
     checked_slices: list[str] = []
     warnings = list(preflight.get("warnings") or [])
@@ -675,6 +660,8 @@ def _cmd_publish(args: argparse.Namespace) -> int:
         round_history=round_history,
         all_findings=findings,
         strictness=base_config.strictness,
+        risk_level=risk_level,
+        preserve_summary_finding_ids=prior_state.summary_finding_ids,
     )
     summary_comment_id = adapter.post_pr_comment(
         pr_key,
@@ -711,15 +698,16 @@ def _cmd_publish(args: argparse.Namespace) -> int:
 
     approved = False
     if auto_approve_decision.should_approve:
-        adapter.approve_pr(
-            pr_key,
-            latest_pr.head_sha,
-            body=(
-                f"Auto-approved by code-swarm-review "
-                f"(score {score_result.score}/5, round {round_num})."
-            ),
-        )
-        approved = True
+        try:
+            body = f"Auto-approved by code-swarm-review (score {score_result.score}/5, round {round_num})."
+            adapter.approve_pr(pr_key, latest_pr.head_sha, body=body)
+            approved = True
+        except SCMError as exc:
+            auto_approve_decision = AutoApproveDecision(
+                should_approve=False,
+                reasons=[*auto_approve_decision.reasons, f"approve_pr failed: {exc}"],
+            )
+            sys.stderr.write(f"warning: auto-approve skipped because approve_pr failed: {exc}\n")
 
     out_path = Path(args.out).resolve() if args.out else (preflight_path.parent / "publish.json")
     result = {

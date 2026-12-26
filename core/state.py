@@ -325,6 +325,7 @@ def sync_review_state(
     }
 
     records_by_id: dict[str, _FindingRecord] = {}
+    summary_finding_ids: set[str] = set()
 
     def _register_tag(
         tag: dict[str, Any],
@@ -332,10 +333,13 @@ def sync_review_state(
         *,
         thread: ReviewThread | None,
         single_tag_in_comment: bool,
+        from_summary: bool = False,
     ) -> None:
         finding_id = tag["id"]
         if finding_id in records_by_id:
             return
+        if from_summary and tag["scope"].strip().lower() == "in_diff":
+            summary_finding_ids.add(finding_id)
         if open_ids_from_state is None or finding_id in open_ids_from_state:
             status = "open"
         elif dismissed_ids_from_state is not None and finding_id in dismissed_ids_from_state:
@@ -358,19 +362,12 @@ def sync_review_state(
             end_line = int(tag.get("end_line") or start_line)
         fallback_title = f"{tag['category']} ({finding_id})"
         tag_title = str(tag.get("title") or "").strip()
-        title = (
-            tag_title
-            if tag_title
-            else (
-                _extract_title_from_body(comment.body, fallback_title)
-                if single_tag_in_comment
-                else fallback_title
-            )
-        )
+        title = tag_title or (_extract_title_from_body(comment.body, fallback_title) if single_tag_in_comment else fallback_title)
         claim = str(tag.get("claim") or "")
         suggested_fix = str(tag.get("suggested_fix") or "")
         raw_fix_code = tag.get("suggested_fix_code")
         suggested_fix_code = raw_fix_code if isinstance(raw_fix_code, str) else None
+        comment_url = (comment.url.strip() or None) if (thread is not None and comment.url) else None
         records_by_id[finding_id] = _FindingRecord(
             finding=TrackedFinding(
                 id=finding_id,
@@ -387,6 +384,7 @@ def sync_review_state(
                 round_introduced=tag["round"],
                 suggested_fix=suggested_fix,
                 suggested_fix_code=suggested_fix_code,
+                comment_url=comment_url,
             ),
             thread=thread,
             root_comment=comment,
@@ -402,13 +400,11 @@ def sync_review_state(
 
     for comment in pr_comments:
         tags = parse_finding_tags(comment.body)
-        is_container = (
-            parse_state_tag(comment.body) is not None
-            or has_outside_diff_tag(comment.body)
-        )
+        has_state = parse_state_tag(comment.body) is not None
+        is_container = has_state or has_outside_diff_tag(comment.body)
         single = len(tags) == 1 and not is_container
         for tag in tags:
-            _register_tag(tag, comment, thread=None, single_tag_in_comment=single)
+            _register_tag(tag, comment, thread=None, single_tag_in_comment=single, from_summary=has_state)
 
     # Harvest explicit `dismiss <ID>: <reason>` commands from non-metadata comments.
     commands_by_id: dict[str, list[_DismissCommand]] = {}
@@ -452,6 +448,7 @@ def sync_review_state(
         outside_diff_comment_id=outside_diff_comment_id,
         findings=ordered_findings,
         round_history=round_history,
+        summary_finding_ids=sorted(summary_finding_ids, key=_finding_sort_key),
     )
 
 

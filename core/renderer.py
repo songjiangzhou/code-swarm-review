@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from urllib.parse import urlparse
 
 from core.fingerprints import OUTSIDE_DIFF_TAG, encode_finding_tag, encode_state_tag
 from core.models import (
@@ -17,12 +18,26 @@ from core.state import OPEN_STATUSES
 
 _SEVERITY_ORDER: dict[str, int] = {"P0": 0, "P1": 1, "P2": 2}
 _SEVERITY_BADGES: dict[str, str] = {
-    "P0": "**[P0 Critical]**",
-    "P1": "**[P1 High]**",
-    "P2": "**[P2 Medium]**",
+    "P0": "**[P0]**",
+    "P1": "**[P1]**",
+    "P2": "**[P2]**",
+}
+_IMPACT_LABELS: dict[str, str] = {
+    "LOW": "低影响",
+    "MEDIUM": "中影响",
+    "HIGH": "高影响",
+    "CRITICAL": "极高影响",
+}
+_BUILTIN_VERDICT_ZH: dict[str, str] = {
+    "Critical problems — major rethink needed": "存在严重问题，建议重新设计。",
+    "Significant bugs — needs rework": "存在明显缺陷，需修改后再合入。",
+    "Implementation issues — address feedback first": "存在实现问题，请先处理阻塞意见。",
+    "Minor polish needed — small fixes recommended": "存在细节问题，建议修复后再合入。",
+    "Production ready — merge allowed": "可安全合入。",
 }
 _BACKTICK_RUN_RE = re.compile(r"`+")
 _CSR_HTML_TAG_OPEN_RE = re.compile(r"<!--(\s*csr:)", re.IGNORECASE)
+_ROUTINE_WARNING_PREFIXES: tuple[str, ...] = ("Oversized hunk in ",)
 
 
 def _neutralize_csr_tags(text: str) -> str:
@@ -69,6 +84,52 @@ def _sort_findings(findings: list[TrackedFinding]) -> list[TrackedFinding]:
 
 def _is_open(finding: TrackedFinding) -> bool:
     return finding.status.strip().lower() in OPEN_STATUSES
+
+
+def _validate_strictness(strictness: int) -> int:
+    if isinstance(strictness, bool) or not isinstance(strictness, int) or strictness not in (1, 2, 3):
+        raise ValueError(f"Expected strictness to be 1, 2, or 3, got {strictness!r}")
+    return strictness
+
+
+def _is_inline_candidate(finding: TrackedFinding, strictness: int) -> bool:
+    """Return True if a finding should be rendered as an inline comment."""
+    if not _is_open(finding) or finding.diff_scope.strip().lower() != "in_diff":
+        return False
+    return not (strictness >= 3 and finding.severity.strip().upper() == "P2")
+
+
+def _filter_surface_warnings(warnings: list[str] | None) -> list[str]:
+    """Drop empty and routine slicer chunking warnings; neutralize CSR tags."""
+    filtered: list[str] = []
+    for raw in warnings or []:
+        if not raw:
+            continue
+        cleaned = raw.strip()
+        if not cleaned or cleaned.startswith(_ROUTINE_WARNING_PREFIXES):
+            continue
+        filtered.append(_neutralize_csr_tags(cleaned))
+    return filtered
+
+
+def _safe_comment_url(url: str | None) -> str | None:
+    """Validate and escape a comment URL for safe CommonMark link rendering."""
+    if not url:
+        return None
+    cleaned = url.strip()
+    if not cleaned or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        return None
+    parsed = urlparse(cleaned)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        return None
+    escaped = (
+        cleaned.replace("(", "%28")
+        .replace(")", "%29")
+        .replace(" ", "%20")
+        .replace("<", "%3C")
+        .replace(">", "%3E")
+    )
+    return escaped
 
 
 def _safe_tag_token(value: str, fallback: str) -> str:
@@ -191,140 +252,147 @@ def _render_fix_blocks(
 ) -> list[str]:
     blocks: list[str] = []
     if finding.suggested_fix and finding.suggested_fix.strip():
-        blocks.append(f"**Suggested fix:** {_neutralize_csr_tags(finding.suggested_fix.strip())}")
+        blocks.append(_neutralize_csr_tags(finding.suggested_fix.strip()))
     if finding.suggested_fix_code and finding.suggested_fix_code.strip():
         lang = "suggestion" if supports_suggestions else ""
         blocks.append(_fence_code_block(finding.suggested_fix_code, lang=lang))
     return blocks
 
 
-def _render_finding_summary_line(finding: TrackedFinding) -> str:
-    id_ref = (
-        f"[`{finding.id}`]({finding.comment_url})"
-        if finding.comment_url
-        else f"`{finding.id}`"
-    )
-    scope_note = (
-        " *(outside-diff)*"
-        if finding.diff_scope.strip().lower() == "outside_diff"
-        else ""
-    )
+def _localize_verdict(verdict: str) -> str:
+    cleaned = verdict.strip()
+    return _BUILTIN_VERDICT_ZH.get(cleaned, cleaned)
+
+
+def _render_verdict_line(
+    score_result: ScoreResult,
+    active_open: list[TrackedFinding],
+    risk_level: str | None,
+    *,
+    strictness: int = 2,
+) -> str:
+    if score_result.score == 5:
+        if not active_open:
+            verdict = "可安全合入，未发现需处理的问题。"
+        elif all(not is_blocking_finding(f, strictness=strictness) for f in active_open):
+            verdict = f"可安全合入，含 {len(active_open)} 条非阻塞建议。"
+        else:
+            verdict = _localize_verdict(score_result.verdict)
+    else:
+        verdict = _localize_verdict(score_result.verdict)
+
+    label = _IMPACT_LABELS.get((risk_level or "").strip().upper())
+    return f"**[{label}]** {verdict}" if label else verdict
+
+
+def _render_finding_summary_line(index: int, finding: TrackedFinding) -> str:
+    badge = _severity_badge(finding.severity)
+    title = f"**{_finding_title(finding)}**"
     dispute_note = (
-        " *(author-disputed P0 — requires non-author sign-off)*"
+        " *(作者对 P0 存异议)*"
         if finding.status.strip().lower() == "author_disputed_p0"
         else ""
     )
-    return (
-        f"- {_severity_badge(finding.severity)} {id_ref} ({finding.category}) "
-        f"at {_format_location(finding)} — **{_finding_title(finding)}**"
-        f"{scope_note}{dispute_note}"
+    safe_url = _safe_comment_url(finding.comment_url)
+    if safe_url:
+        return f"{index}. {badge} {title} [▶]({safe_url}){dispute_note}"
+
+    scope_note = (
+        " *(Diff 外)*"
+        if finding.diff_scope.strip().lower() == "outside_diff"
+        else ""
     )
+    return (
+        f"{index}. {badge} {title} · {_format_location(finding)} "
+        f"({_inline_code(finding.id)}){scope_note}{dispute_note}"
+    )
+
+
+def _append_finding_block(
+    lines: list[str],
+    finding: TrackedFinding,
+    header_line: str,
+    round_num: int,
+    *,
+    commit_sha: str | None = None,
+    round_history: dict[str, str] | None = None,
+) -> None:
+    lines.extend(["", header_line])
+    if finding.claim and finding.claim.strip():
+        lines.extend(["", _neutralize_csr_tags(finding.claim.strip())])
+    for block in _render_fix_blocks(finding, supports_suggestions=False):
+        lines.extend(["", block])
+    tag = _finding_tag_for(
+        finding, round_num, commit_sha=commit_sha, round_history=round_history, include_detail=True
+    )
+    lines.extend(["", tag])
+
+
+def _dispute_suffix(finding: TrackedFinding) -> str:
+    return " *(作者对 P0 存异议)*" if finding.status.strip().lower() == "author_disputed_p0" else ""
 
 
 def _render_folded_in_diff_section(
     in_diff_findings: list[TrackedFinding],
     round_num: int,
-    capabilities: SCMCapabilities,
     *,
     commit_sha: str | None = None,
     round_history: dict[str, str] | None = None,
 ) -> list[str]:
     lines: list[str] = [
-        "#### Inline Findings (Grouped)",
+        "### 行内问题",
         "",
         (
-            "> Inline comments are unavailable for this SCM provider. "
-            "Dismiss any finding by replying with `dismiss <ID>: <reason>` "
-            f"(e.g., `dismiss {in_diff_findings[0].id}: intentional behavior`)."
+            "> 当前 SCM 平台不支持行内评论。回复 `dismiss <ID>: <reason>` 可忽略对应问题"
+            f"（例如 `dismiss {in_diff_findings[0].id}: 符合预期行为`）。"
         ),
     ]
-
     grouped: dict[str, list[TrackedFinding]] = {}
     for finding in in_diff_findings:
-        key = finding.file.strip() or "(unknown file)"
-        grouped.setdefault(key, []).append(finding)
-
+        grouped.setdefault(finding.file.strip() or "(unknown file)", []).append(finding)
     ordered_files = sorted(
         grouped,
-        key=lambda path: (
-            min(_severity_rank(item.severity) for item in grouped[path]),
-            path,
-        ),
+        key=lambda path: (min(_severity_rank(item.severity) for item in grouped[path]), path),
     )
-
     for file_path in ordered_files:
-        lines.extend(["", f"##### {_inline_code(file_path)}"])
+        lines.extend(["", f"#### {_inline_code(file_path)}"])
         for finding in grouped[file_path]:
-            dispute_note = (
-                " *(author-disputed P0 — requires non-author sign-off)*"
-                if finding.status.strip().lower() == "author_disputed_p0"
-                else ""
+            header = (
+                f"{_severity_badge(finding.severity)} **{_finding_title(finding)}** "
+                f"· {_inline_code(_format_line_range(finding))} ({_inline_code(finding.id)})"
+                f"{_dispute_suffix(finding)}"
             )
-            lines.append("")
-            lines.append(
-                f"{_severity_badge(finding.severity)} `{finding.id}` "
-                f"(`{_format_line_range(finding)}`, {_neutralize_csr_tags(finding.category)}) — "
-                f"**{_finding_title(finding)}**{dispute_note}"
+            _append_finding_block(
+                lines, finding, header, round_num, commit_sha=commit_sha, round_history=round_history
             )
-            if finding.claim and finding.claim.strip():
-                lines.append("")
-                lines.append(_neutralize_csr_tags(finding.claim.strip()))
-            # Top-level summary comments cannot render inline SCM suggestion widgets.
-            for block in _render_fix_blocks(
-                finding, supports_suggestions=False
-            ):
-                lines.append("")
-                lines.append(block)
-            lines.append("")
-            lines.append(
-                _finding_tag_for(
-                    finding,
-                    round_num,
-                    commit_sha=commit_sha,
-                    round_history=round_history,
-                    include_detail=True,
-                )
-            )
-
     return lines
 
 
-def _render_advisory_notes_section(
-    advisory_open: list[TrackedFinding],
+def _render_legacy_summary_findings_block(
+    legacy_findings: list[TrackedFinding],
+    round_num: int,
     *,
-    collapsed: bool,
-    include_in_diff_details: bool,
+    commit_sha: str | None = None,
+    round_history: dict[str, str] | None = None,
 ) -> list[str]:
-    """Render non-blocking advisory notes, preserving claim/fix details for non-inline in_diff P2s."""
-    lines: list[str] = ["", "#### Advisory Notes", ""]
-    if collapsed:
-        lines.extend(
-            [
-                "<details>",
-                f"<summary>Non-blocking P2 advisory notes ({len(advisory_open)})</summary>",
-                "",
-            ]
+    lines: list[str] = [
+        "<details>",
+        f"<summary>旧版摘要内遗留问题（{len(legacy_findings)}）</summary>",
+        "",
+        (
+            "> 回复 `dismiss <ID>: <reason>` 可忽略对应问题"
+            f"（例如 `dismiss {legacy_findings[0].id}: 符合预期行为`）。"
+        ),
+    ]
+    for finding in legacy_findings:
+        header = (
+            f"{_severity_badge(finding.severity)} **{_finding_title(finding)}** "
+            f"· {_format_location(finding)} ({_inline_code(finding.id)}){_dispute_suffix(finding)}"
         )
-
-    has_in_diff_details = False
-    for finding in advisory_open:
-        lines.append(_render_finding_summary_line(finding))
-        if include_in_diff_details and finding.diff_scope.strip().lower() == "in_diff":
-            has_in_diff_details = True
-            if finding.claim and finding.claim.strip():
-                lines.append(f"  - {_neutralize_csr_tags(finding.claim.strip())}")
-            for block in _render_fix_blocks(finding, supports_suggestions=False):
-                lines.append("")
-                lines.append(block)
-                lines.append("")
-
-    if has_in_diff_details:
-        lines.append(
-            "_To dismiss an advisory note, reply with `dismiss <ID>: <reason>`._"
+        _append_finding_block(
+            lines, finding, header, round_num, commit_sha=commit_sha, round_history=round_history
         )
-
-    if collapsed:
-        lines.extend(["", "</details>"])
+    lines.extend(["", "</details>"])
     return lines
 
 
@@ -345,13 +413,16 @@ def render_summary_markdown(
     round_history: dict[int | str, str] | None = None,
     all_findings: list[TrackedFinding] | None = None,
     strictness: int = 2,
+    risk_level: str | None = None,
+    preserve_summary_finding_ids: set[str] | list[str] | tuple[str, ...] | None = None,
 ) -> str:
     """Render the Greptile-style top-level PR summary comment."""
+    level = _validate_strictness(strictness)
+    del checked_slices  # Retained in signature for caller compatibility.
+    preserve_ids = set(preserve_summary_finding_ids or ())
     sorted_all = _sort_findings(open_findings)
     tag_source = _sort_findings(all_findings) if all_findings is not None else sorted_all
     active_open = [f for f in sorted_all if _is_open(f)]
-    blocking_open = [f for f in active_open if is_blocking_finding(f, strictness=strictness)]
-    advisory_open = [f for f in active_open if not is_blocking_finding(f, strictness=strictness)]
     emitted_tag_ids: set[str] = set()
     merged_history = _normalize_round_history(round_history)
     if pr_info.head_sha.strip():
@@ -367,119 +438,82 @@ def render_summary_markdown(
         else [f.id for f in tag_source if f.status.strip().lower() == "addressed"]
     )
     sections: list[str] = [
-        f"### Confidence Score: {score_result.score}/5",
+        f"## 置信度评分：{score_result.score}/5",
         "",
-        score_result.verdict,
+        _render_verdict_line(score_result, active_open, risk_level, strictness=level),
     ]
 
-    cleaned_warnings = [_neutralize_csr_tags(w.strip()) for w in (warnings or []) if w and w.strip()]
+    cleaned_warnings = _filter_surface_warnings(warnings)
     if cleaned_warnings:
-        sections.extend(["", "#### Warnings", ""])
-        for warning in cleaned_warnings:
-            sections.append(f"- {warning}")
+        sections.extend(["", "<details>", f"<summary>注意事项（{len(cleaned_warnings)}）</summary>", ""])
+        sections.extend(f"- {warning}" for warning in cleaned_warnings)
+        sections.extend(["", "</details>"])
 
-    if score_result.score == 5:
-        sections.extend(["", "#### What we checked", ""])
-        if checked_slices:
-            for item in checked_slices:
-                sections.append(f"- {item}")
-        else:
-            sections.append("- Full diff and graph context checked.")
+    if active_open:
+        sections.extend(["", "### 问题清单", ""])
+        sections.extend(_render_finding_summary_line(idx, finding) for idx, finding in enumerate(active_open, start=1))
 
-        if advisory_open:
+    if not capabilities.supports_inline_comments:
+        in_diff_open = [f for f in active_open if f.diff_scope.strip().lower() == "in_diff"]
+        if in_diff_open:
+            sections.append("")
             sections.extend(
-                _render_advisory_notes_section(
-                    advisory_open,
-                    collapsed=False,
-                    include_in_diff_details=True,
+                _render_folded_in_diff_section(
+                    in_diff_open, round_num, commit_sha=pr_info.head_sha, round_history=merged_history
                 )
             )
-    else:
-        sections.extend(["", "#### Findings", ""])
-        if blocking_open:
-            for finding in blocking_open:
-                sections.append(_render_finding_summary_line(finding))
-        else:
-            sections.append("- No open blocking findings.")
-
-        if advisory_open:
+            emitted_tag_ids.update(f.id for f in in_diff_open)
+    elif preserve_ids:
+        legacy_open = [f for f in active_open if f.diff_scope.strip().lower() == "in_diff" and f.id in preserve_ids]
+        if legacy_open:
+            sections.append("")
             sections.extend(
-                _render_advisory_notes_section(
-                    advisory_open,
-                    collapsed=True,
-                    include_in_diff_details=capabilities.supports_inline_comments,
+                _render_legacy_summary_findings_block(
+                    legacy_open, round_num, commit_sha=pr_info.head_sha, round_history=merged_history
                 )
             )
+            emitted_tag_ids.update(f.id for f in legacy_open)
 
-        if not capabilities.supports_inline_comments:
-            in_diff_open = [
-                f for f in active_open if f.diff_scope.strip().lower() == "in_diff"
-            ]
-            if in_diff_open:
-                sections.append("")
-                sections.extend(
-                    _render_folded_in_diff_section(
-                        in_diff_open,
-                        round_num,
-                        capabilities,
-                        commit_sha=pr_info.head_sha,
-                        round_history=merged_history,
-                    )
-                )
-                emitted_tag_ids.update(f.id for f in in_diff_open)
-
-    sections.extend(
-        [
-            "",
-            "#### Summary",
-            "",
-            _neutralize_csr_tags(pr_summary_text.strip()) or "No summary provided.",
-        ]
-    )
+    sections.extend(["", "### 变更摘要", "", _neutralize_csr_tags(pr_summary_text.strip()) or "暂无摘要。"])
 
     mermaid_block = _render_mermaid_block(mermaid_diagram)
     if mermaid_block:
-        sections.extend(["", mermaid_block])
+        sections.extend(["", "### 流程图", "", _neutralize_csr_tags(mermaid_block)])
 
-    footer = (
-        f"Reviews ({round_num}) | "
-        f"Last reviewed commit: {_short_sha(pr_info.head_sha)} | "
-        f"Resolved: {resolved_count}/{total_count}"
-    )
+    footer_parts = [f"已检视 {round_num} 轮", f"最近提交：`{_short_sha(pr_info.head_sha)}`"]
+    if total_count > 0:
+        footer_parts.append(f"已解决：{resolved_count}/{total_count}")
+    footer = f"<sub>{' · '.join(footer_parts)}</sub>"
+
     state_tag = encode_state_tag(
-        round_num=round_num,
-        commit=pr_info.head_sha,
-        score=score_result.score,
-        open_ids=[f.id for f in active_open],
-        dismissed_ids=resolved_dismissed_ids,
-        addressed_ids=resolved_addressed_ids,
-        history=merged_history or None,
+        round_num=round_num, commit=pr_info.head_sha, score=score_result.score,
+        open_ids=[f.id for f in active_open], dismissed_ids=resolved_dismissed_ids,
+        addressed_ids=resolved_addressed_ids, history=merged_history or None,
     )
     sections.extend(["", "---", footer, state_tag])
 
-    # Preserve finding tags for in_diff findings that are not posted as inline comments
-    # (either because inline comments are unsupported or because advisory P2s are folded
-    # into the summary at strictness >= 2), so in-place edits never erase fingerprints.
-    for finding in tag_source:
-        if finding.id in emitted_tag_ids:
-            continue
-        if finding.diff_scope.strip().lower() != "in_diff":
-            continue
-        needs_summary_tag = (not capabilities.supports_inline_comments and not _is_open(finding)) or (
-            not is_blocking_finding(finding, strictness=strictness)
-        )
-        if not needs_summary_tag:
-            continue
-        sections.append(
-            _finding_tag_for(
-                finding,
-                round_num,
-                commit_sha=pr_info.head_sha,
-                round_history=merged_history,
-                include_detail=_is_open(finding),
+    # Preserve in_diff finding tags when inline comments are unavailable, or for
+    # legacy summary-only in_diff IDs during in-flight PR upgrades.
+    if not capabilities.supports_inline_comments or preserve_ids:
+        for finding in tag_source:
+            if finding.id in emitted_tag_ids or finding.diff_scope.strip().lower() != "in_diff":
+                continue
+            is_open = _is_open(finding)
+            if not capabilities.supports_inline_comments:
+                if is_open:
+                    continue
+                include_detail = False
+            elif finding.id in preserve_ids:
+                include_detail = is_open
+            else:
+                continue
+            sections.append(
+                _finding_tag_for(
+                    finding, round_num, commit_sha=pr_info.head_sha,
+                    round_history=merged_history, include_detail=include_detail,
+                )
             )
-        )
-        emitted_tag_ids.add(finding.id)
+            emitted_tag_ids.add(finding.id)
 
     return "\n".join(sections)
 
@@ -493,71 +527,31 @@ def render_inline_comments(
     round_history: dict[int | str, str] | None = None,
     strictness: int = 2,
 ) -> list[InlineComment]:
-    """Render severity-badged inline comments for open blocking ``in_diff`` findings."""
+    """Render concise severity-badged inline comments for open ``in_diff`` findings."""
+    level = _validate_strictness(strictness)
     if not capabilities.supports_inline_comments:
         return []
     normalized_history = _normalize_round_history(round_history)
-
-    in_diff_open = _sort_findings(
-        [
-            f
-            for f in findings
-            if _is_open(f)
-            and f.diff_scope.strip().lower() == "in_diff"
-            and is_blocking_finding(f, strictness=strictness)
-        ]
-    )
+    in_diff_open = _sort_findings([f for f in findings if _is_inline_candidate(f, level)])
 
     comments: list[InlineComment] = []
     for finding in in_diff_open:
         norm_start, norm_end = _normalize_line_bounds(finding.start_line, finding.end_line)
-        line = (
-            norm_end
-            if norm_end > 0
-            else (norm_start if norm_start > 0 else 1)
-        )
-        start_line = (
-            norm_start
-            if norm_start > 0 and norm_end > norm_start
-            else None
-        )
+        line = norm_end if norm_end > 0 else (norm_start if norm_start > 0 else 1)
+        start_line = norm_start if norm_start > 0 and norm_end > norm_start else None
 
-        body_parts: list[str] = [
-            f"{_severity_badge(finding.severity)} `{finding.id}` — "
-            f"**{_finding_title(finding)}** ({_neutralize_csr_tags(finding.category)})"
-        ]
+        body_parts: list[str] = [f"{_severity_badge(finding.severity)} **{_finding_title(finding)}**"]
         if finding.claim and finding.claim.strip():
             body_parts.extend(["", _neutralize_csr_tags(finding.claim.strip())])
         if finding.status.strip().lower() == "author_disputed_p0":
-            body_parts.extend(
-                ["", "*Author-disputed P0: requires non-author reviewer sign-off.*"]
-            )
-        for block in _render_fix_blocks(
-            finding, supports_suggestions=capabilities.supports_suggestions
-        ):
+            body_parts.extend(["", "*作者对 P0 存异议：需非作者评审确认后方可清除。*"])
+        for block in _render_fix_blocks(finding, supports_suggestions=capabilities.supports_suggestions):
             body_parts.extend(["", block])
-        body_parts.extend(
-            [
-                "",
-                _finding_tag_for(
-                    finding,
-                    round_num,
-                    commit_sha=commit_sha,
-                    round_history=normalized_history,
-                    include_detail=True,
-                ),
-            ]
+        tag = _finding_tag_for(
+            finding, round_num, commit_sha=commit_sha, round_history=normalized_history, include_detail=True
         )
-
-        comments.append(
-            InlineComment(
-                path=finding.file,
-                line=line,
-                start_line=start_line,
-                body="\n".join(body_parts),
-                side="RIGHT",
-            )
-        )
+        body_parts.extend(["", f"<sub>{_inline_code(finding.id)}</sub>", tag])
+        comments.append(InlineComment(path=finding.file, line=line, start_line=start_line, body="\n".join(body_parts), side="RIGHT"))
 
     return comments
 
@@ -579,9 +573,9 @@ def render_outside_diff_markdown(
 
     if not active_outside:
         lines: list[str] = [
-            "### Outside-Diff Findings",
+            "### Diff 外问题",
             "",
-            "All previously flagged outside-diff findings have been resolved or dismissed.",
+            "此前标记的 Diff 外问题均已解决或忽略。",
             "",
             OUTSIDE_DIFF_TAG,
         ]
@@ -597,60 +591,28 @@ def render_outside_diff_markdown(
         return "\n".join(lines)
 
     lines = [
-        f"### Outside-Diff Findings (Round {round_num})",
+        "### Diff 外问题",
         "",
         (
-            "Issues found outside the modified diff via code-graph impact analysis "
-            "(`P0`/`P1` affect the confidence score; `P2` items are advisory)."
-        ),
-        "",
-        (
-            "> Dismiss any item by replying with `dismiss <ID>: <reason>` "
-            f"(e.g., `dismiss {active_outside[0].id}: handled by API gateway`)."
+            "> 本次修改范围外的问题（`P0`/`P1` 影响评分，`P2` 仅作参考）。"
+            "回复 `dismiss <ID>: <reason>` 可忽略"
+            f"（例如 `dismiss {active_outside[0].id}: 已由网关层处理`）。"
         ),
     ]
 
     for finding in active_outside:
-        advisory_note = (
-            " *(advisory)*" if finding.severity.strip().upper() == "P2" else ""
+        advisory_note = " *(参考)*" if finding.severity.strip().upper() == "P2" else ""
+        header = (
+            f"{_severity_badge(finding.severity)} **{_finding_title(finding)}** "
+            f"· {_format_location(finding)} ({_inline_code(finding.id)}){advisory_note}{_dispute_suffix(finding)}"
         )
-        dispute_note = (
-            " *(author-disputed P0 — requires non-author sign-off)*"
-            if finding.status.strip().lower() == "author_disputed_p0"
-            else ""
-        )
-        lines.extend(
-            [
-                "",
-                f"{_severity_badge(finding.severity)} `{finding.id}` ({_neutralize_csr_tags(finding.category)}) "
-                f"at {_format_location(finding)} — **{_finding_title(finding)}**{advisory_note}{dispute_note}",
-            ]
-        )
-        if finding.claim and finding.claim.strip():
-            lines.extend(["", _neutralize_csr_tags(finding.claim.strip())])
-        for block in _render_fix_blocks(finding, supports_suggestions=False):
-            lines.extend(["", block])
-        lines.extend(
-            [
-                "",
-                _finding_tag_for(
-                    finding,
-                    round_num,
-                    commit_sha=commit_sha,
-                    round_history=normalized_history,
-                    include_detail=True,
-                ),
-            ]
+        _append_finding_block(
+            lines, finding, header, round_num, commit_sha=commit_sha, round_history=normalized_history
         )
 
     lines.extend(["", OUTSIDE_DIFF_TAG])
     for finding in closed_outside:
         lines.append(
-            _finding_tag_for(
-                finding,
-                round_num,
-                commit_sha=commit_sha,
-                round_history=normalized_history,
-            )
+            _finding_tag_for(finding, round_num, commit_sha=commit_sha, round_history=normalized_history)
         )
     return "\n".join(lines)

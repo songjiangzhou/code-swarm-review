@@ -224,6 +224,7 @@ class PRComment(SerializableModel):
     body: str
     created_at: str = ""
     reactions: list[Reaction] = field(default_factory=list)
+    url: str | None = None
 
 
 @dataclass
@@ -343,6 +344,7 @@ class ReviewState(SerializableModel):
     outside_diff_comment_id: str | None
     findings: list[TrackedFinding]
     round_history: dict[str, str] = field(default_factory=dict)
+    summary_finding_ids: list[str] = field(default_factory=list)
 
 
 @dataclass

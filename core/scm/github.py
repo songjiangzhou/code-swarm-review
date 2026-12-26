@@ -82,6 +82,7 @@ query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
             }
             nodes {
               id
+              url
               author {
                 login
               }
@@ -118,6 +119,7 @@ query($id: ID!, $cursor: String!) {
         }
         nodes {
           id
+          url
           author {
             login
           }
@@ -592,6 +594,7 @@ class GitHubAdapter(SCMAdapter):
                     body=str(item.get("body") or ""),
                     created_at=str(item.get("created_at") or ""),
                     reactions=reactions,
+                    url=(str(item.get("html_url") or "").strip() or None),
                 )
             )
         return comments
@@ -685,11 +688,7 @@ class GitHubAdapter(SCMAdapter):
             )
         return reactions
 
-    def _parse_thread_comments(
-        self,
-        node: dict[str, Any],
-        thread_id: str,
-    ) -> list[PRComment]:
+    def _parse_thread_comments(self, node: dict[str, Any], thread_id: str) -> list[PRComment]:
         comments_conn = node.get("comments") or {}
         if not isinstance(comments_conn, dict):
             return []
@@ -707,6 +706,7 @@ class GitHubAdapter(SCMAdapter):
                         body=str(cnode.get("body") or ""),
                         created_at=str(cnode.get("createdAt") or ""),
                         reactions=self._parse_comment_reactions(cnode, comment_id),
+                        url=(str(cnode.get("url") or "").strip() or None),
                     )
                 )
 
@@ -731,11 +731,7 @@ class GitHubAdapter(SCMAdapter):
                     f"Missing comments data in GraphQL response for thread {thread_id}"
                 )
             _append_nodes(next_conn.get("nodes"))
-            next_cursor = self._next_cursor(
-                next_conn.get("pageInfo"),
-                seen_cursors,
-                f"comments response for thread {thread_id}",
-            )
+            next_cursor = self._next_cursor(next_conn.get("pageInfo"), seen_cursors, f"comments response for thread {thread_id}")
         return thread_comments
 
     def list_review_threads(self, pr_ref: str) -> list[ReviewThread]:
