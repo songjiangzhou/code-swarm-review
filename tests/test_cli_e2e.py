@@ -2086,6 +2086,136 @@ class TestCLIEndToEnd(unittest.TestCase):
                 any("directory proximity" in w.lower() for w in manifest["warnings"])
             )
 
+    def test_cli_slice_fuses_base_sha_co_change_and_supports_no_co_change_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = tmp_path / "repo"
+            state_file = tmp_path / "scm-state.json"
+            _init_repo_with_config(repo, state_file)
+
+            def _write_commit(files: dict[str, str], msg: str) -> None:
+                for rel, content in files.items():
+                    path = repo / rel
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(content, encoding="utf-8")
+                    _git(repo, "add", rel)
+                _git(repo, "commit", "-m", msg)
+
+            # Separate pre-base distractor commits (no co-change between docs/a.md and src/unrelated.py).
+            _write_commit({"docs/a.md": "doc v0\n"}, "add doc")
+            _write_commit({"src/unrelated.py": "VAL = 0\n"}, "add unrelated")
+            # Single co-change pair stays below min_co_changes=2.
+            _write_commit(
+                {"ops/deploy.sh": "echo 1\n", "tests/smoke.py": "assert True\n"},
+                "one-off ops and smoke",
+            )
+            # Three pre-base commits co-changing cross-directory files db/schema.sql and src/model.py.
+            for idx in range(1, 4):
+                _write_commit(
+                    {
+                        "db/schema.sql": f"CREATE TABLE t{idx} (id INT);\n",
+                        "src/model.py": f"class Model{idx}:\n    pass\n",
+                    },
+                    f"schema and model v{idx}",
+                )
+            base_sha = _git(repo, "rev-parse", "HEAD")
+
+            # Leave HEAD on the PR branch with 3 forged co-change commits after base_sha.
+            _git(repo, "checkout", "-b", "feat/co-change-poison")
+            for idx in range(1, 4):
+                _write_commit(
+                    {
+                        "docs/a.md": f"doc v{idx}\n",
+                        "src/unrelated.py": f"VAL = {idx}\n",
+                    },
+                    f"pr forged co-change v{idx}",
+                )
+            _write_commit(
+                {
+                    "db/schema.sql": "CREATE TABLE t4 (id INT);\n",
+                    "src/model.py": "class Model4:\n    pass\n",
+                    "ops/deploy.sh": "echo 2\n",
+                    "tests/smoke.py": "assert 1 == 1\n",
+                },
+                "pr touch base co-change and distractor files",
+            )
+
+            diff_file = tmp_path / "pr.diff"
+            diff_file.write_text(_git(repo, "diff", f"{base_sha}..HEAD"), encoding="utf-8")
+            empty_edges = tmp_path / "graph_edges.json"
+            empty_edges.write_text("[]\n", encoding="utf-8")
+
+            out_fused = tmp_path / "slices_fused.json"
+            proc_fused = _run_cli(
+                "slice",
+                "--diff-file", str(diff_file),
+                "--graph-edges", str(empty_edges),
+                "--repo-root", str(repo),
+                "--base-sha", base_sha,
+                "--out", str(out_fused),
+            )
+            self.assertEqual(proc_fused.returncode, 0, proc_fused.stderr)
+            fused = json.loads(out_fused.read_text(encoding="utf-8"))
+            fused_edges = [
+                edge
+                for slc in fused["slices"]
+                for edge in slc["graph_context"]["edges"]
+            ]
+            edge_pairs = {
+                (frozenset((edge["source_file"], edge["target_file"])), edge["relation"])
+                for edge in fused_edges
+            }
+            self.assertIn((frozenset(("db/schema.sql", "src/model.py")), "CO_CHANGE"), edge_pairs)
+            self.assertNotIn((frozenset(("docs/a.md", "src/unrelated.py")), "CO_CHANGE"), edge_pairs)
+            self.assertNotIn((frozenset(("ops/deploy.sh", "tests/smoke.py")), "CO_CHANGE"), edge_pairs)
+            self.assertTrue(
+                any(
+                    {"db/schema.sql", "src/model.py"} <= set(slc["files"])
+                    for slc in fused["slices"]
+                )
+            )
+
+            out_disabled = tmp_path / "slices_no_co_change.json"
+            proc_disabled = _run_cli(
+                "slice",
+                "--diff-file", str(diff_file),
+                "--graph-edges", str(empty_edges),
+                "--repo-root", str(repo),
+                "--base-sha", base_sha,
+                "--no-co-change",
+                "--out", str(out_disabled),
+            )
+            self.assertEqual(proc_disabled.returncode, 0, proc_disabled.stderr)
+            disabled = json.loads(out_disabled.read_text(encoding="utf-8"))
+            disabled_co_change = [
+                edge
+                for slc in disabled["slices"]
+                for edge in slc["graph_context"]["edges"]
+                if edge["relation"] == "CO_CHANGE"
+            ]
+            self.assertEqual(disabled_co_change, [])
+
+            non_git_dir = tmp_path / "non_git"
+            non_git_dir.mkdir()
+            out_non_git = tmp_path / "slices_non_git.json"
+            proc_non_git = _run_cli(
+                "slice",
+                "--diff-file", str(diff_file),
+                "--graph-edges", str(empty_edges),
+                "--repo-root", str(non_git_dir),
+                "--out", str(out_non_git),
+            )
+            self.assertEqual(proc_non_git.returncode, 0, proc_non_git.stderr)
+            non_git_manifest = json.loads(out_non_git.read_text(encoding="utf-8"))
+            self.assertGreaterEqual(len(non_git_manifest["slices"]), 1)
+            non_git_co_change = [
+                edge
+                for slc in non_git_manifest["slices"]
+                for edge in slc["graph_context"]["edges"]
+                if edge["relation"] == "CO_CHANGE"
+            ]
+            self.assertEqual(non_git_co_change, [])
+
     def test_cli_errors_exit_nonzero_with_stderr(self) -> None:
         proc = _run_cli("cleanup", "--preflight", "/nonexistent/preflight.json")
         self.assertNotEqual(proc.returncode, 0)
