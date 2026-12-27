@@ -175,6 +175,14 @@ def _finding_tag_for(
     if tag_commit:
         tag_commit = _safe_tag_token(tag_commit, "") or None
     start_line, end_line = _normalize_line_bounds(finding.start_line, finding.end_line)
+    related_payload = (
+        [
+            {"file": loc.file, "start_line": loc.start_line, "end_line": loc.end_line}
+            for loc in finding.related_locations
+        ]
+        if finding.related_locations
+        else None
+    )
     return encode_finding_tag(
         finding_id=finding.id,
         fp=finding.fp,
@@ -190,6 +198,7 @@ def _finding_tag_for(
         claim=finding.claim if include_detail else None,
         suggested_fix=finding.suggested_fix if include_detail else None,
         suggested_fix_code=finding.suggested_fix_code if include_detail else None,
+        related_locations=related_payload,
     )
 
 
@@ -243,6 +252,27 @@ def _short_sha(sha: str) -> str:
 def _finding_title(finding: TrackedFinding) -> str:
     raw = finding.title.strip() or finding.category.strip() or finding.id
     return _neutralize_csr_tags(raw)
+
+
+def _render_related_locations_line(finding: TrackedFinding) -> str | None:
+    if not finding.related_locations:
+        return None
+    formatted: list[str] = []
+    for loc in finding.related_locations:
+        file_path = loc.file.strip()
+        if not file_path:
+            continue
+        start_line, end_line = _normalize_line_bounds(loc.start_line, loc.end_line)
+        if start_line > 0 and end_line > start_line:
+            coord = f"{file_path}:{start_line}-{end_line}"
+        elif start_line > 0:
+            coord = f"{file_path}:{start_line}"
+        else:
+            coord = file_path
+        formatted.append(_inline_code(_neutralize_csr_tags(coord)))
+    if not formatted:
+        return None
+    return f"同类受影响位置：{'、'.join(formatted)}"
 
 
 def _render_fix_blocks(
@@ -320,6 +350,9 @@ def _append_finding_block(
     lines.extend(["", header_line])
     if finding.claim and finding.claim.strip():
         lines.extend(["", _neutralize_csr_tags(finding.claim.strip())])
+    related_line = _render_related_locations_line(finding)
+    if related_line:
+        lines.extend(["", related_line])
     for block in _render_fix_blocks(finding, supports_suggestions=False):
         lines.extend(["", block])
     tag = _finding_tag_for(
@@ -545,6 +578,9 @@ def render_inline_comments(
             body_parts.extend(["", _neutralize_csr_tags(finding.claim.strip())])
         if finding.status.strip().lower() == "author_disputed_p0":
             body_parts.extend(["", "*作者对 P0 存异议：需非作者评审确认后方可清除。*"])
+        related_line = _render_related_locations_line(finding)
+        if related_line:
+            body_parts.extend(["", related_line])
         for block in _render_fix_blocks(finding, supports_suggestions=capabilities.supports_suggestions):
             body_parts.extend(["", block])
         tag = _finding_tag_for(

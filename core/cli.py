@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from core.config import CSRConfig, SCMConfig, load_config, read_base_file
+from core.config import CSRConfig, SCMConfig, load_base_constitution, load_config, read_base_file
 from core.fingerprints import (
     is_csr_metadata_comment,
     parse_dismiss_commands,
@@ -47,10 +47,14 @@ from core.models import (
     normalize_enum_fields,
     to_dict,
 )
+from core.pass2_ops import cluster_pass1_findings
 from core.publish_ops import (
     clamp_inline_comments_to_diff,
     extract_right_side_hunk_ranges,
     hydrate_inline_comment_urls,
+    load_cluster_aliases,
+    resolve_addressed_threads,
+    safe_get_viewer_login,
     validate_bootstrap_plugin,
 )
 from core.renderer import (
@@ -146,9 +150,14 @@ def _sanitize_branch_filename(branch: str) -> str:
     return cleaned.replace("/", "__").replace("\\", "__")
 
 
-def _load_base_artifacts(repo_root: str, base_sha: str) -> tuple[CSRConfig, str, dict[str, Any]]:
+def _load_base_artifacts(
+    repo_root: str, base_sha: str
+) -> tuple[CSRConfig, str, str, str, list[str], dict[str, Any]]:
     base_config = load_config(repo_root, base_sha=base_sha)
     base_rules_md = read_base_file(repo_root, base_sha, ".csr/rules.md") or ""
+    pos_rules_md, sup_rules_md, const_sources = load_base_constitution(
+        repo_root, base_sha, base_config, base_rules_md
+    )
     raw_noise = read_base_file(repo_root, base_sha, ".csr/noise-memory.json")
     if raw_noise and raw_noise.strip():
         try:
@@ -158,7 +167,7 @@ def _load_base_artifacts(repo_root: str, base_sha: str) -> tuple[CSRConfig, str,
         base_noise_memory = to_dict(NoiseMemory.from_dict(noise_data))
     else:
         base_noise_memory = to_dict(NoiseMemory())
-    return base_config, base_rules_md, base_noise_memory
+    return base_config, base_rules_md, pos_rules_md, sup_rules_md, const_sources, base_noise_memory
 
 
 def _load_adapter_with_override(
@@ -224,27 +233,19 @@ def _cmd_preflight(args: argparse.Namespace) -> int:
         # If base_sha isn't fetched yet (e.g., fresh clone), prepare_checkout runs first so
         # fetch_pr_head can bring in history, and we clean up the worktree on any error.
         if _commit_exists_locally(repo_root, pr_info.base_sha):
-            base_config, base_rules_md, base_noise_memory = _load_base_artifacts(
+            base_config, base_rules_md, pos_rules_md, sup_rules_md, const_sources, base_noise_memory = _load_base_artifacts(
                 repo_root, pr_info.base_sha
             )
             if base_config.scm != init_config.scm:
-                adapter = _load_adapter_with_override(
-                    base_config.scm, repo_root, provider_override=args.provider
-                )
-            checkout = prepare_checkout(
-                repo_root, pr_info, adapter, keep_worktree=args.keep_worktree
-            )
+                adapter = _load_adapter_with_override(base_config.scm, repo_root, provider_override=args.provider)
+            checkout = prepare_checkout(repo_root, pr_info, adapter, keep_worktree=args.keep_worktree)
         else:
-            checkout = prepare_checkout(
-                repo_root, pr_info, adapter, keep_worktree=args.keep_worktree
-            )
-            base_config, base_rules_md, base_noise_memory = _load_base_artifacts(
+            checkout = prepare_checkout(repo_root, pr_info, adapter, keep_worktree=args.keep_worktree)
+            base_config, base_rules_md, pos_rules_md, sup_rules_md, const_sources, base_noise_memory = _load_base_artifacts(
                 repo_root, pr_info.base_sha
             )
             if base_config.scm != init_config.scm:
-                adapter = _load_adapter_with_override(
-                    base_config.scm, repo_root, provider_override=args.provider
-                )
+                adapter = _load_adapter_with_override(base_config.scm, repo_root, provider_override=args.provider)
 
         pr_comments = adapter.list_pr_comments(pr_key)
         threads = adapter.list_review_threads(pr_key)
@@ -302,6 +303,9 @@ def _cmd_preflight(args: argparse.Namespace) -> int:
             "diff_path": str(diff_path),
             "full_diff_path": str(full_diff_path),
             "base_rules_md": base_rules_md,
+            "base_positive_rules_md": pos_rules_md,
+            "base_suppressed_rules_md": sup_rules_md,
+            "constitution_sources": const_sources,
             "base_noise_memory": base_noise_memory,
             "warnings": warnings,
         }
@@ -433,9 +437,22 @@ def _load_verdicts(verdicts_path: Path) -> tuple[list[Pass2Verdict], dict[str, s
             f"Expected JSON array or {{'verdicts': [...], 'prior_updates': {{...}}}} in {verdicts_path}"
         )
 
-    verdicts = [Pass2Verdict.from_dict(normalize_enum_fields(i, upper=("verdict", "severity"))) for i in raw_verdicts]
+    verdicts: list[Pass2Verdict] = []
+    for item in raw_verdicts:
+        norm = normalize_enum_fields(item, upper=("verdict", "severity"))
+        if isinstance(norm, dict) and norm.get("drop_suggested_fix_code") is None:
+            norm["drop_suggested_fix_code"] = False
+        verdicts.append(Pass2Verdict.from_dict(norm))
     prior_updates = {str(k): str(v) for k, v in raw_prior_updates.items()}
     return verdicts, prior_updates
+
+
+def _cmd_prepare_pass2(args: argparse.Namespace) -> int:
+    clustered = cluster_pass1_findings(_load_pass1_findings(Path(args.pass1_dir)))
+    out_path = Path(args.out).resolve()
+    _write_json(out_path, clustered)
+    _emit_json({"out_path": str(out_path), "raw_count": clustered["raw_count"], "cluster_count": clustered["cluster_count"], "deduped_count": clustered["deduped_count"]})
+    return 0
 
 
 def _cmd_validate_pass2(args: argparse.Namespace) -> int:
@@ -453,6 +470,7 @@ def _cmd_validate_pass2(args: argparse.Namespace) -> int:
     raw_pass1 = _load_pass1_findings(Path(args.pass1_dir))
     deduped_pass1 = dedup_pass1_findings(raw_pass1)
     verdicts, prior_updates = _load_verdicts(Path(args.verdicts))
+    cluster_aliases = load_cluster_aliases(Path(args.clusters) if args.clusters else None)
 
     updated_findings, validated_verdicts = apply_pass2_verdicts(
         pass1_findings=raw_pass1,
@@ -461,6 +479,7 @@ def _cmd_validate_pass2(args: argparse.Namespace) -> int:
         prior_state=prior_state,
         incremental=incremental,
         strictness=base_config.strictness,
+        cluster_aliases=cluster_aliases,
     )
     score_result = compute_score(updated_findings, strictness=base_config.strictness)
 
@@ -640,8 +659,19 @@ def _cmd_publish(args: argparse.Namespace) -> int:
         ),
     )
 
-    # Re-fetch live PR state immediately before approve_pr to prevent approving stale commits.
+    # Re-fetch live PR state before auto-resolving threads or approving stale commits.
     latest_pr = adapter.get_pr(pr_key)
+    head_unchanged = (
+        latest_pr.state.strip().upper() == "OPEN"
+        and latest_pr.head_sha.strip() == pr_info.head_sha.strip()
+        and latest_pr.base_branch == pr_info.base_branch
+    )
+    resolved_thread_ids: list[str] = []
+    if head_unchanged and base_config.auto_resolve_addressed and capabilities.supports_thread_resolution:
+        resolved_thread_ids, resolve_warnings = resolve_addressed_threads(adapter, pr_key, findings)
+        for msg in resolve_warnings:
+            sys.stderr.write(f"warning: {msg}\n")
+    viewer_login = safe_get_viewer_login(adapter)
     auto_approve_decision = evaluate_auto_approve(
         score_result=score_result,
         pr_info=latest_pr,
@@ -652,6 +682,7 @@ def _cmd_publish(args: argparse.Namespace) -> int:
         capabilities=capabilities,
         open_findings=findings,
         strictness=base_config.strictness,
+        viewer_login=viewer_login,
     )
     if latest_pr.base_branch != pr_info.base_branch:
         auto_approve_decision = AutoApproveDecision(
@@ -686,6 +717,7 @@ def _cmd_publish(args: argparse.Namespace) -> int:
         "summary_comment_id": summary_comment_id,
         "outside_diff_comment_id": outside_comment_id,
         "inline_comment_ids": inline_comment_ids,
+        "resolved_thread_ids": resolved_thread_ids,
         "approved": approved,
         "auto_approve": to_dict(auto_approve_decision),
         "head_sha": pr_info.head_sha,
@@ -1030,15 +1062,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_preflight.add_argument("--pr", required=True, help="PR reference (number or ID).")
     p_preflight.add_argument("--repo-root", default=".", help="Main repository root directory.")
     p_preflight.add_argument("--full", action="store_true", help="Force full PR diff review.")
-    p_preflight.add_argument(
-        "--keep-worktree", action="store_true", help="Keep temporary worktree on cleanup."
-    )
+    p_preflight.add_argument("--keep-worktree", action="store_true", help="Keep temporary worktree on cleanup.")
     p_preflight.add_argument("--provider", default=None, help="Override SCM provider name.")
-    p_preflight.add_argument(
-        "--trust-working-tree-plugin",
-        action="store_true",
-        help="Allow executing scm.plugin_module from working-tree .csr/config.json before base_sha verification.",
-    )
+    p_preflight.add_argument("--trust-working-tree-plugin", action="store_true", help="Allow executing working-tree scm.plugin_module before base_sha verification.")
     p_preflight.add_argument("--out", default=None, help="Override preflight.json output path.")
     p_preflight.set_defaults(func=_cmd_preflight)
 
@@ -1046,35 +1072,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_slice.add_argument("--diff-file", required=True, help="Path to unified diff file.")
     p_slice.add_argument("--out", required=True, help="Output path for slices.json.")
     p_slice.add_argument("--graph-edges", default=None, help="JSON file of graph edges.")
-    p_slice.add_argument(
-        "--allow-no-graph",
-        action="store_true",
-        help="Allow directory-proximity slicing when --graph-edges is unavailable (adds warning).",
-    )
+    p_slice.add_argument("--allow-no-graph", action="store_true", help="Allow directory-proximity slicing when --graph-edges is unavailable.")
     p_slice.add_argument("--outlines", default=None, help="Optional JSON file of file outlines.")
     p_slice.add_argument("--repo-root", default=".", help="Repository root for config loading.")
     p_slice.add_argument("--base-sha", default=None, help="Base commit SHA for .csr/config.json and co-change history.")
     p_slice.add_argument("--no-co-change", action="store_true", help="Disable git co-change edge fusion.")
     p_slice.set_defaults(func=_cmd_slice)
 
-    p_validate = subparsers.add_parser(
-        "validate-pass2", help="Apply Pass 2 filter-only verdicts and compute score."
-    )
+    p_prep = subparsers.add_parser("prepare-pass2", help="Deterministically cluster cross-slice Pass 1 findings before Pass 2.")
+    p_prep.add_argument("--pass1-dir", required=True, help="Directory of Pass 1 slice JSON files.")
+    p_prep.add_argument("--out", required=True, help="Output path for clustered_pass1.json.")
+    p_prep.set_defaults(func=_cmd_prepare_pass2)
+
+    p_validate = subparsers.add_parser("validate-pass2", help="Apply Pass 2 filter-only verdicts and compute score.")
     p_validate.add_argument("--preflight", required=True, help="Path to preflight.json.")
     p_validate.add_argument("--pass1-dir", required=True, help="Directory of Pass 1 slice JSON files.")
     p_validate.add_argument("--verdicts", required=True, help="Path to Pass 2 verdicts JSON.")
-    p_validate.add_argument(
-        "--risk-level",
-        required=True,
-        choices=["LOW", "MEDIUM", "HIGH", "CRITICAL"],
-        help="Assessed change risk level.",
-    )
+    p_validate.add_argument("--clusters", default=None, help="Optional clustered_pass1.json from prepare-pass2.")
+    p_validate.add_argument("--risk-level", required=True, choices=["LOW", "MEDIUM", "HIGH", "CRITICAL"], help="Assessed change risk level.")
     p_validate.add_argument("--out", required=True, help="Output path for final.json.")
     p_validate.set_defaults(func=_cmd_validate_pass2)
 
-    p_publish = subparsers.add_parser(
-        "publish", help="Render and publish review comments and optional approval."
-    )
+    p_publish = subparsers.add_parser("publish", help="Render and publish review comments and optional approval.")
     p_publish.add_argument("--preflight", required=True, help="Path to preflight.json.")
     p_publish.add_argument("--final", required=True, help="Path to final.json.")
     p_publish.add_argument("--summary-text", required=True, help="Path to summary prose file.")
@@ -1087,24 +1106,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_cleanup.add_argument("--preflight", required=True, help="Path to preflight.json.")
     p_cleanup.set_defaults(func=_cmd_cleanup)
 
-    p_sync = subparsers.add_parser(
-        "sync-fetch", help="Harvest merged PR feedback and adoption evidence."
-    )
+    p_sync = subparsers.add_parser("sync-fetch", help="Harvest merged PR feedback and adoption evidence.")
     p_sync.add_argument("--target-branch", required=True, help="Merged target branch name.")
     p_sync.add_argument("--date", default=None, help="Date YYYY-MM-DD (default: today UTC).")
-    p_sync.add_argument(
-        "--tz-offset",
-        default="Z",
-        help="Timezone offset for the daily window ('Z' or '±HH:MM').",
-    )
+    p_sync.add_argument("--tz-offset", default="Z", help="Timezone offset for the daily window ('Z' or '±HH:MM').")
     p_sync.add_argument("--provider", default=None, help="Override SCM provider name.")
     p_sync.add_argument("--repo-root", default=".", help="Repository root directory.")
     p_sync.add_argument("--out", default=None, help="Override output harvest JSON path.")
     p_sync.set_defaults(func=_cmd_sync_fetch)
 
-    p_mem = subparsers.add_parser(
-        "memory-update", help="Update noise memory, rules.md, and daily feedback digest."
-    )
+    p_mem = subparsers.add_parser("memory-update", help="Update noise memory, rules.md, and daily feedback digest.")
     p_mem.add_argument("--classified", required=True, help="Path to classified feedback JSON.")
     p_mem.add_argument("--target-branch", required=True, help="Target branch name.")
     p_mem.add_argument("--date", required=True, help="Date YYYY-MM-DD.")

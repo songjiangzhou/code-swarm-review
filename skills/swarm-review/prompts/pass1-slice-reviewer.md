@@ -9,25 +9,30 @@
 
 ## 输入说明
 
-- `slice`：`slices.json` 中的单个对象，包含 `slice_id`、`files`、`diff_lines`、`hunks`、`graph_context`（`edges`、`external_neighbors`、`risk_labels`、`total_weight`）以及 `oversized_hunk`。
+- `slice`：`slices.json` 中的单个对象，包含 `slice_id`、`track`（`"production"`、`"test"` 或 `"docs"`）、`files`、`diff_lines`、`hunks`、`graph_context`（`edges`、`external_neighbors`、`risk_labels`、`total_weight`）以及 `oversized_hunk`。
 - `checkout_path`：当前审查的检出目录（可能是 detached 临时 worktree）。
 - `graph_project_name`：为 `checkout_path` 建立的 `codebase-memory-mcp` 图项目名称。
 - `mode`：`"FULL"` 或 `"INCREMENTAL"`。
+- `base_positive_rules_md`：从 PR 基线分支读取的正向仓库宪法与领域红线（例如 `AGENTS.md`、`.csr/rules.md` 人工规则；不含历史噪音抑制区块）。
 - `out_path`：目标 JSON 文件路径（例如 `<run_dir>/pass1/slice-01.json`）。
 
 ## 调查步骤
 
-1. 逐一检查 `slice.hunks` 中的每个 hunk。当 `oversized_hunk` 为 `true` 时，注意查看 `split_note`、`chunk_index` 与 `chunk_count`，并结合 chunk 之外的上下文代码分析。
+1. 逐一检查 `slice.hunks` 中的每个 hunk。当 `oversized_hunk` 为 `true` 时，注意查看 `split_note`、`chunk_index` 与 `chunk_count`，并结合 chunk 之外的上下文代码分析。若 `base_positive_rules_md` 非空，对照其中明确声明的领域红线、架构约束与不变量检查本次改动是否违背。
 2. 使用 `codebase-memory-mcp`（作用域限定为 `graph_project_name`）开展多跳调用链追踪与隐式契约核查：
    - 调用 `trace_path` 沿变更符号与 `graph_context.external_neighbors` 追踪上游调用方与下游被调方，明确传入 `include_overrides: true` 与 `risk_labels: true`；涉及跨函数输入、鉴权或状态传递链路时，使用 `mode: "data_flow"` 追踪数据流传播。
    - 检查 `slice.graph_context.edges` 中的 `CO_CHANGE`（历史共变）与 `TESTS`（受影响测试）边：当出现 `CO_CHANGE` 边时，重点检查跨文件隐式契约是否同步更新（如 Schema、配置、测试或文档是否与实现漂移）。
    - 调用 `search_graph` 与 `query_graph` 查找同类实现、重复逻辑及契约消费方。
    - 下结论前，调用 `get_code_snippet` 与 `get_file_outline` 通读调用方、被调方、守卫条件与错误处理路径的完整代码体。
-3. 同时检查两类范围：
+3. 同时检查两类范围（遵守 **`outside_diff` 归属权规则**）：
    - `in_diff`：位于本次变更 hunk 内部的缺陷。
-   - `outside_diff`：因本次契约变更（例如返回值类型、可空性、异常类型或锁前提变更）导致未修改的调用方/被调方被破坏的缺陷。
+   - `outside_diff`：**仅当引发契约变更的源符号位于本切片的 `slice.files` 中**时，才报告因该变更（例如新增抛错、修改返回值类型/可空性/异常类型或锁前提）导致未修改的调用方/被调方被破坏的缺陷。
+   - **分轨边界（`slice.track` 为 `"test"` 或 `"docs"` 时）**：仅审查本切片内测试/文档本身的缺陷（如虚假断言、测试隔离缺陷、文档与实现严重冲突），**严禁**借图邻居跨文件重复报告生产代码文件的 `outside_diff` 问题。
 4. 偏向**高召回**：只要存在现实可触发的失败场景，且你已阅读的直接代码证据尚未将其证伪，就应作为结构化假设输出，交由 Pass 2 进一步验证。
-5. 在 `INCREMENTAL` 模式下，聚焦于本轮修复 hunk 及其直接调用方/被调方（`external_neighbors`）。仅当未改动代码存在 `P0` 级缺陷或被本轮修复破坏时，才报告未改动代码上的问题。
+5. 在 `INCREMENTAL` 模式下，聚焦于本轮修复 hunk 及其直接调用方/被调方（`external_neighbors`）。仅当未改动代码满足以下两种情形之一时才报告：
+   - 存在 `P0` 级致命缺陷；或
+   - **被本轮增量 diff 中的契约变更直接破坏的 `P1` `outside_diff`**（此时必须在输出中填写 `"trigger_source_symbol"`，标明本轮增量 diff 中引发破损的源符号）。
+   - 严禁报告未改动代码上未被本轮破坏的存量 `P1`/`P2` 旧问题。
 
 ## 缺陷分类口径
 
@@ -62,6 +67,7 @@
 - 每条发现的可选键：
   - `"diff_scope"`：`"in_diff"`（默认）或 `"outside_diff"`
   - `"suggested_fix_code"`：仅当替换代码短小且自包含（`<= 12` 行，且精确匹配 diff hunk 内的 `start_line..end_line`）时提供直接可替换的代码字符串；否则填 `null`
+  - `"trigger_source_symbol"`：仅在 `diff_scope == "outside_diff"` 时填写本切片 diff 中引发该契约破损的源符号（尤其在 `INCREMENTAL` 模式下用于证明属于本轮新破损）；否则填 `null`
 - Diff hunk 行号规则：对于 `"diff_scope": "in_diff"`，`start_line` 与 `end_line` **必须**严格落在变更 diff hunk 的新文件可见行号范围内，避免 GitHub 行内评论返回 HTTP 422 拒收。
 
 ## 输出示例

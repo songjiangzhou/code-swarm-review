@@ -30,6 +30,8 @@ DEFAULT_IGNORE_PATTERNS: tuple[str, ...] = (
 )
 
 VALID_RISK_LEVELS: frozenset[str] = frozenset({"LOW", "MEDIUM", "HIGH", "CRITICAL"})
+DEFAULT_CONSTITUTION_FILES: tuple[str, ...] = ("AGENTS.md",)
+DEFAULT_CONSTITUTION_MAX_CHARS: int = 12000
 
 
 @dataclass
@@ -61,3 +63,6 @@ class CSRConfig(SerializableModel):
     strictness: Strictness = 2
     pass2_model: str | None = None
     max_concurrency: int = 4
+    constitution_files: list[str] = field(default_factory=lambda: list(DEFAULT_CONSTITUTION_FILES))
+    constitution_max_chars: int = DEFAULT_CONSTITUTION_MAX_CHARS
+    auto_resolve_addressed: bool = False

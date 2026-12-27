@@ -101,3 +101,7 @@ class SCMAdapter(ABC):
     ) -> None:
         """Mark an existing review thread as resolved when ``supports_thread_resolution`` is True."""
         raise SCMError("resolve_review_thread is not supported by this adapter")
+
+    def get_viewer_login(self) -> str | None:
+        """Return the authenticated SCM user login, or ``None`` when unavailable."""
+        return None

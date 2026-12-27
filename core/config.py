@@ -7,6 +7,8 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from core.config_schema import (
+    DEFAULT_CONSTITUTION_FILES,
+    DEFAULT_CONSTITUTION_MAX_CHARS,
     DEFAULT_IGNORE_PATTERNS,
     VALID_RISK_LEVELS,
     AutoApproveConfig,
@@ -15,15 +17,19 @@ from core.config_schema import (
     SCMConfig,
 )
 from core.git_ops import run_git, validate_base_sha
+from core.memory_store import split_rules_md
 from core.models import RiskLevel, Strictness
 
 __all__ = [
+    "DEFAULT_CONSTITUTION_FILES",
+    "DEFAULT_CONSTITUTION_MAX_CHARS",
     "DEFAULT_IGNORE_PATTERNS",
     "VALID_RISK_LEVELS",
     "AutoApproveConfig",
     "CSRConfig",
     "MemoryConfig",
     "SCMConfig",
+    "load_base_constitution",
     "load_config",
     "read_base_file",
 ]
@@ -242,6 +248,24 @@ def load_config(repo_root: str, base_sha: str | None = None) -> CSRConfig:
     else:
         resolved_ignores = _require_str_list(ignore_patterns, "ignore_patterns")
 
+    raw_constitution_files = data.get("constitution_files")
+    if raw_constitution_files is None:
+        resolved_constitution = list(DEFAULT_CONSTITUTION_FILES)
+    else:
+        resolved_constitution = [
+            _normalize_rel_path(item)
+            for item in _require_str_list(raw_constitution_files, "constitution_files")
+        ]
+
+    constitution_max_chars = _require_positive_int(
+        data.get("constitution_max_chars", DEFAULT_CONSTITUTION_MAX_CHARS),
+        "constitution_max_chars",
+    )
+    auto_resolve_addressed = _require_bool(
+        data.get("auto_resolve_addressed", False),
+        "auto_resolve_addressed",
+    )
+
     return CSRConfig(
         scm=scm,
         auto_approve=auto_approve,
@@ -252,4 +276,50 @@ def load_config(repo_root: str, base_sha: str | None = None) -> CSRConfig:
         max_concurrency=_require_positive_int(
             data.get("max_concurrency", 4), "max_concurrency"
         ),
+        constitution_files=resolved_constitution,
+        constitution_max_chars=constitution_max_chars,
+        auto_resolve_addressed=auto_resolve_addressed,
     )
+
+
+def load_base_constitution(
+    repo_root: str,
+    base_sha: str | None,
+    config: CSRConfig,
+    base_rules_md: str,
+) -> tuple[str, str, list[str]]:
+    """Load positive repository rules from ``base_sha`` separated from auto-suppressed rules.
+
+    Returns ``(base_positive_rules_md, base_suppressed_rules_md, constitution_sources)``.
+    All files are read strictly via ``read_base_file(..., base_sha, ...)`` so PR head
+    edits can never tamper with positive repository rules.
+    """
+    manual_rules_md, auto_rules_md = split_rules_md(base_rules_md)
+    sections: list[str] = []
+    sources: list[str] = []
+
+    if manual_rules_md:
+        sections.append(f"### .csr/rules.md\n\n{manual_rules_md}")
+        sources.append(".csr/rules.md")
+
+    seen_paths: set[str] = {".csr/rules.md"}
+    for raw_path in config.constitution_files:
+        norm_path = _normalize_rel_path(raw_path)
+        if norm_path in seen_paths:
+            continue
+        seen_paths.add(norm_path)
+        content = read_base_file(repo_root, base_sha, norm_path)
+        if content is None or not content.strip():
+            continue
+        sections.append(f"### {norm_path}\n\n{content.strip()}")
+        sources.append(norm_path)
+
+    combined = "\n\n---\n\n".join(sections)
+    max_chars = max(1, int(config.constitution_max_chars))
+    if len(combined) > max_chars:
+        suffix = "\n\n...(truncated to constitution_max_chars)"
+        if max_chars <= len(suffix):
+            combined = combined[:max_chars]
+        else:
+            combined = combined[: max_chars - len(suffix)].rstrip() + suffix
+    return combined, auto_rules_md, sources

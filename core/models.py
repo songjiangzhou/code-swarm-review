@@ -22,6 +22,7 @@ PatternStatus = Literal["active", "suppressed"]
 RiskLevel = Literal["LOW", "MEDIUM", "HIGH", "CRITICAL"]
 Strictness = Literal[1, 2, 3]
 InlineSide = Literal["LEFT", "RIGHT"]
+SliceTrack = Literal["production", "test", "docs", "mixed"]
 
 
 def to_dict(obj: Any) -> Any:
@@ -276,6 +277,7 @@ class Slice(SerializableModel):
     hunks: list[dict[str, Any]]
     graph_context: dict[str, Any]
     oversized_hunk: bool = False
+    track: SliceTrack = "production"
 
 
 @dataclass
@@ -285,6 +287,14 @@ class SliceManifest(SerializableModel):
     binary_files: list[str]
     total_diff_lines: int
     warnings: list[str] = field(default_factory=list)
+
+
+@dataclass
+class RelatedLocation(SerializableModel):
+    file: str
+    start_line: int
+    end_line: int
+    temp_id: str | None = None
 
 
 @dataclass
@@ -303,6 +313,7 @@ class Pass1Finding(SerializableModel):
     suggested_fix: str
     diff_scope: DiffScope = "in_diff"
     suggested_fix_code: str | None = None
+    trigger_source_symbol: str | None = None
 
 
 @dataclass
@@ -314,6 +325,10 @@ class Pass2Verdict(SerializableModel):
     rationale: str = ""
     fp: str | None = None
     finding_id: str | None = None
+    merged_into: str | None = None
+    refined_suggested_fix: str | None = None
+    drop_suggested_fix_code: bool = False
+    trigger_source_symbol: str | None = None
 
 
 @dataclass
@@ -334,6 +349,7 @@ class TrackedFinding(SerializableModel):
     suggested_fix_code: str | None = None
     comment_url: str | None = None
     dismissal_reason: str | None = None
+    related_locations: list[RelatedLocation] = field(default_factory=list)
 
 
 @dataclass

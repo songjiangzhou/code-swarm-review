@@ -21,11 +21,11 @@
 +-----------------+-----------------+    |     IGNORED)                         |
                   |                      +------------------+-------------------+
                   v                                         v
-+------------------------------------------------------------------------------------+
-|                        python3 -m core.cli  (Python 3.10+ 标准库)                   |
-| preflight | slice | validate-pass2 | publish | cleanup | sync-fetch | memory-update|
-| fetch-comments | apply-reactions | resolve-comments                                |
-+--------+-----------------------------------+---------------------------------------+
++--------------------------------------------------------------------------------------------+
+|                        python3 -m core.cli  (Python 3.10+ 标准库)                           |
+| preflight | slice | prepare-pass2 | validate-pass2 | publish | cleanup | sync-fetch        |
+| memory-update | fetch-comments | apply-reactions | resolve-comments                        |
++--------+-----------------------------------+-----------------------------------------------+
          |                                   |
          v                                   v
 +------------------------+       +----------------------------------------------+
@@ -119,7 +119,12 @@ ln -s ~/code/code-swarm-review/skills/pr-comment-resolver ~/.agents/skills/pr-co
   ],
   "strictness": 2,
   "pass2_model": null,
-  "max_concurrency": 4
+  "max_concurrency": 4,
+  "constitution_files": [
+    "AGENTS.md"
+  ],
+  "constitution_max_chars": 12000,
+  "auto_resolve_addressed": false
 }
 ```
 
@@ -137,6 +142,9 @@ ln -s ~/code/code-swarm-review/skills/pr-comment-resolver ~/.agents/skills/pr-co
 | `strictness` | `2` | 审查严格度（`1` = 详细模式，`in_diff` `P2` 阻塞合并并发布行内评论；`2` = 平衡默认，`P0`–`P1` 阻塞合并，`in_diff` `P2` 发布非阻塞行内评论；`3` = 仅关键问题，确定性抑制全部 `P2`） |
 | `pass2_model` | `null` | 可选的 Pass 2 对抗验证模型提示（用于模型反转） |
 | `max_concurrency` | `4` | Pass 1 切片子代理的最大并发数 |
+| `constitution_files` | `["AGENTS.md"]` | 从 PR `base_sha` 额外读取的正向仓库宪法文件列表（与 `.csr/rules.md` 人工规则合并喂给 Pass 1，不含噪音抑制区块；设为 `[]` 可禁用） |
+| `constitution_max_chars` | `12000` | 正向仓库宪法拼接后的字符预算上限（超出时确定性截断，防止污染 Pass 1 上下文） |
+| `auto_resolve_addressed` | `false` | 设为 `true` 且平台支持线程操作时，`publish` 会自动 resolve 已由 Pass 2 验证为 `addressed` 的本系统行内线程 |
 
 ## 运行 Skill 1：`swarm-review`
 
@@ -146,10 +154,11 @@ ln -s ~/code/code-swarm-review/skills/pr-comment-resolver ~/.agents/skills/pr-co
 2. 调用 `codebase-memory-mcp` 建立图索引并执行 `detect_changes` / `trace_path` / `query_graph` / `get_file_outline`
 3. `python3 -m core.cli slice --diff-file ... --out ... --graph-edges ... --outlines ... --repo-root ... --base-sha ...`
 4. 并行调度 Pass 1 子代理，写入 `<run_dir>/pass1/<slice_id>.json`
-5. 运行 Pass 2 仅过滤对抗证伪，写入 `<run_dir>/pass2/verdicts.json`
-6. `python3 -m core.cli validate-pass2 --preflight ... --pass1-dir ... --verdicts ... --risk-level ... --out ...`
-7. `python3 -m core.cli publish --preflight ... --final ... --summary-text ... [--mermaid-file ...] --out ...`
-8. `python3 -m core.cli cleanup --preflight ...` + 调用 `codebase-memory-mcp` 的 `delete_project` 清理临时图索引
+5. `python3 -m core.cli prepare-pass2 --pass1-dir ... --out ...`（按 `(file, line_overlap)` 确定性预聚类跨切片重复候选）
+6. 运行 Pass 2 仅过滤对抗证伪，写入 `<run_dir>/pass2/verdicts.json`
+7. `python3 -m core.cli validate-pass2 --preflight ... --pass1-dir ... --verdicts ... --clusters ... --risk-level ... --out ...`
+8. `python3 -m core.cli publish --preflight ... --final ... --summary-text ... [--mermaid-file ...] --out ...`
+9. `python3 -m core.cli cleanup --preflight ...` + 调用 `codebase-memory-mcp` 的 `delete_project` 清理临时图索引
 
 完整的执行契约、评分规则与分级异议权限（PR 作者不可自消 `P0`）详见 [`skills/swarm-review/SKILL.md`](skills/swarm-review/SKILL.md)。
 

@@ -5,10 +5,12 @@ from __future__ import annotations
 import re
 from collections.abc import Callable
 from dataclasses import replace
+from pathlib import Path
 
 from core.config import CSRConfig, load_config
 from core.fingerprints import parse_finding_tags
 from core.git_ops import resolve_default_branch_sha
+from core.io_ops import read_json_file
 from core.models import InlineComment, TrackedFinding
 from core.scm import SCMAdapter, SCMError
 from core.slicer import parse_unified_diff
@@ -194,3 +196,79 @@ def validate_bootstrap_plugin(
         f"Refusing to load untrusted {untrusted_summary} from working-tree "
         f".csr/config.json before base_sha is verified; {hint}"
     )
+
+
+def safe_get_viewer_login(adapter: SCMAdapter) -> str | None:
+    """Best-effort lookup of the authenticated SCM viewer login."""
+    try:
+        login = adapter.get_viewer_login()
+    except SCMError:
+        return None
+    if isinstance(login, str) and login.strip():
+        return login.strip()
+    return None
+
+
+def resolve_addressed_threads(
+    adapter: SCMAdapter,
+    pr_key: str,
+    findings: list[TrackedFinding],
+) -> tuple[list[str], list[str]]:
+    """Best-effort auto-resolution for CSR-owned inline threads verified as ``addressed``."""
+    addressed_ids = {
+        f.id
+        for f in findings
+        if f.status.strip().lower() == "addressed"
+        and f.diff_scope.strip().lower() == "in_diff"
+    }
+    if not addressed_ids:
+        return [], []
+    closed_ids = {
+        f.id
+        for f in findings
+        if f.status.strip().lower() in ("addressed", "dismissed")
+    }
+    try:
+        threads = adapter.list_review_threads(pr_key)
+    except SCMError as exc:
+        return [], [f"auto_resolve_addressed skipped because list_review_threads failed: {exc}"]
+
+    resolved_ids: list[str] = []
+    warnings: list[str] = []
+    for thread in threads:
+        if thread.is_resolved or not thread.id or not thread.comments:
+            continue
+        # Only auto-resolve threads originated by CSR (root comment carries finding tags).
+        thread_fids = {
+            fid
+            for tag in parse_finding_tags(thread.comments[0].body)
+            if (fid := str(tag.get("id", "")).strip())
+        }
+        if not thread_fids or not (thread_fids & addressed_ids) or not (thread_fids <= closed_ids):
+            continue
+        try:
+            adapter.resolve_review_thread(pr_key, thread.id)
+            resolved_ids.append(thread.id)
+        except (SCMError, ValueError) as exc:
+            warnings.append(f"Failed to resolve thread {thread.id}: {exc}")
+    return resolved_ids, warnings
+
+
+def load_cluster_aliases(clusters_path: Path | None) -> dict[str, str] | None:
+    """Load ``alias_to_canonical`` mapping produced by ``core.cli prepare-pass2``."""
+    if clusters_path is None:
+        return None
+    raw = read_json_file(clusters_path)
+    if not isinstance(raw, dict):
+        raise ValueError(f"Expected JSON object in clusters file: {clusters_path}")
+    aliases_raw = raw.get("alias_to_canonical")
+    if aliases_raw is None:
+        return {}
+    if not isinstance(aliases_raw, dict):
+        raise ValueError(f"Expected object for 'alias_to_canonical' in {clusters_path}")
+    aliases: dict[str, str] = {}
+    for k, v in aliases_raw.items():
+        if not isinstance(k, str) or not isinstance(v, str):
+            raise ValueError(f"Expected string mapping in 'alias_to_canonical' of {clusters_path}")
+        aliases[k] = v
+    return aliases
