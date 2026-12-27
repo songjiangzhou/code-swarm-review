@@ -12,6 +12,12 @@ from pathlib import PurePosixPath
 from typing import Any
 
 from core.models import DiffHunk, FileDiff, Slice, SliceManifest
+from core.slicing_graph import (
+    build_clustering_adjacency,
+    merge_graph_edges,
+    normalize_posix_path,
+    partition_large_component,
+)
 
 _HUNK_HEADER_RE = re.compile(
     r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$"
@@ -53,16 +59,7 @@ class _AnnotatedLine:
     is_diff: bool
 
 
-def _normalize_path(path: str) -> str:
-    """Normalize a repository-relative POSIX path without altering interior spaces."""
-    trailing_slash = path.endswith("/")
-    parts = [segment for segment in path.split("/") if segment and segment != "."]
-    if not parts:
-        return ""
-    norm = "/".join(parts)
-    if trailing_slash:
-        norm += "/"
-    return norm
+_normalize_path = normalize_posix_path
 
 
 def _split_diff_lines(diff_text: str) -> list[str]:
@@ -1104,6 +1101,7 @@ def build_slices(
     ignore_patterns: list[str],
     max_files: int = 10,
     max_lines: int = 499,
+    co_change_edges: list[dict[str, Any]] | None = None,
 ) -> SliceManifest:
     """Slice a unified diff deterministically using graph coupling and hard bounds.
 
@@ -1151,17 +1149,13 @@ def build_slices(
         units_by_file[unit.file_path].append(unit)
     reviewable_files = set(units_by_file.keys())
 
-    normalized_edges = _normalize_edges(graph_edges)
-    adjacency: dict[str, dict[str, float]] = defaultdict(lambda: defaultdict(float))
-    for edge in normalized_edges:
-        src = edge["source_file"]
-        dst = edge["target_file"]
-        weight = edge["weight"]
-        if src == dst or weight <= 0:
-            continue
-        if src in reviewable_files and dst in reviewable_files:
-            adjacency[src][dst] += weight
-            adjacency[dst][src] += weight
+    rename_map = {fd.old_path: fd.path for fd in file_diffs if fd.is_rename and fd.old_path and fd.old_path != fd.path}
+    merged_edges = merge_graph_edges(graph_edges, co_change_edges, co_change_rename_map=rename_map) if co_change_edges else graph_edges
+    normalized_edges = [
+        edge for edge in _normalize_edges(merged_edges)
+        if not any(p in binary_seen or _is_ignored(p, ignore_patterns) for p in (edge["source_file"], edge["target_file"]))
+    ]
+    adjacency = build_clustering_adjacency(normalized_edges, reviewable_files)
 
     file_weight: dict[str, float] = {
         path: sum(neighbors.values()) for path, neighbors in adjacency.items()
@@ -1200,11 +1194,17 @@ def build_slices(
     buckets: list[list[_DiffUnit]] = []
     for _, comp in coupled_components:
         comp_units = [u for p in comp for u in units_by_file[p]]
-        buckets.extend(
-            _pack_units_for_component(
-                comp_units, adjacency, file_weight, max_files, max_lines
+        if len(comp) > max_files or sum(u.diff_lines for u in comp_units) > max_lines:
+            sub_comps = partition_large_component(comp, adjacency, max_files=max_files, force=True)
+        else:
+            sub_comps = [comp]
+        for sub_comp in sub_comps:
+            sub_units = [u for p in sub_comp for u in units_by_file[p]]
+            buckets.extend(
+                _pack_units_for_component(
+                    sub_units, adjacency, file_weight, max_files, max_lines
+                )
             )
-        )
 
     uncoupled_by_dir: dict[str, list[_DiffUnit]] = defaultdict(list)
     for path in sorted(uncoupled_files):

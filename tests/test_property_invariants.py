@@ -41,6 +41,7 @@ from core.models import (
     ReviewThread,
     SCMCapabilities,
     ScoreResult,
+    SliceManifest,
     TrackedFinding,
     to_dict,
 )
@@ -57,6 +58,7 @@ from core.scoring import (
     risk_rank,
 )
 from core.slicer import build_slices, parse_unified_diff
+from core.slicing_graph import build_co_change_edges, normalize_posix_path
 from core.state import OPEN_STATUSES, apply_pass2_verdicts, sync_review_state
 
 PROPERTY_SEED = 20261224
@@ -136,14 +138,61 @@ def _make_pr_info(
     )
 
 
+def _make_random_co_change_edges(
+    rng: random.Random,
+    reviewable_paths: list[str],
+) -> tuple[list[dict[str, Any]], set[str]]:
+    """Generate randomized CO_CHANGE edges via build_co_change_edges with megacommits."""
+    commit_files: list[list[str]] = []
+    bulk_only_files = [f"bulk/fmt_{idx:02d}.py" for idx in range(55)]
+
+    # Megacommits (>50 files) must be skipped by build_co_change_edges even when
+    # they touch target reviewable_paths (otherwise target_files check would hide regressions).
+    megacommit = [*reviewable_paths[:2], *bulk_only_files[:53]]
+    commit_files.append(list(megacommit))
+    commit_files.append(list(megacommit))
+
+    if len(reviewable_paths) >= 2:
+        pair_count = rng.randint(1, min(6, len(reviewable_paths)))
+        for _ in range(pair_count):
+            a, b = rng.sample(reviewable_paths, 2)
+            for _ in range(rng.randint(2, 4)):
+                commit_files.append([a, b])
+
+        # Single-occurrence and single-file noise commits (filtered by min_co_changes / len>=2).
+        a, b = rng.sample(reviewable_paths, 2)
+        commit_files.append([a, b])
+        commit_files.append([a])
+        # Shared external unmodified file co-change (allowed if >=2 commits).
+        commit_files.append([reviewable_paths[0], "src/ext/shared_cfg.py"])
+        commit_files.append([reviewable_paths[0], "src/ext/shared_cfg.py"])
+
+    rng.shuffle(commit_files)
+    co_change_edges = build_co_change_edges(
+        commit_files,
+        target_files=set(reviewable_paths),
+    )
+    return co_change_edges, set(bulk_only_files)
+
+
 def _make_random_diff(
     rng: random.Random,
     *,
     include_oversized: bool = False,
-) -> tuple[str, list[dict[str, Any]], dict[str, list[dict[str, Any]]], list[str]]:
+    min_files: int = 1,
+    max_num_files: int = 18,
+    force_hub_and_communities: bool = False,
+) -> tuple[
+    str,
+    list[dict[str, Any]],
+    dict[str, list[dict[str, Any]]],
+    list[str],
+    list[dict[str, Any]],
+    set[str],
+]:
     ignore_patterns = ["package-lock.json", "vendor/**", "*.min.js"]
     dirs = ["src/auth", "src/api", "src/core", "src/db", "lib/utils"]
-    num_files = rng.randint(1, 14)
+    num_files = rng.randint(min_files, max_num_files)
 
     diff_chunks: list[str] = []
     reviewable_paths: list[str] = []
@@ -168,7 +217,7 @@ def _make_random_diff(
             if include_oversized and i == 0 and h == 0:
                 n_changes = rng.randint(520, 620)
             else:
-                n_changes = rng.randint(1, 60)
+                n_changes = rng.randint(1, 45)
 
             body: list[str] = [" def ctx_before():"]
             old_cnt = 1
@@ -239,55 +288,285 @@ def _make_random_diff(
         )
 
     edges: list[dict[str, Any]] = []
+    seen_pairs: set[tuple[str, str]] = set()
+
+    def _add_edge(src: str, dst: str, relation: str, weight: float) -> None:
+        key = (src, dst)
+        if key in seen_pairs:
+            return
+        seen_pairs.add(key)
+        edges.append(
+            {
+                "source_file": src,
+                "target_file": dst,
+                "relation": relation,
+                "weight": round(weight, 2),
+            }
+        )
+
+    if len(reviewable_paths) > 12 or force_hub_and_communities:
+        # Build a large connected component (>12 files) with 2-3 communities & weak bridges.
+        n_comms = 3 if len(reviewable_paths) >= 15 else 2
+        chunk_size = max(2, len(reviewable_paths) // n_comms)
+        communities = [
+            reviewable_paths[idx : idx + chunk_size]
+            for idx in range(0, len(reviewable_paths), chunk_size)
+        ]
+        if len(communities) > n_comms:
+            communities[-2].extend(communities[-1])
+            communities.pop()
+        for comm in communities:
+            for idx in range(len(comm) - 1):
+                _add_edge(comm[idx], comm[idx + 1], "CALLS", rng.uniform(2.0, 4.5))
+            if len(comm) >= 3:
+                _add_edge(comm[0], comm[-1], "IMPORTS", rng.uniform(1.5, 3.5))
+        for idx in range(len(communities) - 1):
+            _add_edge(
+                communities[idx][-1],
+                communities[idx + 1][0],
+                "IMPORTS",
+                rng.uniform(0.2, 0.6),
+            )
+
     if len(reviewable_paths) >= 2:
         for _ in range(rng.randint(0, len(reviewable_paths))):
             src = rng.choice(reviewable_paths)
             dst = rng.choice(reviewable_paths)
-            edges.append(
-                {
-                    "source_file": src,
-                    "target_file": dst,
-                    "relation": rng.choice(("CALLS", "IMPORTS", "TESTS")),
-                    "weight": round(rng.uniform(0.5, 5.0), 2),
-                }
+            _add_edge(
+                src,
+                dst,
+                rng.choice(("CALLS", "IMPORTS", "TESTS")),
+                rng.uniform(0.5, 5.0),
             )
 
-    return "\n".join(diff_chunks) + "\n", edges, outlines, ignore_patterns
+        # Low-degree external unmodified shared neighbors (2 <= deg <= 8 -> 2-hop virtual edges).
+        n_shared = rng.randint(1, 2)
+        for ext_idx in range(n_shared):
+            ext_node = f"src/ext/shared_neighbor_{ext_idx}.py"
+            deg = rng.randint(2, min(8, len(reviewable_paths)))
+            for member in rng.sample(reviewable_paths, deg):
+                if rng.random() < 0.5:
+                    _add_edge(member, ext_node, "IMPORTS", rng.uniform(0.8, 2.5))
+                else:
+                    _add_edge(ext_node, member, "CALLS", rng.uniform(0.8, 2.5))
+
+    # High-degree external Hub node (deg > 8 -> Hub damping cutoff).
+    if len(reviewable_paths) >= 9 and (force_hub_and_communities or rng.random() < 0.85):
+        hub_node = "src/ext/global_logger_hub.py"
+        hub_deg = rng.randint(9, len(reviewable_paths))
+        for member in rng.sample(reviewable_paths, hub_deg):
+            _add_edge(member, hub_node, "IMPORTS", rng.uniform(0.5, 2.0))
+
+    co_change_edges, bulk_only_files = _make_random_co_change_edges(rng, reviewable_paths)
+    return "\n".join(diff_chunks) + "\n", edges, outlines, ignore_patterns, co_change_edges, bulk_only_files
 
 
 class TestSlicerPropertyInvariants(unittest.TestCase):
+    def _assert_manifest_invariants(
+        self,
+        *,
+        round_idx: int,
+        diff_text: str,
+        edges: list[dict[str, Any]],
+        co_change_edges: list[dict[str, Any]],
+        outlines: dict[str, list[dict[str, Any]]] | None,
+        ignore_patterns: list[str],
+        max_files: int,
+        max_lines: int,
+        rng: random.Random,
+        bulk_only_files: set[str] | None = None,
+    ) -> SliceManifest:
+        edges_snapshot = [dict(e) for e in edges]
+        co_change_snapshot = [dict(e) for e in co_change_edges]
+
+        manifest = build_slices(
+            diff_text=diff_text,
+            graph_edges=edges,
+            file_outlines=outlines,
+            ignore_patterns=ignore_patterns,
+            max_files=max_files,
+            max_lines=max_lines,
+            co_change_edges=co_change_edges,
+        )
+        manifest_repeat = build_slices(
+            diff_text=diff_text,
+            graph_edges=edges,
+            file_outlines=outlines,
+            ignore_patterns=ignore_patterns,
+            max_files=max_files,
+            max_lines=max_lines,
+            co_change_edges=co_change_edges,
+        )
+        self.assertEqual(edges, edges_snapshot, f"round {round_idx}: graph_edges mutated")
+        self.assertEqual(
+            co_change_edges,
+            co_change_snapshot,
+            f"round {round_idx}: co_change_edges mutated",
+        )
+        self.assertEqual(
+            to_dict(manifest),
+            to_dict(manifest_repeat),
+            f"round {round_idx}: slicer output was non-deterministic",
+        )
+
+        # Shuffled edge order must yield identical slicing & graph_context edges.
+        shuffled_edges = [dict(e) for e in edges]
+        shuffled_co_change = [dict(e) for e in co_change_edges]
+        rng.shuffle(shuffled_edges)
+        rng.shuffle(shuffled_co_change)
+        manifest_shuffled = build_slices(
+            diff_text=diff_text,
+            graph_edges=shuffled_edges,
+            file_outlines=outlines,
+            ignore_patterns=ignore_patterns,
+            max_files=max_files,
+            max_lines=max_lines,
+            co_change_edges=shuffled_co_change,
+        )
+        self.assertEqual(manifest_shuffled.ignored_files, manifest.ignored_files)
+        self.assertEqual(manifest_shuffled.binary_files, manifest.binary_files)
+        self.assertEqual(manifest_shuffled.total_diff_lines, manifest.total_diff_lines)
+        self.assertEqual(manifest_shuffled.warnings, manifest.warnings)
+        self.assertEqual(len(manifest_shuffled.slices), len(manifest.slices))
+        for slc_a, slc_b in zip(manifest.slices, manifest_shuffled.slices, strict=True):
+            self.assertEqual(slc_a.slice_id, slc_b.slice_id)
+            self.assertEqual(slc_a.files, slc_b.files)
+            self.assertEqual(slc_a.diff_lines, slc_b.diff_lines)
+            self.assertEqual(slc_a.hunks, slc_b.hunks)
+            self.assertEqual(slc_a.oversized_hunk, slc_b.oversized_hunk)
+            self.assertEqual(slc_a.graph_context["edges"], slc_b.graph_context["edges"])
+            self.assertEqual(
+                slc_a.graph_context["external_neighbors"],
+                slc_b.graph_context["external_neighbors"],
+            )
+            self.assertEqual(
+                slc_a.graph_context["risk_labels"],
+                slc_b.graph_context["risk_labels"],
+            )
+            self.assertAlmostEqual(
+                slc_a.graph_context["total_weight"],
+                slc_b.graph_context["total_weight"],
+                places=12,
+            )
+
+        parsed_files = parse_unified_diff(diff_text)
+        excluded = set(manifest.binary_files) | set(manifest.ignored_files)
+        expected_changed: Counter[tuple[str, str]] = Counter()
+        expected_total = 0
+        for fdiff in parsed_files:
+            if fdiff.is_binary or fdiff.path in excluded:
+                continue
+            for hunk in fdiff.hunks:
+                expected_total += hunk.diff_lines
+                for line in hunk.lines:
+                    if line.startswith(("+", "-")):
+                        expected_changed[(fdiff.path, line)] += 1
+
+        allowed_real_edges = {
+            (
+                normalize_posix_path(e["source_file"]),
+                normalize_posix_path(e["target_file"]),
+                str(e.get("relation", "")),
+            )
+            for e in (edges + co_change_edges)
+        }
+        if bulk_only_files:
+            for e in co_change_edges:
+                self.assertNotIn(e["source_file"], bulk_only_files)
+                self.assertNotIn(e["target_file"], bulk_only_files)
+
+        actual_changed: Counter[tuple[str, str]] = Counter()
+        actual_total = 0
+        for slc in manifest.slices:
+            self.assertGreaterEqual(len(slc.files), 1, f"round {round_idx}: empty slice")
+            self.assertLessEqual(
+                len(slc.files),
+                max_files,
+                f"round {round_idx}: slice {slc.slice_id} exceeded max_files={max_files}",
+            )
+            self.assertGreaterEqual(slc.diff_lines, 1, f"round {round_idx}: 0-line slice")
+            self.assertLessEqual(
+                slc.diff_lines,
+                max_lines,
+                f"round {round_idx}: slice {slc.slice_id} exceeded max_lines={max_lines}",
+            )
+            self.assertTrue(
+                set(slc.files).isdisjoint(excluded),
+                f"round {round_idx}: binary/ignored file leaked into {slc.slice_id}",
+            )
+            slice_file_set = set(slc.files)
+            for gc_edge in slc.graph_context["edges"]:
+                edge_key = (
+                    gc_edge["source_file"],
+                    gc_edge["target_file"],
+                    gc_edge["relation"],
+                )
+                self.assertIn(
+                    edge_key,
+                    allowed_real_edges,
+                    f"round {round_idx}: synthetic 2-hop/unknown edge leaked into graph_context: {gc_edge!r}",
+                )
+                self.assertTrue(
+                    gc_edge["source_file"] in slice_file_set
+                    or gc_edge["target_file"] in slice_file_set,
+                    f"round {round_idx}: non-touching edge in {slc.slice_id}: {gc_edge!r}",
+                )
+
+            hunk_sum = 0
+            for h in slc.hunks:
+                h_lines = [ln for ln in h["lines"] if ln.startswith(("+", "-"))]
+                self.assertEqual(
+                    h["diff_lines"],
+                    len(h_lines),
+                    f"round {round_idx}: hunk diff_lines mismatch",
+                )
+                hunk_sum += h["diff_lines"]
+                for ln in h_lines:
+                    actual_changed[(h["file"], ln)] += 1
+            self.assertEqual(slc.diff_lines, hunk_sum)
+            actual_total += slc.diff_lines
+
+        self.assertEqual(manifest.total_diff_lines, expected_total)
+        self.assertEqual(actual_total, expected_total)
+        self.assertEqual(
+            actual_changed,
+            expected_changed,
+            f"round {round_idx}: changed lines were not conserved across slices",
+        )
+        return manifest
+
     def test_slicer_bounds_line_conservation_and_determinism(self) -> None:
         rng = _make_rng(1)
         outline_split_rounds = 0
+        large_component_rounds = 0
         for round_idx in range(ROUNDS_PER_INVARIANT):
             include_oversized = (round_idx % 6 == 0)
             use_outlines = (round_idx % 2 == 0)
-            diff_text, edges, outlines, ignore_patterns = _make_random_diff(
-                rng, include_oversized=include_oversized
+            min_files = 13 if (round_idx % 3 == 1) else 1
+            diff_text, edges, outlines, ignore_patterns, co_change_edges, bulk_only = (
+                _make_random_diff(
+                    rng,
+                    include_oversized=include_oversized,
+                    min_files=min_files,
+                    max_num_files=18,
+                )
             )
+            if min_files > 12:
+                large_component_rounds += 1
             max_files = 10 if round_idx % 3 != 0 else rng.choice((2, 4, 7))
             max_lines = 499 if round_idx % 3 != 0 else rng.choice((40, 120, 499))
 
-            manifest = build_slices(
+            manifest = self._assert_manifest_invariants(
+                round_idx=round_idx,
                 diff_text=diff_text,
-                graph_edges=edges,
-                file_outlines=outlines if use_outlines else None,
+                edges=edges,
+                co_change_edges=co_change_edges,
+                outlines=outlines if use_outlines else None,
                 ignore_patterns=ignore_patterns,
                 max_files=max_files,
                 max_lines=max_lines,
-            )
-            manifest_repeat = build_slices(
-                diff_text=diff_text,
-                graph_edges=edges,
-                file_outlines=outlines if use_outlines else None,
-                ignore_patterns=ignore_patterns,
-                max_files=max_files,
-                max_lines=max_lines,
-            )
-            self.assertEqual(
-                to_dict(manifest),
-                to_dict(manifest_repeat),
-                f"round {round_idx}: slicer output was non-deterministic",
+                rng=rng,
+                bulk_only_files=bulk_only,
             )
 
             if include_oversized and use_outlines:
@@ -301,61 +580,39 @@ class TestSlicerPropertyInvariants(unittest.TestCase):
                 )
                 outline_split_rounds += 1
 
-            parsed_files = parse_unified_diff(diff_text)
-            excluded = set(manifest.binary_files) | set(manifest.ignored_files)
-            expected_changed: Counter[tuple[str, str]] = Counter()
-            expected_total = 0
-            for fdiff in parsed_files:
-                if fdiff.is_binary or fdiff.path in excluded:
-                    continue
-                for hunk in fdiff.hunks:
-                    expected_total += hunk.diff_lines
-                    for line in hunk.lines:
-                        if line.startswith(("+", "-")):
-                            expected_changed[(fdiff.path, line)] += 1
-
-            actual_changed: Counter[tuple[str, str]] = Counter()
-            actual_total = 0
-            for slc in manifest.slices:
-                self.assertGreaterEqual(len(slc.files), 1, f"round {round_idx}: empty slice")
-                self.assertLessEqual(
-                    len(slc.files),
-                    max_files,
-                    f"round {round_idx}: slice {slc.slice_id} exceeded max_files={max_files}",
-                )
-                self.assertGreaterEqual(slc.diff_lines, 1, f"round {round_idx}: 0-line slice")
-                self.assertLessEqual(
-                    slc.diff_lines,
-                    max_lines,
-                    f"round {round_idx}: slice {slc.slice_id} exceeded max_lines={max_lines}",
-                )
-                self.assertTrue(
-                    set(slc.files).isdisjoint(excluded),
-                    f"round {round_idx}: binary/ignored file leaked into {slc.slice_id}",
-                )
-                hunk_sum = 0
-                for h in slc.hunks:
-                    h_lines = [ln for ln in h["lines"] if ln.startswith(("+", "-"))]
-                    self.assertEqual(
-                        h["diff_lines"],
-                        len(h_lines),
-                        f"round {round_idx}: hunk diff_lines mismatch",
-                    )
-                    hunk_sum += h["diff_lines"]
-                    for ln in h_lines:
-                        actual_changed[(h["file"], ln)] += 1
-                self.assertEqual(slc.diff_lines, hunk_sum)
-                actual_total += slc.diff_lines
-
-            self.assertEqual(manifest.total_diff_lines, expected_total)
-            self.assertEqual(actual_total, expected_total)
-            self.assertEqual(
-                actual_changed,
-                expected_changed,
-                f"round {round_idx}: changed lines were not conserved across slices",
-            )
-
         self.assertGreaterEqual(outline_split_rounds, 10)
+        self.assertGreaterEqual(large_component_rounds, 20)
+
+    def test_slicer_communities_two_hop_hub_damping_and_co_change_invariants(self) -> None:
+        rng = _make_rng(9)
+        co_change_nonempty_rounds = 0
+        for round_idx in range(ROUNDS_PER_INVARIANT):
+            diff_text, edges, outlines, ignore_patterns, co_change_edges, bulk_only = (
+                _make_random_diff(
+                    rng,
+                    include_oversized=(round_idx % 10 == 0),
+                    min_files=14,
+                    max_num_files=18,
+                    force_hub_and_communities=True,
+                )
+            )
+            if co_change_edges:
+                co_change_nonempty_rounds += 1
+            max_files = rng.choice((4, 6, 10))
+            max_lines = rng.choice((120, 300, 499))
+            self._assert_manifest_invariants(
+                round_idx=round_idx,
+                diff_text=diff_text,
+                edges=edges,
+                co_change_edges=co_change_edges,
+                outlines=outlines,
+                ignore_patterns=ignore_patterns,
+                max_files=max_files,
+                max_lines=max_lines,
+                rng=rng,
+                bulk_only_files=bulk_only,
+            )
+        self.assertEqual(co_change_nonempty_rounds, ROUNDS_PER_INVARIANT)
 
 
 class TestScoringAndAutoApprovePropertyInvariants(unittest.TestCase):

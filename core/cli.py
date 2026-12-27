@@ -19,7 +19,7 @@ from core.fingerprints import (
     parse_finding_tags,
     parse_state_tag,
 )
-from core.git_ops import commit_exists_locally, resolve_default_branch_sha
+from core.git_ops import commit_exists_locally, read_commit_file_history, resolve_default_branch_sha
 from core.io_ops import read_json_file, read_text_file, write_json_file
 from core.memory import (
     compute_adoption_evidence,
@@ -62,6 +62,7 @@ from core.resolve_ops import register_resolve_subcommands
 from core.scm import SCMAdapter, SCMError, load_adapter
 from core.scoring import compute_score, evaluate_auto_approve, risk_rank
 from core.slicer import build_slices, parse_unified_diff
+from core.slicing_graph import build_co_change_edges
 from core.state import (
     OPEN_STATUSES,
     apply_pass2_verdicts,
@@ -361,11 +362,18 @@ def _cmd_slice(args: argparse.Namespace) -> int:
 
     repo_root = _resolve_repo_root(args.repo_root)
     config = load_config(repo_root, base_sha=args.base_sha)
+    co_change_edges: list[dict[str, Any]] | None = None
+    if not args.no_co_change:
+        changed_paths = set(_extract_changed_paths(diff_text))
+        if changed_paths:
+            history = read_commit_file_history(repo_root, args.base_sha)
+            co_change_edges = build_co_change_edges(history, target_files=changed_paths)
     manifest = build_slices(
         diff_text=diff_text,
         graph_edges=graph_edges,
         file_outlines=file_outlines,
         ignore_patterns=config.ignore_patterns,
+        co_change_edges=co_change_edges,
     )
     if no_graph_warning:
         manifest.warnings.append(no_graph_warning)
@@ -1045,9 +1053,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_slice.add_argument("--outlines", default=None, help="Optional JSON file of file outlines.")
     p_slice.add_argument("--repo-root", default=".", help="Repository root for config loading.")
-    p_slice.add_argument(
-        "--base-sha", default=None, help="Base commit SHA for reading .csr/config.json."
-    )
+    p_slice.add_argument("--base-sha", default=None, help="Base commit SHA for .csr/config.json and co-change history.")
+    p_slice.add_argument("--no-co-change", action="store_true", help="Disable git co-change edge fusion.")
     p_slice.set_defaults(func=_cmd_slice)
 
     p_validate = subparsers.add_parser(
