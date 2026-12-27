@@ -9,7 +9,7 @@
 
 ## 输入说明
 
-- `slice`：`slices.json` 中的单个对象，包含 `slice_id`、`track`（`"production"`、`"test"` 或 `"docs"`）、`files`、`diff_lines`、`hunks`、`graph_context`（`edges`、`external_neighbors`、`risk_labels`、`total_weight`）以及 `oversized_hunk`。
+- `slice_path`：单切片紧凑 JSON 文件路径（如 `<run_dir>/slices/slice-01.json`），直接读取其中的单个切片对象（含 `slice_id`、`track`（`"production"`、`"test"` 或 `"docs"`）、`files`、`diff_lines`、`hunks`、`graph_context` 与 `oversized_hunk`）。
 - `checkout_path`：当前审查的检出目录（可能是 detached 临时 worktree）。
 - `graph_project_name`：为 `checkout_path` 建立的 `codebase-memory-mcp` 图项目名称。
 - `mode`：`"FULL"` 或 `"INCREMENTAL"`。
@@ -18,7 +18,7 @@
 
 ## 调查步骤
 
-1. 逐一检查 `slice.hunks` 中的每个 hunk。当 `oversized_hunk` 为 `true` 时，注意查看 `split_note`、`chunk_index` 与 `chunk_count`，并结合 chunk 之外的上下文代码分析。若 `base_positive_rules_md` 非空，对照其中明确声明的领域红线、架构约束与不变量检查本次改动是否违背。
+1. 读取 `slice_path`，逐一检查 `hunks`。当 `oversized_hunk` 为 `true` 时，结合 `split_note`、`chunk_index`、`chunk_count` 与 chunk 外上下文分析。若 `base_positive_rules_md` 非空，对照其中明确声明的领域红线、架构约束与不变量检查本次改动是否违背。
 2. 使用 `codebase-memory-mcp`（作用域限定为 `graph_project_name`）开展多跳调用链追踪与隐式契约核查：
    - 调用 `trace_path` 沿变更符号与 `graph_context.external_neighbors` 追踪上游调用方与下游被调方，明确传入 `include_overrides: true` 与 `risk_labels: true`；涉及跨函数输入、鉴权或状态传递链路时，使用 `mode: "data_flow"` 追踪数据流传播。
    - 检查 `slice.graph_context.edges` 中的 `CO_CHANGE`（历史共变）与 `TESTS`（受影响测试）边：当出现 `CO_CHANGE` 边时，重点检查跨文件隐式契约是否同步更新（如 Schema、配置、测试或文档是否与实现漂移）。

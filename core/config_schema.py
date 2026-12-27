@@ -55,10 +55,18 @@ class MemoryConfig(SerializableModel):
 
 
 @dataclass
+class SlicerConfig(SerializableModel):
+    max_files: int = 15
+    max_lines: int = 499
+    tail_slack_lines: int = 50
+
+
+@dataclass
 class CSRConfig(SerializableModel):
     scm: SCMConfig = field(default_factory=SCMConfig)
     auto_approve: AutoApproveConfig = field(default_factory=AutoApproveConfig)
     memory: MemoryConfig = field(default_factory=MemoryConfig)
+    slicer: SlicerConfig = field(default_factory=SlicerConfig)
     ignore_patterns: list[str] = field(default_factory=lambda: list(DEFAULT_IGNORE_PATTERNS))
     strictness: Strictness = 2
     pass2_model: str | None = None

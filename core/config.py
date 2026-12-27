@@ -15,6 +15,7 @@ from core.config_schema import (
     CSRConfig,
     MemoryConfig,
     SCMConfig,
+    SlicerConfig,
 )
 from core.git_ops import run_git, validate_base_sha
 from core.memory_store import split_rules_md
@@ -29,6 +30,7 @@ __all__ = [
     "CSRConfig",
     "MemoryConfig",
     "SCMConfig",
+    "SlicerConfig",
     "load_base_constitution",
     "load_config",
     "read_base_file",
@@ -142,6 +144,13 @@ def _require_positive_int(value: Any, name: str) -> int:
     return parsed
 
 
+def _require_non_negative_int(value: Any, name: str) -> int:
+    parsed = _require_int(value, name)
+    if parsed < 0:
+        raise ValueError(f"Expected non-negative integer (>= 0) for '{name}' in .csr/config.json")
+    return parsed
+
+
 def _require_str(value: Any, name: str, *, allow_empty: bool = False) -> str:
     if not isinstance(value, str):
         raise ValueError(f"Expected string for '{name}' in .csr/config.json")
@@ -242,6 +251,19 @@ def load_config(repo_root: str, base_sha: str | None = None) -> CSRConfig:
         ),
     )
 
+    slicer_data = _require_dict(data.get("slicer"), "slicer")
+    slicer = SlicerConfig(
+        max_files=_require_positive_int(
+            slicer_data.get("max_files", 15), "slicer.max_files"
+        ),
+        max_lines=_require_positive_int(
+            slicer_data.get("max_lines", 499), "slicer.max_lines"
+        ),
+        tail_slack_lines=_require_non_negative_int(
+            slicer_data.get("tail_slack_lines", 50), "slicer.tail_slack_lines"
+        ),
+    )
+
     ignore_patterns = data.get("ignore_patterns")
     if ignore_patterns is None:
         resolved_ignores = list(DEFAULT_IGNORE_PATTERNS)
@@ -270,6 +292,7 @@ def load_config(repo_root: str, base_sha: str | None = None) -> CSRConfig:
         scm=scm,
         auto_approve=auto_approve,
         memory=memory,
+        slicer=slicer,
         ignore_patterns=resolved_ignores,
         strictness=_require_strictness(data.get("strictness", 2), "strictness"),
         pass2_model=_require_optional_str(data.get("pass2_model", None), "pass2_model"),

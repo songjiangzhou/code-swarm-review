@@ -6,7 +6,7 @@
 
 ## 核心概览
 
-- **`swarm-review`（Skill 1）**：在隔离的临时 `git worktree` 检出目录中审查 PR/MR（当本地 `HEAD != pr.head_sha` 或工作区不干净时自动隔离），结合 `codebase-memory-mcp` 图耦合边执行确定性切片（每个切片严格满足 `<= 10` 个文件且 `< 500` 行变更），并行运行 Pass 1 高召回子代理输出 JSON 文件，再由 Pass 2 执行严格仅过滤的对抗证伪，计算确定性 `1–5` 置信度评分，发布带隐藏 HTML 收敛指纹的结构化 Markdown 审查评论，并在 `5/5` 且满足全部安全护栏时调用 `approve_pr`。
+- **`swarm-review`（Skill 1）**：在隔离的临时 `git worktree` 检出目录中审查 PR/MR（当本地 `HEAD != pr.head_sha` 或工作区不干净时自动隔离），结合 `codebase-memory-mcp` 图耦合边执行确定性切片（默认每片 `<= 15` 个文件、目标 `<= 499` 行且含 `50` 行尾部弹性，硬上限 `<= 549` 行；同步落盘紧凑单切片文件 `<run_dir>/slices/<slice_id>.json`），并行运行 Pass 1 高召回子代理输出 JSON 文件，再由 Pass 2 执行严格仅过滤的对抗证伪，计算确定性 `1–5` 置信度评分，发布带隐藏 HTML 收敛指纹的结构化 Markdown 审查评论，并在 `5/5` 且满足全部安全护栏时调用 `approve_pr`。
 - **`review-feedback-sync`（Skill 2）**：每日反馈同步与自学习 Skill，面向目标分支采集已合并 PR 的历史审查发现、开发者回复、表情反应以及防 squash/rebase 污染的采纳证据，幂等更新 `.csr/noise-memory.json` 与 `.csr/rules.md` 中的自动维护区块（永不抑制 `P0`），并生成每日反馈摘要与可直接用于提交的 `.commit-msg.txt`。
 - **`pr-comment-resolver`（Skill 3）**：面向 PR 作者侧的检视意见处理 Skill，接受 PR ID 或 PR 链接，拉取未解决检视意见并由 AI 结合源码给出分诊建议，经人工确认后统一回写 👍/👎、仅针对 👍 意见修改代码并验证，最后将已修复的 👍 线程标记为已解决（核心层 fail-closed 严禁误解决 👎 意见）。
 - **可插拔 SCM 适配层（`core/scm/`）**：内置 `GitHubAdapter`（基于 `gh` CLI），同时提供清晰的 `SCMAdapter` 抽象基类、平台能力降级矩阵以及可复用的内网 Git 平台契约测试套件。
@@ -96,6 +96,11 @@ ln -s ~/code/code-swarm-review/skills/pr-comment-resolver ~/.agents/skills/pr-co
     "dismiss_threshold": 3,
     "ignore_threshold": 5
   },
+  "slicer": {
+    "max_files": 15,
+    "max_lines": 499,
+    "tail_slack_lines": 50
+  },
   "ignore_patterns": [
     "package-lock.json",
     "yarn.lock",
@@ -138,6 +143,9 @@ ln -s ~/code/code-swarm-review/skills/pr-comment-resolver ~/.agents/skills/pr-co
 | `auto_approve.exclude_paths` | `[]` | 命中这些 glob 路径（含重命名旧/新路径）时，即便 `5/5` 也不自动批准 |
 | `memory.dismiss_threshold` | `3` | 非 `P0` 模式的 `dismissed + thumbs_down` 抑制晋升阈值 |
 | `memory.ignore_threshold` | `5` | 非 `P0` 模式在 `adopted == 0` 时的 `ignored` 抑制晋升阈值 |
+| `slicer.max_files` | `15` | 单个切片允许的最大文件数（正整数） |
+| `slicer.max_lines` | `499` | 单个切片的目标最大变更行数（正整数，仅计 `+`/`-` 行） |
+| `slicer.tail_slack_lines` | `50` | 尾部弹性缓冲行数（非负整数；允许吸收微尾块避免碎块切片，硬天花板为 `max_lines + tail_slack_lines`；设为 `0` 时严格不超过 `max_lines`） |
 | `ignore_patterns` | *（见上）* | 切片时排除的 POSIX glob 路径规则 |
 | `strictness` | `2` | 审查严格度（`1` = 详细模式，`in_diff` `P2` 阻塞合并并发布行内评论；`2` = 平衡默认，`P0`–`P1` 阻塞合并，`in_diff` `P2` 发布非阻塞行内评论；`3` = 仅关键问题，确定性抑制全部 `P2`） |
 | `pass2_model` | `null` | 可选的 Pass 2 对抗验证模型提示（用于模型反转） |

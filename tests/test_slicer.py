@@ -300,8 +300,8 @@ class TestParseUnifiedDiff(unittest.TestCase):
 
 
 class TestBuildSlices(unittest.TestCase):
-    def test_hard_invariants_max_10_files_and_under_500_lines_across_25_files(self):
-        # Case 1: 25 small files -> constrained by max_files=10
+    def test_hard_invariants_max_15_files_and_under_hard_limit_across_25_files(self):
+        # Case 1: 25 small files -> constrained by default max_files=15
         small_diff = "".join(
             _make_edit_diff(f"pkg_{i // 5}/mod_{i:02d}.py", added=5, deleted=3)
             for i in range(25)
@@ -312,7 +312,7 @@ class TestBuildSlices(unittest.TestCase):
             file_outlines=None,
             ignore_patterns=[],
         )
-        self.assertEqual(len(manifest_small.slices), 3)
+        self.assertEqual(len(manifest_small.slices), 2)
         self.assertEqual(manifest_small.total_diff_lines, 25 * 8)
         self.assertEqual(
             sum(s.diff_lines for s in manifest_small.slices),
@@ -321,9 +321,9 @@ class TestBuildSlices(unittest.TestCase):
         all_files_small = set()
         for s in manifest_small.slices:
             self.assertGreaterEqual(len(s.files), 1)
-            self.assertLessEqual(len(s.files), 10)
+            self.assertLessEqual(len(s.files), 15)
             self.assertGreaterEqual(s.diff_lines, 1)
-            self.assertLess(s.diff_lines, 500)
+            self.assertLessEqual(s.diff_lines, 549)
             all_files_small.update(s.files)
         self.assertEqual(len(all_files_small), 25)
 
@@ -353,9 +353,9 @@ class TestBuildSlices(unittest.TestCase):
         all_files_medium = set()
         for s in manifest_medium.slices:
             self.assertGreaterEqual(len(s.files), 1)
-            self.assertLessEqual(len(s.files), 10)
+            self.assertLessEqual(len(s.files), 15)
             self.assertGreaterEqual(s.diff_lines, 1)
-            self.assertLess(s.diff_lines, 500)
+            self.assertLessEqual(s.diff_lines, 549)
             all_files_medium.update(s.files)
         self.assertEqual(len(all_files_medium), 25)
 
@@ -419,6 +419,7 @@ class TestBuildSlices(unittest.TestCase):
             graph_edges=edges,
             file_outlines=None,
             ignore_patterns=[],
+            max_files=10,
         )
         self.assertEqual(len(manifest.slices), 2)
         for s in manifest.slices:
@@ -588,20 +589,68 @@ class TestBuildSlices(unittest.TestCase):
         self.assertEqual(total_old, 310)
         self.assertEqual(total_new, 310)
 
-    def test_exact_boundary_499_not_split_500_split(self):
+    def test_exact_boundary_499_not_split_500_split_when_slack_zero(self):
         diff_499 = _make_new_file_diff("src/exact.py", 499)
-        m499 = build_slices(diff_499, [], None, [])
+        m499 = build_slices(diff_499, [], None, [], tail_slack_lines=0)
         self.assertEqual(len(m499.slices), 1)
         self.assertEqual(m499.slices[0].diff_lines, 499)
         self.assertFalse(m499.slices[0].oversized_hunk)
 
         diff_500 = _make_new_file_diff("src/exact.py", 500)
-        m500 = build_slices(diff_500, [], None, [])
+        m500 = build_slices(diff_500, [], None, [], tail_slack_lines=0)
         self.assertEqual(len(m500.slices), 2)
         for s in m500.slices:
             self.assertLess(s.diff_lines, 500)
             self.assertTrue(s.oversized_hunk)
         self.assertEqual(sum(s.diff_lines for s in m500.slices), 500)
+
+    def test_tail_slack_avoids_tiny_fragments_for_single_file_and_oversized_hunk(self):
+        # Default max_lines=499, tail_slack_lines=50 -> hard_max_lines=549.
+        m549 = build_slices(_make_new_file_diff("src/slack.py", 549), [], None, [])
+        self.assertEqual(len(m549.slices), 1)
+        self.assertEqual(m549.slices[0].diff_lines, 549)
+        self.assertFalse(m549.slices[0].oversized_hunk)
+
+        m550 = build_slices(_make_new_file_diff("src/slack.py", 550), [], None, [])
+        self.assertEqual(len(m550.slices), 2)
+        self.assertEqual(sum(s.diff_lines for s in m550.slices), 550)
+        self.assertTrue(all(s.oversized_hunk and s.diff_lines <= 549 for s in m550.slices))
+
+        # 1020-line oversized hunk folds the 22-line tail back -> [499, 521] with consistent chunk metadata.
+        m1020 = build_slices(_make_new_file_diff("src/huge.py", 1020), [], None, [])
+        self.assertEqual([s.diff_lines for s in m1020.slices], [499, 521])
+        self.assertEqual([s.hunks[0]["chunk_index"] for s in m1020.slices], [1, 2])
+        self.assertEqual([s.hunks[0]["chunk_count"] for s in m1020.slices], [2, 2])
+        self.assertIn("1/2", m1020.slices[0].hunks[0]["split_note"])
+        self.assertIn("2/2", m1020.slices[1].hunks[0]["split_note"])
+
+        # Multi-hunk file (300 + 180 + 40 = 520 <= 549) stays in one slice.
+        multi_520 = _make_multi_hunk_diff("src/multi_520.py", [300, 180, 40])
+        m_multi_520 = build_slices(multi_520, [], None, [])
+        self.assertEqual(len(m_multi_520.slices), 1)
+        self.assertEqual(m_multi_520.slices[0].diff_lines, 520)
+
+        # Multi-hunk file (300 + 250 + 250 + 30 = 830): trailing 30-line unit folds back into previous unit.
+        multi_830 = _make_multi_hunk_diff("src/multi_830.py", [300, 250, 250, 30])
+        m_multi_830 = build_slices(multi_830, [], None, [])
+        self.assertEqual([s.diff_lines for s in m_multi_830.slices], [300, 530])
+
+    def test_default_max_files_15_keeps_14_small_files_in_one_slice(self):
+        diff_14 = "".join(_make_edit_diff(f"src/mod_{i:02d}.py", added=10) for i in range(14))
+        m14 = build_slices(diff_14, [], None, [])
+        self.assertEqual(len(m14.slices), 1)
+        self.assertEqual(len(m14.slices[0].files), 14)
+
+        diff_16 = "".join(_make_edit_diff(f"src/mod_{i:02d}.py", added=10) for i in range(16))
+        m16 = build_slices(diff_16, [], None, [])
+        self.assertEqual(len(m16.slices), 2)
+        self.assertTrue(all(len(s.files) <= 15 for s in m16.slices))
+
+    def test_invalid_tail_slack_lines_raises_value_error(self):
+        diff = _make_edit_diff("src/a.py", added=5)
+        for bad in (-1, True, 1.5):
+            with self.assertRaises(ValueError):
+                build_slices(diff, [], None, [], tail_slack_lines=bad)  # type: ignore[arg-type]
 
     def test_binary_and_empty_diff_handled(self):
         for empty in ("", "   \n\t\n"):
@@ -1354,9 +1403,9 @@ class TestSlicerRealGitE2E(unittest.TestCase):
             self.assertEqual(len({f for s in m35.slices for f in s.files}), 35)
             for s in m35.slices:
                 self.assertGreaterEqual(len(s.files), 1)
-                self.assertLessEqual(len(s.files), 10)
+                self.assertLessEqual(len(s.files), 15)
                 self.assertGreaterEqual(s.diff_lines, 1)
-                self.assertLess(s.diff_lines, 500)
+                self.assertLessEqual(s.diff_lines, 549)
             s_coupled = next(s for s in m35.slices if "pkg_0/mod_00.py" in s.files)
             self.assertIn("pkg_0/mod_07.py", s_coupled.files)
 
@@ -1367,7 +1416,7 @@ class TestSlicerRealGitE2E(unittest.TestCase):
             self.assertGreaterEqual(len(mg_no.slices), 3)
             for s in mg_no.slices:
                 self.assertTrue(s.oversized_hunk)
-                self.assertLess(s.diff_lines, 500)
+                self.assertLessEqual(s.diff_lines, 549)
 
             outlines = {
                 "giant.py": [
@@ -1382,18 +1431,265 @@ class TestSlicerRealGitE2E(unittest.TestCase):
             self.assertTrue(all(s.oversized_hunk for s in mg_out.slices))
 
             m499 = build_slices(
-                self._git(tmp, "diff", base_sha, "HEAD", "--", "exact_499.py"), [], None, []
+                self._git(tmp, "diff", base_sha, "HEAD", "--", "exact_499.py"),
+                [],
+                None,
+                [],
+                tail_slack_lines=0,
             )
             self.assertEqual(len(m499.slices), 1)
             self.assertEqual(m499.slices[0].diff_lines, 499)
             self.assertFalse(m499.slices[0].oversized_hunk)
 
             m500 = build_slices(
-                self._git(tmp, "diff", base_sha, "HEAD", "--", "exact_500.py"), [], None, []
+                self._git(tmp, "diff", base_sha, "HEAD", "--", "exact_500.py"),
+                [],
+                None,
+                [],
+                tail_slack_lines=0,
             )
             self.assertEqual(len(m500.slices), 2)
             self.assertEqual(sum(s.diff_lines for s in m500.slices), 500)
             self.assertTrue(all(s.oversized_hunk and s.diff_lines < 500 for s in m500.slices))
+
+
+class TestSlicerPacking(unittest.TestCase):
+    def _unit(
+        self,
+        path: str,
+        lines: int,
+        *,
+        oversized: bool = False,
+        unit_index: int = 0,
+    ):
+        from core.slicer_packing import DiffUnit
+
+        return DiffUnit(
+            file_path=path,
+            old_path=None,
+            is_rename=False,
+            hunks=[{"file": path, "diff_lines": lines, "lines": []}],
+            diff_lines=lines,
+            oversized_hunk=oversized,
+            unit_index=unit_index,
+        )
+
+    def test_extract_high_risk_files_reads_risk_and_risk_labels(self):
+        from core.slicer_packing import extract_high_risk_files
+
+        edges = [
+            {"source_file": "src/auth/a.py", "target_file": "src/auth/b.py", "risk": "HIGH"},
+            {"source_file": "src/pay/c.py", "target_file": "src/pay/d.py", "risk": "critical"},
+            {
+                "source_file": "src/sec/e.py",
+                "target_file": "src/sec/f.py",
+                "risk": "LOW",
+                "risk_labels": ["CRITICAL"],
+            },
+            {"source_file": "src/util/g.py", "target_file": "src/util/h.py", "risk": "MEDIUM"},
+            {"source_file": "docs/i.md", "target_file": "docs/j.md", "risk": "LOW"},
+        ]
+        high = extract_high_risk_files(edges)
+        self.assertEqual(
+            high,
+            frozenset(
+                {
+                    "src/auth/a.py",
+                    "src/auth/b.py",
+                    "src/pay/c.py",
+                    "src/pay/d.py",
+                    "src/sec/e.py",
+                    "src/sec/f.py",
+                }
+            ),
+        )
+
+    def test_consolidate_buckets_affinity_prefers_deeper_shared_dir(self):
+        from core.slicer_packing import consolidate_buckets
+
+        buckets = [
+            [self._unit("src/billing/b.py", 100)],
+            [self._unit("src/auth/a.py", 100)],
+            [self._unit("src/auth/sub/c.py", 80)],
+        ]
+        # Force billing and auth to stay separate via max_lines=190 so c.py must choose one.
+        merged = consolidate_buckets(
+            buckets,
+            max_files=15,
+            max_lines=190,
+            tail_slack_lines=0,
+            high_risk_files=frozenset(),
+        )
+        self.assertEqual(len(merged), 2)
+        auth_bucket = next(b for b in merged if any(u.file_path == "src/auth/a.py" for u in b))
+        self.assertEqual(
+            sorted(u.file_path for u in auth_bucket),
+            ["src/auth/a.py", "src/auth/sub/c.py"],
+        )
+
+    def test_consolidate_buckets_isolates_high_risk_from_unrelated_low_risk(self):
+        from core.slicer_packing import consolidate_buckets
+
+        high_files = frozenset({"src/auth/login.py", "src/pay/charge.py"})
+        buckets = [
+            [self._unit("src/auth/login.py", 120)],
+            [self._unit("docs/readme.py", 60)],
+            [self._unit("src/auth/helper.py", 60)],
+        ]
+        merged = consolidate_buckets(
+            buckets,
+            max_files=15,
+            max_lines=499,
+            tail_slack_lines=50,
+            high_risk_files=high_files,
+        )
+        auth_bucket = next(b for b in merged if any(u.file_path == "src/auth/login.py" for u in b))
+        auth_paths = {u.file_path for u in auth_bucket}
+        self.assertIn("src/auth/helper.py", auth_paths)
+        self.assertNotIn("docs/readme.py", auth_paths)
+
+        # Two high-risk buckets across different directories may merge together.
+        high_only = consolidate_buckets(
+            [[self._unit("src/auth/login.py", 120)], [self._unit("src/pay/charge.py", 120)]],
+            max_files=15,
+            max_lines=499,
+            tail_slack_lines=50,
+            high_risk_files=high_files,
+        )
+        self.assertEqual(len(high_only), 1)
+
+    def test_consolidate_buckets_blocks_transitive_high_risk_bypass(self):
+        from core.slicer_packing import consolidate_buckets
+
+        # Regression: docs/guide.md + src/api/helper.py merge as low-risk first,
+        # then high-risk src/auth/login.py arrives later; it must NOT pull docs/guide.md in.
+        high_files = frozenset({"src/auth/login.py"})
+        buckets = [
+            [self._unit("docs/guide.md", 30)],
+            [self._unit("src/api/helper.py", 30)],
+            [self._unit("src/auth/login.py", 50)],
+        ]
+        merged = consolidate_buckets(
+            buckets,
+            max_files=15,
+            max_lines=499,
+            tail_slack_lines=50,
+            high_risk_files=high_files,
+        )
+        high_bucket = next(b for b in merged if any(u.file_path == "src/auth/login.py" for u in b))
+        self.assertNotIn("docs/guide.md", {u.file_path for u in high_bucket})
+
+        # End-to-end build_slices with high-risk edge to an unmodified file.
+        diff = "".join(
+            [
+                _make_edit_diff("docs/guide.md", added=30),
+                _make_edit_diff("src/api/helper.py", added=30),
+                _make_edit_diff("src/auth/login.py", added=50),
+            ]
+        )
+        edges = [
+            {
+                "source_file": "src/auth/login.py",
+                "target_file": "src/auth/session.py",
+                "weight": 2.0,
+                "relation": "CALLS",
+                "risk": "HIGH",
+            }
+        ]
+        manifest = build_slices(diff, edges, None, [])
+        high_slice = next(s for s in manifest.slices if "src/auth/login.py" in s.files)
+        self.assertNotIn("docs/guide.md", high_slice.files)
+
+    def test_consolidate_buckets_allows_small_oversized_tail_but_locks_large_oversized(self):
+        from core.slicer_packing import consolidate_buckets
+
+        buckets = [
+            [self._unit("src/big.py", 300, oversized=True, unit_index=0)],
+            [self._unit("src/big.py", 60, oversized=True, unit_index=1)],
+            [self._unit("src/other.py", 100)],
+        ]
+        merged = consolidate_buckets(
+            buckets,
+            max_files=15,
+            max_lines=499,
+            tail_slack_lines=50,
+            high_risk_files=frozenset(),
+        )
+        self.assertEqual(len(merged), 2)
+        large_bucket = next(b for b in merged if any(u.diff_lines == 300 for u in b))
+        self.assertEqual(len(large_bucket), 1)
+        tail_bucket = next(b for b in merged if any(u.diff_lines == 60 for u in b))
+        self.assertEqual(sorted(u.file_path for u in tail_bucket), ["src/big.py", "src/other.py"])
+
+    def test_consolidate_buckets_symmetric_tail_slack_absorption(self):
+        from core.slicer_packing import consolidate_buckets
+
+        # Both [30, 480] and [480, 30] merge to 510 <= 549.
+        m1 = consolidate_buckets(
+            [[self._unit("src/a.py", 30)], [self._unit("src/b.py", 480)]],
+            max_files=15,
+            max_lines=499,
+            tail_slack_lines=50,
+            high_risk_files=frozenset(),
+        )
+        self.assertEqual(len(m1), 1)
+        self.assertEqual(sum(u.diff_lines for u in m1[0]), 510)
+
+        m2 = consolidate_buckets(
+            [[self._unit("src/b.py", 480)], [self._unit("src/a.py", 30)]],
+            max_files=15,
+            max_lines=499,
+            tail_slack_lines=50,
+            high_risk_files=frozenset(),
+        )
+        self.assertEqual(len(m2), 1)
+        self.assertEqual(sum(u.diff_lines for u in m2[0]), 510)
+
+        # Two non-tail buckets (260 + 260 = 520 > 499) do NOT consume tail slack.
+        m3 = consolidate_buckets(
+            [[self._unit("src/a.py", 260)], [self._unit("src/b.py", 260)]],
+            max_files=15,
+            max_lines=499,
+            tail_slack_lines=50,
+            high_risk_files=frozenset(),
+        )
+        self.assertEqual(len(m3), 2)
+
+    def test_build_slices_isolates_root_high_risk_file_from_root_low_risk_and_cross_dir(self):
+        diff = "".join(
+            [
+                _make_edit_diff("setup.py", added=30),
+                _make_edit_diff("Makefile", added=20),
+                _make_edit_diff("auth.py", added=50),
+                _make_edit_diff("src/pay/charge.py", added=50),
+            ]
+        )
+        edges = [
+            {
+                "source_file": "auth.py",
+                "target_file": "src/auth/session.py",
+                "weight": 2.0,
+                "relation": "CALLS",
+                "risk": "HIGH",
+            },
+            {
+                "source_file": "src/pay/charge.py",
+                "target_file": "src/pay/ledger.py",
+                "weight": 2.0,
+                "relation": "CALLS",
+                "risk": "CRITICAL",
+            },
+        ]
+        manifest = build_slices(diff, edges, None, [])
+        auth_slice = next(s for s in manifest.slices if "auth.py" in s.files)
+        charge_slice = next(s for s in manifest.slices if "src/pay/charge.py" in s.files)
+        low_root_slice = next(s for s in manifest.slices if "setup.py" in s.files)
+
+        self.assertNotIn("setup.py", auth_slice.files)
+        self.assertNotIn("Makefile", auth_slice.files)
+        self.assertNotIn("setup.py", charge_slice.files)
+        self.assertEqual(sorted(low_root_slice.files), ["Makefile", "setup.py"])
+        self.assertEqual(sorted(auth_slice.files), ["auth.py", "src/pay/charge.py"])
 
 
 if __name__ == "__main__":

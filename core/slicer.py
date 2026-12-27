@@ -12,10 +12,19 @@ from pathlib import PurePosixPath
 from typing import Any
 
 from core.models import DiffHunk, FileDiff, Slice, SliceManifest, SliceTrack
+from core.slicer_packing import (
+    DiffUnit,
+    consolidate_buckets,
+    extract_high_risk_files,
+    pack_units_for_component,
+    pack_units_sequential,
+)
 from core.slicer_tracks import (
+    CORE_DENSE_LINES_THRESHOLD,
+    CORE_SOFT_MAX_FILES,
+    TINY_SLICE_LINE_THRESHOLD,
     TRACK_ORDER,
     classify_file_track,
-    consolidate_track_buckets,
     resolve_track_soft_max_files,
 )
 from core.slicing_graph import (
@@ -42,17 +51,6 @@ _C_ESCAPES: dict[str, bytes] = {
     "t": b"\t",
     "v": b"\v",
 }
-
-
-@dataclass
-class _DiffUnit:
-    file_path: str
-    old_path: str | None
-    is_rename: bool
-    hunks: list[dict[str, Any]]
-    diff_lines: int
-    oversized_hunk: bool = False
-    unit_index: int = 0
 
 
 @dataclass
@@ -690,6 +688,7 @@ def _split_oversized_hunk(
     hunk: DiffHunk,
     file_outlines: dict[str, list[dict[str, Any]]] | None,
     max_lines: int,
+    tail_slack_lines: int = 0,
 ) -> tuple[list[dict[str, Any]], str]:
     annotated = _annotate_hunk_lines(hunk)
     boundaries = _extract_outline_starts(file_diff.path, file_outlines, hunk)
@@ -717,6 +716,13 @@ def _split_oversized_hunk(
 
     if current:
         raw_chunks.append(current)
+
+    hard_max_lines = max_lines + tail_slack_lines
+    if len(raw_chunks) >= 2 and tail_slack_lines > 0:
+        prev_diff = sum(1 for item in raw_chunks[-2] if item.is_diff)
+        tail_diff = sum(1 for item in raw_chunks[-1] if item.is_diff)
+        if prev_diff + tail_diff <= hard_max_lines:
+            raw_chunks[-2].extend(raw_chunks.pop())
 
     header_match = _HUNK_HEADER_RE.match(hunk.header)
     header_suffix = header_match.group(5) if header_match else ""
@@ -764,14 +770,16 @@ def _split_file_diff(
     file_diff: FileDiff,
     file_outlines: dict[str, list[dict[str, Any]]] | None,
     max_lines: int,
+    tail_slack_lines: int,
     warnings: list[str],
-) -> list[_DiffUnit]:
+) -> list[DiffUnit]:
     if not file_diff.hunks or file_diff.diff_lines == 0:
         return []
 
-    if file_diff.diff_lines <= max_lines:
+    hard_max_lines = max_lines + tail_slack_lines
+    if file_diff.diff_lines <= hard_max_lines:
         return [
-            _DiffUnit(
+            DiffUnit(
                 file_path=file_diff.path,
                 old_path=file_diff.old_path,
                 is_rename=file_diff.is_rename,
@@ -798,7 +806,7 @@ def _split_file_diff(
             )
         ]
 
-    units: list[_DiffUnit] = []
+    units: list[DiffUnit] = []
     current_hunks: list[dict[str, Any]] = []
     current_lines = 0
 
@@ -807,7 +815,7 @@ def _split_file_diff(
         if not current_hunks:
             return
         units.append(
-            _DiffUnit(
+            DiffUnit(
                 file_path=file_diff.path,
                 old_path=file_diff.old_path,
                 is_rename=file_diff.is_rename,
@@ -823,15 +831,15 @@ def _split_file_diff(
     for hunk in file_diff.hunks:
         if hunk.diff_lines == 0:
             continue
-        if hunk.diff_lines > max_lines:
+        if hunk.diff_lines > hard_max_lines:
             flush()
             chunks, warning = _split_oversized_hunk(
-                file_diff, hunk, file_outlines, max_lines
+                file_diff, hunk, file_outlines, max_lines, tail_slack_lines
             )
             warnings.append(warning)
             for chunk in chunks:
                 units.append(
-                    _DiffUnit(
+                    DiffUnit(
                         file_path=file_diff.path,
                         old_path=file_diff.old_path,
                         is_rename=file_diff.is_rename,
@@ -864,6 +872,18 @@ def _split_file_diff(
         current_lines += hunk.diff_lines
 
     flush()
+
+    if (
+        len(units) >= 2
+        and tail_slack_lines > 0
+        and not units[-2].oversized_hunk
+        and not units[-1].oversized_hunk
+        and units[-2].diff_lines + units[-1].diff_lines <= hard_max_lines
+    ):
+        tail_unit = units.pop()
+        units[-1].hunks.extend(tail_unit.hunks)
+        units[-1].diff_lines += tail_unit.diff_lines
+
     return units
 
 
@@ -907,96 +927,6 @@ def _normalize_edges(graph_edges: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def _parent_dir(path: str) -> str:
     parent = PurePosixPath(path).parent.as_posix()
     return "" if parent == "." else parent
-
-
-def _pack_units_for_component(
-    component_units: list[_DiffUnit],
-    adjacency: dict[str, dict[str, float]],
-    file_weight: dict[str, float],
-    max_files: int,
-    max_lines: int,
-) -> list[list[_DiffUnit]]:
-    remaining = list(component_units)
-    buckets: list[list[_DiffUnit]] = []
-
-    while remaining:
-        # Seed with the highest-coupling remaining unit (deterministic tie-break).
-        remaining.sort(
-            key=lambda u: (-file_weight.get(u.file_path, 0.0), u.file_path, u.unit_index)
-        )
-        seed = remaining.pop(0)
-        bucket: list[_DiffUnit] = [seed]
-        bucket_files: set[str] = {seed.file_path}
-        bucket_lines = seed.diff_lines
-
-        while True:
-            best_idx: int | None = None
-            best_key: tuple[float, float, str, int] | None = None
-            for idx, candidate in enumerate(remaining):
-                new_file_count = (
-                    len(bucket_files)
-                    if candidate.file_path in bucket_files
-                    else len(bucket_files) + 1
-                )
-                if new_file_count > max_files:
-                    continue
-                if bucket_lines + candidate.diff_lines > max_lines:
-                    continue
-                coupling_to_bucket = sum(
-                    adjacency.get(candidate.file_path, {}).get(member, 0.0)
-                    for member in bucket_files
-                )
-                key = (
-                    -coupling_to_bucket,
-                    -file_weight.get(candidate.file_path, 0.0),
-                    candidate.file_path,
-                    candidate.unit_index,
-                )
-                if best_key is None or key < best_key:
-                    best_key = key
-                    best_idx = idx
-            if best_idx is None:
-                break
-            chosen = remaining.pop(best_idx)
-            bucket.append(chosen)
-            bucket_files.add(chosen.file_path)
-            bucket_lines += chosen.diff_lines
-
-        buckets.append(bucket)
-
-    return buckets
-
-
-def _pack_units_sequential(
-    units: list[_DiffUnit],
-    max_files: int,
-    max_lines: int,
-) -> list[list[_DiffUnit]]:
-    buckets: list[list[_DiffUnit]] = []
-    current: list[_DiffUnit] = []
-    current_files: set[str] = set()
-    current_lines = 0
-
-    for unit in units:
-        new_file_count = (
-            len(current_files)
-            if unit.file_path in current_files
-            else len(current_files) + 1
-        )
-        if current and (
-            new_file_count > max_files or current_lines + unit.diff_lines > max_lines
-        ):
-            buckets.append(current)
-            current = []
-            current_files = set()
-            current_lines = 0
-        current.append(unit)
-        current_files.add(unit.file_path)
-        current_lines += unit.diff_lines
-
-    if current:
-        buckets.append(current)
-    return buckets
 
 
 def _build_graph_context(
@@ -1065,20 +995,31 @@ def build_slices(
     graph_edges: list[dict[str, Any]],
     file_outlines: dict[str, list[dict[str, Any]]] | None,
     ignore_patterns: list[str],
-    max_files: int = 10,
+    max_files: int = 15,
     max_lines: int = 499,
     co_change_edges: list[dict[str, Any]] | None = None,
+    tail_slack_lines: int = 50,
 ) -> SliceManifest:
     """Slice a unified diff deterministically using graph coupling and hard bounds.
 
     Every emitted ``Slice`` satisfies ``1 <= len(slice.files) <= max_files`` and
-    ``1 <= slice.diff_lines <= max_lines`` (default ``max_lines=499``, strictly
-    under 500 diff lines).
+    ``1 <= slice.diff_lines <= max_lines + tail_slack_lines`` (default target
+    ``max_lines=499`` with ``tail_slack_lines=50``, hard cap ``549``).
     """
     if isinstance(max_files, bool) or not isinstance(max_files, int) or max_files < 1:
         raise ValueError(f"max_files must be an int >= 1, got {max_files!r}")
     if isinstance(max_lines, bool) or not isinstance(max_lines, int) or max_lines < 1:
         raise ValueError(f"max_lines must be an int >= 1, got {max_lines!r}")
+    if (
+        isinstance(tail_slack_lines, bool)
+        or not isinstance(tail_slack_lines, int)
+        or tail_slack_lines < 0
+    ):
+        raise ValueError(
+            f"tail_slack_lines must be an int >= 0, got {tail_slack_lines!r}"
+        )
+
+    hard_max_lines = max_lines + tail_slack_lines
 
     file_diffs = parse_unified_diff(diff_text)
     binary_files: list[str] = []
@@ -1086,7 +1027,7 @@ def build_slices(
     ignored_files: list[str] = []
     ignored_seen: set[str] = set()
     warnings: list[str] = []
-    units: list[_DiffUnit] = []
+    units: list[DiffUnit] = []
 
     for fdiff in file_diffs:
         if fdiff.is_binary:
@@ -1099,7 +1040,9 @@ def build_slices(
                 ignored_seen.add(fdiff.path)
                 ignored_files.append(fdiff.path)
             continue
-        units.extend(_split_file_diff(fdiff, file_outlines, max_lines, warnings))
+        units.extend(
+            _split_file_diff(fdiff, file_outlines, max_lines, tail_slack_lines, warnings)
+        )
 
     if not units:
         return SliceManifest(
@@ -1110,22 +1053,35 @@ def build_slices(
             warnings=warnings,
         )
 
-    units_by_file: dict[str, list[_DiffUnit]] = defaultdict(list)
+    units_by_file: dict[str, list[DiffUnit]] = defaultdict(list)
     for unit in units:
         units_by_file[unit.file_path].append(unit)
     reviewable_files = set(units_by_file.keys())
 
-    rename_map = {fd.old_path: fd.path for fd in file_diffs if fd.is_rename and fd.old_path and fd.old_path != fd.path}
-    merged_edges = merge_graph_edges(graph_edges, co_change_edges, co_change_rename_map=rename_map) if co_change_edges else graph_edges
+    rename_map = {
+        fd.old_path: fd.path
+        for fd in file_diffs
+        if fd.is_rename and fd.old_path and fd.old_path != fd.path
+    }
+    merged_edges = (
+        merge_graph_edges(graph_edges, co_change_edges, co_change_rename_map=rename_map)
+        if co_change_edges
+        else graph_edges
+    )
     normalized_edges = [
-        edge for edge in _normalize_edges(merged_edges)
-        if not any(p in binary_seen or _is_ignored(p, ignore_patterns) for p in (edge["source_file"], edge["target_file"]))
+        edge
+        for edge in _normalize_edges(merged_edges)
+        if not any(
+            p in binary_seen or _is_ignored(p, ignore_patterns)
+            for p in (edge["source_file"], edge["target_file"])
+        )
     ]
+    high_risk_files = extract_high_risk_files(normalized_edges)
     files_by_track: dict[SliceTrack, set[str]] = defaultdict(set)
     for path in reviewable_files:
         files_by_track[classify_file_track(path)].add(path)
 
-    buckets: list[tuple[SliceTrack, list[_DiffUnit]]] = []
+    consolidated: list[tuple[SliceTrack, list[DiffUnit]]] = []
     for track in TRACK_ORDER:
         track_files = files_by_track.get(track)
         if not track_files:
@@ -1160,41 +1116,56 @@ def build_slices(
             else:
                 uncoupled_files.append(comp[0])
 
+        track_buckets: list[list[DiffUnit]] = []
         coupled_components.sort(key=lambda item: (-item[0], item[1]))
         for _, comp in coupled_components:
             comp_units = [u for p in comp for u in units_by_file[p]]
             comp_lines = sum(u.diff_lines for u in comp_units)
-            eff_max_files = resolve_track_soft_max_files(track, max_files, len(comp), comp_lines)
+            eff_max_files = resolve_track_soft_max_files(
+                track, max_files, len(comp), comp_lines
+            )
             if len(comp) > eff_max_files or comp_lines > max_lines:
-                sub_comps = partition_large_component(comp, adjacency, max_files=eff_max_files, force=True)
+                sub_comps = partition_large_component(
+                    comp, adjacency, max_files=eff_max_files, force=True
+                )
             else:
                 sub_comps = [comp]
             for sub_comp in sub_comps:
                 sub_units = [u for p in sub_comp for u in units_by_file[p]]
-                for packed in _pack_units_for_component(
-                    sub_units, adjacency, file_weight, eff_max_files, max_lines
-                ):
-                    buckets.append((track, packed))
+                track_buckets.extend(
+                    pack_units_for_component(
+                        sub_units, adjacency, file_weight, eff_max_files, max_lines
+                    )
+                )
 
-        uncoupled_by_dir: dict[str, list[_DiffUnit]] = defaultdict(list)
+        uncoupled_by_group: dict[tuple[str, bool], list[DiffUnit]] = defaultdict(list)
         for path in sorted(uncoupled_files):
-            uncoupled_by_dir[_parent_dir(path)].extend(units_by_file[path])
-        for parent in sorted(uncoupled_by_dir):
+            parent = _parent_dir(path)
+            root_high = parent == "" and path in high_risk_files
+            uncoupled_by_group[(parent, root_high)].extend(units_by_file[path])
+        for group_key in sorted(uncoupled_by_group):
             dir_units = sorted(
-                uncoupled_by_dir[parent],
+                uncoupled_by_group[group_key],
                 key=lambda u: (u.file_path, u.unit_index),
             )
-            for packed in _pack_units_sequential(dir_units, max_files, max_lines):
-                buckets.append((track, packed))
+            track_buckets.extend(pack_units_sequential(dir_units, max_files, max_lines))
 
-    consolidated = consolidate_track_buckets(
-        buckets,
-        get_file=lambda u: u.file_path,
-        get_lines=lambda u: u.diff_lines,
-        is_oversized=lambda u: u.oversized_hunk,
-        max_files=max_files,
-        max_lines=max_lines,
-    )
+        track_consolidated = consolidate_buckets(
+            track_buckets,
+            max_files=max_files,
+            max_lines=max_lines,
+            tail_slack_lines=tail_slack_lines,
+            high_risk_files=high_risk_files,
+            soft_max_files=(
+                CORE_SOFT_MAX_FILES
+                if track == "production" and max_files > CORE_SOFT_MAX_FILES
+                else None
+            ),
+            dense_lines_threshold=CORE_DENSE_LINES_THRESHOLD,
+            tiny_line_threshold=TINY_SLICE_LINE_THRESHOLD,
+        )
+        for packed in track_consolidated:
+            consolidated.append((track, packed))
 
     slices: list[Slice] = []
     for idx, (track, bucket) in enumerate(consolidated, start=1):
@@ -1216,7 +1187,7 @@ def build_slices(
         )
 
     total_diff_lines = sum(u.diff_lines for u in units)
-    _validate_slices(slices, max_files, max_lines, total_diff_lines)
+    _validate_slices(slices, max_files, hard_max_lines, total_diff_lines)
 
     return SliceManifest(
         slices=slices,
