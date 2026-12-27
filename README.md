@@ -1,6 +1,6 @@
 # code-swarm-review
 
-图增强、两阶段强收敛 AI 代码审查双 Skill 系统，基于零外部运行时依赖的 Python 3.10+ 确定性核心（`core/`）、本地代码图谱能力（`codebase-memory-mcp`）以及面向 GitHub 与内网 Git 平台的可插拔 `SCMAdapter` 适配层构建。
+图增强、两阶段强收敛 AI 代码审查三 Skill 系统，基于零外部运行时依赖的 Python 3.10+ 确定性核心（`core/`）、本地代码图谱能力（`codebase-memory-mcp`）以及面向 GitHub 与内网 Git 平台的可插拔 `SCMAdapter` 适配层构建。
 
 > **语言约定**：本项目全部文档及由本系统驱动的 AI 代理问答、对话交互、PR 审查总结、缺陷说明与反馈分类说明，均**默认使用简体中文**（除非用户明确要求其他语言）；代码标识符、CLI 参数、JSON 字段名与机器协议枚举值保持原格式。
 
@@ -8,6 +8,7 @@
 
 - **`swarm-review`（Skill 1）**：在隔离的临时 `git worktree` 检出目录中审查 PR/MR（当本地 `HEAD != pr.head_sha` 或工作区不干净时自动隔离），结合 `codebase-memory-mcp` 图耦合边执行确定性切片（每个切片严格满足 `<= 10` 个文件且 `< 500` 行变更），并行运行 Pass 1 高召回子代理输出 JSON 文件，再由 Pass 2 执行严格仅过滤的对抗证伪，计算确定性 `1–5` 置信度评分，发布带隐藏 HTML 收敛指纹的结构化 Markdown 审查评论，并在 `5/5` 且满足全部安全护栏时调用 `approve_pr`。
 - **`review-feedback-sync`（Skill 2）**：每日反馈同步与自学习 Skill，面向目标分支采集已合并 PR 的历史审查发现、开发者回复、表情反应以及防 squash/rebase 污染的采纳证据，幂等更新 `.csr/noise-memory.json` 与 `.csr/rules.md` 中的自动维护区块（永不抑制 `P0`），并生成每日反馈摘要与可直接用于提交的 `.commit-msg.txt`。
+- **`pr-comment-resolver`（Skill 3）**：面向 PR 作者侧的检视意见处理 Skill，接受 PR ID 或 PR 链接，拉取未解决检视意见并由 AI 结合源码给出分诊建议，经人工确认后统一回写 👍/👎、仅针对 👍 意见修改代码并验证，最后将已修复的 👍 线程标记为已解决（核心层 fail-closed 严禁误解决 👎 意见）。
 - **可插拔 SCM 适配层（`core/scm/`）**：内置 `GitHubAdapter`（基于 `gh` CLI），同时提供清晰的 `SCMAdapter` 抽象基类、平台能力降级矩阵以及可复用的内网 Git 平台契约测试套件。
 
 ## 系统架构
@@ -23,6 +24,7 @@
 +------------------------------------------------------------------------------------+
 |                        python3 -m core.cli  (Python 3.10+ 标准库)                   |
 | preflight | slice | validate-pass2 | publish | cleanup | sync-fetch | memory-update|
+| fetch-comments | apply-reactions | resolve-comments                                |
 +--------+-----------------------------------+---------------------------------------+
          |                                   |
          v                                   v
@@ -43,17 +45,18 @@
 
 ## 安装配置
 
-两个 Skill 的定义分别位于 `skills/swarm-review` 与 `skills/review-feedback-sync`（`.agents/` 已加入 `.gitignore`，避免本机软链接进入版本控制）。
+三个 Skill 的定义分别位于 `skills/swarm-review`、`skills/review-feedback-sync` 与 `skills/pr-comment-resolver`（`.agents/` 已加入 `.gitignore`，避免本机软链接进入版本控制）。
 
 ### 全局或项目级软链接
 
-如需在当前机器的所有仓库中全局使用这两个 Skill，可将其软链接到 `~/.agents/skills/`（或软链接到目标仓库已忽略的 `.agents/skills/` 中）：
+如需在当前机器的所有仓库中全局使用这三个 Skill，可将其软链接到 `~/.agents/skills/`（或软链接到目标仓库已忽略的 `.agents/skills/` 中）：
 
 ```bash
 git clone <repo-url> ~/code/code-swarm-review
 mkdir -p ~/.agents/skills
 ln -s ~/code/code-swarm-review/skills/swarm-review ~/.agents/skills/swarm-review
 ln -s ~/code/code-swarm-review/skills/review-feedback-sync ~/.agents/skills/review-feedback-sync
+ln -s ~/code/code-swarm-review/skills/pr-comment-resolver ~/.agents/skills/pr-comment-resolver
 ```
 
 在其他仓库中调用 `python3 -m core.cli` 时，传入 `PYTHONPATH=~/code/code-swarm-review`（或在 `code-swarm-review` 目录下执行并传入 `--repo-root /path/to/repo`）。
@@ -196,6 +199,17 @@ Crontab 配置示例（每日 UTC 02:00 运行）：
 ```
 
 完整的 Skill 契约与 `P0` 永不抑制保障详见 [`skills/review-feedback-sync/SKILL.md`](skills/review-feedback-sync/SKILL.md)。
+
+## 运行 Skill 3：`pr-comment-resolver`
+
+向 AI 代理提供 PR ID 或 PR 链接（例如处理 `/path/to/repo` 中的 PR `42` 检视意见），该 Skill 按半自动分诊四步流执行：
+
+1. `python3 -m core.cli fetch-comments --pr <pr-ref> --repo-root <repo-root>` 拉取未解决检视意见到 `<run_dir>/comments.json`
+2. AI 读码评估并输出中文分诊表，等待人工确认或微调每条意见的 `up`（👍）/ `down`（👎）后写出 `<run_dir>/triage.json`
+3. `python3 -m core.cli apply-reactions --comments <run_dir>/comments.json --decisions <run_dir>/triage.json --repo-root <repo-root>` 回写 👍/👎（平台不支持表情时自动降级为回复）
+4. 仅针对 `vote == "up"` 的意见修改代码并运行测试验证，向用户确认提交/推送后，调用 `python3 -m core.cli resolve-comments --comments <run_dir>/comments.json --decisions <run_dir>/triage.json --resolutions <run_dir>/resolutions.json --repo-root <repo-root>` 将已修复的 👍 线程标记为已解决
+
+完整的执行契约、半自动分诊门禁与 fail-closed 护栏详见 [`skills/pr-comment-resolver/SKILL.md`](skills/pr-comment-resolver/SKILL.md)。
 
 ## 运行测试
 

@@ -59,6 +59,11 @@ EVERGREEN_DOCS: tuple[tuple[str, str, str], ...] = (
         "../../skills/review-feedback-sync/SKILL.md",
         "每日合并 PR 反馈采集、分类与噪声记忆更新契约",
     ),
+    (
+        "PR Comment Resolver Skill 契约",
+        "../../skills/pr-comment-resolver/SKILL.md",
+        "PR 检视意见半自动分诊、点赞/点踩、定向修复与标记已解决契约",
+    ),
 )
 
 

@@ -8,6 +8,7 @@
 
 ## 审查管线
 
+- [PR 检视意见分诊、表态与定向修复](./pr-comment-resolution.md)：Skill 3（pr-comment-resolver）半自动分诊流、SCM 写回契约、fail-closed 护栏与内网能力降级
 - [审查管线、Worktree 与图耦合切片](./review-pipeline-and-slicing.md)：Skill 1 四阶段管线、临时 Git Worktree 隔离、图耦合切片硬边界与 Pass 1/2 职责隔离
 
 ## 收敛与门禁
@@ -28,3 +29,4 @@
 - [项目总览与配置参考](../../README.md)：架构总览、安装方式、.csr/config.json 字段参考与日常调度示例
 - [Swarm Review Skill 契约](../../skills/swarm-review/SKILL.md)：两阶段强收敛 PR 审查执行流水线与硬禁止条款
 - [Review Feedback Sync Skill 契约](../../skills/review-feedback-sync/SKILL.md)：每日合并 PR 反馈采集、分类与噪声记忆更新契约
+- [PR Comment Resolver Skill 契约](../../skills/pr-comment-resolver/SKILL.md)：PR 检视意见半自动分诊、点赞/点踩、定向修复与标记已解决契约

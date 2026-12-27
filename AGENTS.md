@@ -3,17 +3,17 @@
 ## 沟通语言与项目定位
 
 - **沟通语言**：本仓库及运行本系统 Skill 的所有 AI 代理，在一切问答、对话交互、状态更新、设计讨论、代码审查总结/缺陷描述与最终回复中，**必须默认使用简体中文**，除非用户明确要求其他语言（代码标识符、CLI 命令、JSON 键名与协议枚举值保持原格式）。
-- **项目定位**：`code-swarm-review` 是图增强、两阶段强收敛 AI 代码审查双 Skill 系统（`swarm-review` 与 `review-feedback-sync`）及可插拔 SCM 适配层。基于**零外部运行时依赖的 Python 3.10+ 确定性核心（`core/`）**与本地 `codebase-memory-mcp`，为 GitHub 与内网 Git 平台提供高召回、高准确、可收敛至 `5/5` 的 PR 审查与每日反馈自学习闭环。
+- **项目定位**：`code-swarm-review` 是图增强、两阶段强收敛 AI 代码审查三 Skill 系统（`swarm-review`、`review-feedback-sync` 与 `pr-comment-resolver`）及可插拔 SCM 适配层。基于**零外部运行时依赖的 Python 3.10+ 确定性核心（`core/`）**与本地 `codebase-memory-mcp`，为 GitHub 与内网 Git 平台提供高召回、高准确、可收敛至 `5/5` 的 PR 审查、作者侧检视意见分诊修复闭环与每日反馈自学习。
 
 ## L0–L4 五层架构分层地图
 
 `core/` 遵循 **5 层单向 DAG（零循环依赖、无未登记孤儿模块）**，由 `tests/arch/test_architecture_guards.py` 强制守卫：
 
 - **`L0` 绝对叶子与契约**：`models.py`、`fingerprints.py`、`config_schema.py`、`scm/base.py`（仅允许 L0 内部单向依赖；物理纯化，严禁 `subprocess`/`os`/`shutil`/`importlib`/磁盘 IO/`datetime.now`）。
-- **`L1` 底层边界与基础设施**：`git_ops.py`、`io_ops.py`、`config.py`（loader + re-export L0 Schema）、`worktree.py`、`memory_store.py`。`git` 子进程调用唯一收口于 `git_ops.py`，原子文件/JSON IO 收口于 `io_ops.py`，`shutil.rmtree` 收口于 `worktree.py`。
-- **`L2` 纯核心引擎**：`slicer.py` → `state.py` → `scoring.py` → `renderer.py`；`memory.py` → `slicer.py`（仅允许依赖 L0 + L2 单向子层；100% 离线确定性，严禁依赖 L1/L3/L4、`subprocess`/磁盘 IO/`datetime.now`）。
-- **`L3` 外部平台适配层**：`scm/__init__.py`、`scm/github.py`、`scm/intranet_template.py`（仅允许依赖 L0 + L1；`gh` CLI 与其子进程严格隔离于 `scm/github.py`，禁止反向依赖 L2/L4）。
-- **`L4` 编排入口**：`cli.py`、`publish_ops.py`（允许依赖 L0–L3；统一经 L1 边界调用，禁止裸 `git` `subprocess` 与跨模块私有导入）。
+- **`L1` 底层边界与基础设施**：`git_ops.py`、`io_ops.py`、`config.py`（loader + re-export L0 Schema）、`worktree.py`、`memory_store.py`、`scm/__init__.py`。`git` 子进程调用唯一收口于 `git_ops.py`，原子文件/JSON IO 收口于 `io_ops.py`，`shutil.rmtree` 收口于 `worktree.py`。
+- **`L2` 纯核心引擎**：`slicer.py` → `state.py` → `scoring.py` / `review_comments.py` / `memory.py` → `renderer.py`（仅允许依赖 L0 + L2 单向子层；100% 离线确定性，严禁依赖 L1/L3/L4、`subprocess`/磁盘 IO/`datetime.now`）。
+- **`L3` 外部平台适配层**：`scm/github_queries.py`、`scm/github.py`、`scm/intranet_template.py`（仅允许依赖 L0 + L1 + L3；`gh` CLI 与其子进程严格隔离于 `scm/github.py`，禁止反向依赖 L2/L4）。
+- **`L4` 编排入口**：`cli.py`、`publish_ops.py`、`resolve_ops.py`（允许依赖 L0–L3；统一经 L1 边界调用，禁止裸 `git` `subprocess` 与跨模块私有导入）。
 
 ## 核心工程原则与风险分级验证
 
@@ -49,4 +49,5 @@
 - `docs/intranet-adapter-guide.md`：内网 Git 平台 `SCMAdapter` 二次开发与契约测试手册
 - `skills/swarm-review/SKILL.md`：Skill 1（图切片两阶段 PR 审查）执行契约
 - `skills/review-feedback-sync/SKILL.md`：Skill 2（每日合并 PR 反馈同步与记忆演化）执行契约
+- `skills/pr-comment-resolver/SKILL.md`：Skill 3（PR 检视意见半自动分诊、点赞/点踩、定向修复与标记已解决）执行契约
 - `README.md`：安装配置、`.csr/config.json` 参数参考与定时任务集成指南

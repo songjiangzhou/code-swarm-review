@@ -8,9 +8,9 @@ summary: 方案选型、L0–L4 五层单向 DAG、基线安全边界、可插�
 
 ## 1. 核心架构选型
 
-本系统采用 **双 Skill 编排 + 零外部依赖 Python 3.10+ 确定性核心 CLI（`core/`）+ 可插拔 `SCMAdapter`** 架构：
+本系统采用 **三 Skill 编排 + 零外部依赖 Python 3.10+ 确定性核心 CLI（`core/`）+ 可插拔 `SCMAdapter`** 架构：
 
-- **LLM 负责推理与证据检索**：经 `codebase-memory-mcp` 执行多跳调用链侦探查询、Pass 1 并行切片召回、Pass 2 仅过滤对抗证伪以及 Skill 2 人类回复意图分类。
+- **LLM 负责推理与证据检索**：经 `codebase-memory-mcp` 执行多跳调用链侦探查询、Pass 1 并行切片召回、Pass 2 仅过滤对抗证伪、Skill 2 人类回复意图分类以及 Skill 3 检视意见读码评估与定向修复。
 - **确定性核心负责不变量与平台解耦**：统一通过 `python3 -m core.cli <subcommand>` 执行 Worktree 隔离、图耦合切片硬边界（`<= 10` 文件且 `<= 499` 变更行）、指纹编解码、分级异议同步、`1–5` 确定性评分、结构化降级渲染、跨 PR 记忆幂等持久化以及 SCM 适配。
 - **已否决方案**：
   - 纯 Markdown Prompt 方案：LLM 无法稳定守住行数/文件数硬边界与跨轮指纹一致性，且平台调用散落自然语言无法跑契约测试。
@@ -23,10 +23,10 @@ summary: 方案选型、L0–L4 五层单向 DAG、基线安全边界、可插�
 | 层级 | 模块清单 | 允许依赖 | 物理约束与职责边界 |
 | :--- | :--- | :--- | :--- |
 | **L0 绝对叶子与契约** | `models.py`, `fingerprints.py`, `config_schema.py`, `scm/base.py` | 仅 L0 内部单向 | 绝对纯化：禁 `subprocess`/`os`/`shutil`/`importlib`/磁盘 IO/`datetime.now`；公开 `SerializableModel` 与 `Literal` 运行时枚举校验 |
-| **L1 底层边界与基础设施** | `git_ops.py`, `io_ops.py`, `config.py`, `worktree.py`, `memory_store.py` | L0 + L1 底座 | `git` 子进程调用唯一收口于 `git_ops.py`；原子文件/JSON 读写收口于 `io_ops.py`；`shutil.rmtree` 收口于 `worktree.py`；`config.py` re-export L0 Schema 保持兼容 |
-| **L2 纯核心引擎** | `slicer.py` → `state.py` → `scoring.py` → `renderer.py`；`memory.py` → `slicer.py` | 仅 L0 + L2 有序子层 | 100% 离线确定性：禁依赖 L1/L3/L4，禁 `subprocess`/磁盘 IO/`datetime.now`，路径仅使用 `PurePosixPath` |
-| **L3 外部平台适配层** | `scm/__init__.py`, `scm/github.py`, `scm/intranet_template.py` | L0 + L1 | `gh` CLI 与其子进程严格隔离在 `scm/github.py`；禁止反向依赖 L2/L4 |
-| **L4 编排入口** | `cli.py`, `publish_ops.py` | L0–L3 | 统一经 L1 边界完成 Git/IO 编排，禁止裸 `git` `subprocess` 与跨模块私有符号导入 |
+| **L1 底层边界与基础设施** | `git_ops.py`, `io_ops.py`, `config.py`, `worktree.py`, `memory_store.py`, `scm/__init__.py` | L0 + L1 底座 | `git` 子进程调用唯一收口于 `git_ops.py`；原子文件/JSON 读写收口于 `io_ops.py`；`shutil.rmtree` 收口于 `worktree.py`；`config.py` re-export L0 Schema 保持兼容 |
+| **L2 纯核心引擎** | `slicer.py` → `state.py` → `scoring.py` / `review_comments.py` / `memory.py` → `renderer.py` | 仅 L0 + L2 有序子层 | 100% 离线确定性：禁依赖 L1/L3/L4，禁 `subprocess`/磁盘 IO/`datetime.now`，路径仅使用 `PurePosixPath` |
+| **L3 外部平台适配层** | `scm/github_queries.py`, `scm/github.py`, `scm/intranet_template.py` | L0 + L1 + L3 | `gh` CLI 与其子进程严格隔离在 `scm/github.py`；禁止反向依赖 L2/L4 |
+| **L4 编排入口** | `cli.py`, `publish_ops.py`, `resolve_ops.py` | L0–L3 | 统一经 L1 边界完成 Git/IO 编排，禁止裸 `git` `subprocess` 与跨模块私有符号导入 |
 
 > 演进：[2026-12-25] 将初版 15 模块扁平依赖重构为 L0–L4 五层单向 DAG，抽离 `config_schema.py`/`git_ops.py`/`io_ops.py`，彻底消除纯计算层对 IO 模块的间接污染与跨模块私有导入。
 

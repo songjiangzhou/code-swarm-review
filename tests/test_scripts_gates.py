@@ -109,6 +109,7 @@ class TestWikiIndexAndPrDocs(unittest.TestCase):
                 "README.md",
                 "skills/swarm-review/SKILL.md",
                 "skills/review-feedback-sync/SKILL.md",
+                "skills/pr-comment-resolver/SKILL.md",
             },
         )
         self.assertFalse(res.ok)
@@ -135,6 +136,7 @@ class TestWikiIndexAndPrDocs(unittest.TestCase):
             "README.md",
             "skills/swarm-review/SKILL.md",
             "skills/review-feedback-sync/SKILL.md",
+            "skills/pr-comment-resolver/SKILL.md",
         }
         spec_path = "docs/superpowers/specs/2026-12-25-rfc.md"
         draft_spec = "---\nstatus: draft-rfc\n---\n\n# Draft\n"
@@ -322,6 +324,7 @@ class TestVerifyStampAndHooks(unittest.TestCase):
             "README.md",
             "skills/swarm-review/SKILL.md",
             "skills/review-feedback-sync/SKILL.md",
+            "skills/pr-comment-resolver/SKILL.md",
         }
         health = check_pr_docs.evaluate_wiki_health(
             wiki_files={"guide.md": page_content, "index.md": idx},
