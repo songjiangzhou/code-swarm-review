@@ -555,8 +555,8 @@ class TestArchitectureGuards(unittest.TestCase):
             text = skill_doc.read_text(encoding="utf-8")
             if not text.startswith("---\n"):
                 violations.append(f"[ARCH-008] {skill_doc} 缺少 YAML frontmatter 起始标记 `---`。")
-            if f"name: {skill}" not in text:
-                violations.append(f"[ARCH-008] {skill_doc} frontmatter 缺少 `name: {skill}`。")
+            if f"name: csr::{skill}" not in text:
+                violations.append(f"[ARCH-008] {skill_doc} frontmatter 缺少 `name: csr::{skill}`。")
             if "description: Use when " not in text:
                 violations.append(
                     f"[ARCH-008] {skill_doc} frontmatter `description` 须以 `Use when ` 开头以触发 Skill 路由。"
