@@ -10,9 +10,9 @@ summary: 增量范围锁、分级异议权限、strictness 1–3 与 1–5 确�
 
 为避免“修复旧问题后又在未改动代码上冒出新 nit”的不收敛死循环，第 2 轮及以上复审遵循三项铁律：
 
-- **增量范围锁（Incremental Scope Lock）**：`preflight` 默认进入 `INCREMENTAL` 模式，仅对 `last_reviewed_commit..head_sha` 及其图邻域切片（除非显式传入 `--full`）。未改动文件/符号对新 `P1`/`P2` 上锁，候选项一律以 `out_of_incremental_scope` 拒绝，严禁在未改动代码上留 `[nit]` 或“可选后续优化”。仅经证实的 `P0` 漏报或回归可打破范围锁。
-- **无噪音线程更新**：第 2 轮起只更新顶层 PR Summary（将已修复项迁入 `Resolved: X/Y`），不在历史行内线程上追加机器人回复，保持时间线干净并最小化 `SCMAdapter` 接口面。
-- **严格子集与去重**：Pass 2 经 `validate-pass2` 校验后，输出严格为 Pass 1 候选子集，并与历史未关闭项（`duplicate`）及已授权异议指纹（`already_dismissed`）确定性去重。
+- **增量范围锁（Incremental Scope Lock）**：`preflight` 默认进入 `INCREMENTAL` 模式，仅对 `last_reviewed_commit..head_sha` 及其图邻域切片（除非显式传入 `--full`）。存量未改动且未被本轮破坏的文件/符号对新 `P1`/`P2` 上锁，候选项一律以 `out_of_incremental_scope` 拒绝，严禁在未改动代码上留 `[nit]` 或“可选后续优化”。仅经证实的 `P0`，以及**因本轮增量契约变更导致直接调用方/被调方新破损且已标明 `trigger_source_symbol` 的 `P1` `outside_diff`** 可打破范围锁。
+- **无噪音线程更新与可选自动收口**：第 2 轮起只更新顶层 PR Summary（将已修复项迁入 `已解决：X/Y`），不在历史行内线程上追加机器人回复；当仓库显式启用 `auto_resolve_addressed: true` 且平台支持时，`publish` 会对已验证 `addressed` 的本系统行内线程执行 best-effort 自动 resolve。
+- **严格子集、同类位置合并与去重**：Pass 2 经 `validate-pass2` 校验后，输出严格为 Pass 1 候选子集；`duplicate + merged_into` 兄弟点位自动合并至主发现的 `related_locations` 并持久化到 `<!-- csr:finding ... -->` 标签，与历史未关闭项（`duplicate`）及已授权异议指纹（`already_dismissed`）确定性去重。
 
 ## 2. 分级线上异议权限
 
@@ -52,7 +52,7 @@ summary: 增量范围锁、分级异议权限、strictness 1–3 与 1–5 确�
 
 1. 基线配置 `auto_approve.enabled == true` 且 `capabilities().supports_approve == true`；
 2. 确定性评分严格 `score == 5` 且不存在任何 `author_disputed_p0`；
-3. 实时 PR 状态 `state == "OPEN"`、`is_draft == false`，且 `head_sha` 与 `base_branch` 未在审查期间漂移；
+3. 实时 PR 状态 `state == "OPEN"`、`is_draft == false`、`head_sha` 与 `base_branch` 未在审查期间漂移，且认证用户 `viewer_login` 非 PR 作者本人（自审场景优雅跳过并记录 `skipped_self_pr`，避免触发 HTTP 422）；
 4. 图风险等级满足 `risk_rank(risk_level) <= risk_rank(config.auto_approve.max_risk)`（默认 `"CRITICAL"`，可按仓收紧为 `LOW`/`MEDIUM`/`HIGH`）；
 5. 变更路径（**同时检查重命名的旧路径与新路径**）无一命中 `config.auto_approve.exclude_paths`。
 
@@ -61,7 +61,7 @@ summary: 增量范围锁、分级异议权限、strictness 1–3 与 1–5 确�
 `core/renderer.py` 与 `core/fingerprints.py` 产出结构化、可无损往返解析的 Markdown 评论：
 
 - **顶层 PR Summary**：精简中文结构化排版——`## 置信度评分：X/5`、影响级别与一句话结论、折叠式 `注意事项`（过滤内部 `Oversized hunk` 拆分提示）、单行编号 `### 问题清单`（带 `[▶](url)` 行内跳转链接，无链接回退 `` `path:lines` (`F-xxx`) ``）、`### 变更摘要`、可选 `### 流程图`、紧凑 `<sub>` 页脚与隐藏 `<!-- csr:state ... -->` 状态标签。
-- **行内评论与独立 Diff 外评论**：行内标题仅保留 `**[P0|P1|P2]** **短标题**` + 精简中文正文 + 可选 `suggestion` 块 + `<sub>\`F-xxx\`</sub>` 角标与 `<!-- csr:finding ... -->` 指纹；`outside_diff` 发现归入带 `<!-- csr:outside-diff version=1 -->` 标记的 `### Diff 外问题` 评论。
+- **行内评论与独立 Diff 外评论**：行内标题仅保留 `**[P0|P1|P2]** **短标题**` + 精简中文正文 + 可选 `同类受影响位置` 行（由 `merged_into` 合并生成）+ 可选 `suggestion` 块 + `<sub>\`F-xxx\`</sub>` 角标与 `<!-- csr:finding ... -->` 指纹；`outside_diff` 发现归入带 `<!-- csr:outside-diff version=1 -->` 标记的 `### Diff 外问题` 评论。
 - **能力降级矩阵与发布容错**：
   - `supports_inline_comments=False`：行内发现按文件与行号折叠进 `### 行内问题`（含 `5/5` 场景，保留指纹与 `dismiss` 提示），`render_inline_comments` 返回空列表。
   - `supports_suggestions=False`（或行号经 hunk 裁剪发生变化）：将 `suggestion` 块降级为普通代码块，避免错位一键补丁。
