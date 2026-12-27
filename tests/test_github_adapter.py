@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 from core.config import SCMConfig
 from core.models import InlineComment, SCMCapabilities
@@ -258,6 +259,35 @@ class TestGitHubAdapter(unittest.TestCase):
                 ),
             ],
         )
+
+    def test_fetch_commit_success_failure_and_validation(self) -> None:
+        fail_fetch = False
+
+        def handler(args: list[str], stdin_text: str | None) -> str:
+            if args == [
+                "git",
+                "-C",
+                "/tmp/repo",
+                "fetch",
+                "--no-tags",
+                "origin",
+                OLD_HEAD_SHA,
+            ]:
+                if fail_fetch:
+                    raise SCMError("fatal: couldn't find remote ref")
+                return ""
+            raise AssertionError(f"Unexpected command: {args}")
+
+        adapter, _ = self._make_adapter(handler, options={"repo": "octo/repo"})
+        self.assertTrue(adapter.fetch_commit("/tmp/repo", OLD_HEAD_SHA))
+
+        fail_fetch = True
+        self.assertFalse(adapter.fetch_commit("/tmp/repo", OLD_HEAD_SHA))
+
+        with self.assertRaises(ValueError):
+            adapter.fetch_commit("", OLD_HEAD_SHA)
+        with self.assertRaises(ValueError):
+            adapter.fetch_commit("/tmp/repo", "--upload-pack=evil")
 
     def test_get_pr_diff_full_and_commit_range_compare_api(self) -> None:
         fail_compare = False
@@ -1016,6 +1046,27 @@ class TestGitHubAdapter(unittest.TestCase):
         with self.assertRaises(SCMError) as ctx:
             decode_adapter.get_pr_diff("42")
         self.assertIn("decode", str(ctx.exception).lower())
+
+    def test_default_runner_routes_git_commands_through_core_git_ops(self) -> None:
+        default_adapter = GitHubAdapter(repo_root="/tmp/repo", options={"repo": "octo/repo"})
+        ok_proc = subprocess.CompletedProcess(
+            args=["git", "-C", "/tmp/repo", "fetch", "--no-tags", "origin", OLD_HEAD_SHA],
+            returncode=0,
+            stdout="",
+            stderr="",
+        )
+        with (
+            mock.patch("core.scm.github.run_git", return_value=ok_proc) as mock_run_git,
+            mock.patch("core.scm.github.subprocess.run") as mock_subprocess_run,
+        ):
+            self.assertTrue(default_adapter.fetch_commit("/tmp/repo", OLD_HEAD_SHA))
+        mock_run_git.assert_called_once_with(
+            "/tmp/repo",
+            ["fetch", "--no-tags", "origin", OLD_HEAD_SHA],
+            errors="replace",
+            input_text=None,
+        )
+        mock_subprocess_run.assert_not_called()
 
     def test_trailing_newlines_rejected_by_all_validators(self) -> None:
         adapter, runner = self._make_adapter(

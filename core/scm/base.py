@@ -105,3 +105,8 @@ class SCMAdapter(ABC):
     def get_viewer_login(self) -> str | None:
         """Return the authenticated SCM user login, or ``None`` when unavailable."""
         return None
+
+    def fetch_commit(self, repo_root: str, sha: str) -> bool:
+        """Best-effort fetch of a specific commit SHA into ``repo_root``; return True if fetched."""
+        del repo_root, sha
+        return False

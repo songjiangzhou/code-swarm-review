@@ -805,6 +805,11 @@ class TestPluginLoader(unittest.TestCase):
             legacy.reply_review_thread("42", "t-1", "fixed")
         with self.assertRaises(SCMError):
             legacy.resolve_review_thread("42", "t-1")
+        self.assertFalse(legacy.fetch_commit("/tmp/repo", "a" * 40))
+
+    def test_default_fetch_commit_returns_false(self) -> None:
+        adapter = InMemorySCMAdapter()
+        self.assertFalse(adapter.fetch_commit("/tmp/repo", "a" * 40))
 
     def test_invalid_plugin_spec_and_non_adapter_rejected(self) -> None:
         from core.scm import _PROVIDER_REGISTRY

@@ -10,7 +10,7 @@ summary: 增量范围锁、分级异议权限、strictness 1–3 与 1–5 确�
 
 为避免“修复旧问题后又在未改动代码上冒出新 nit”的不收敛死循环，第 2 轮及以上复审遵循三项铁律：
 
-- **增量范围锁（Incremental Scope Lock）**：`preflight` 默认进入 `INCREMENTAL` 模式，仅对 `last_reviewed_commit..head_sha` 及其图邻域切片（除非显式传入 `--full`）。存量未改动且未被本轮破坏的文件/符号对新 `P1`/`P2` 上锁，候选项一律以 `out_of_incremental_scope` 拒绝，严禁在未改动代码上留 `[nit]` 或“可选后续优化”。仅经证实的 `P0`，以及**因本轮增量契约变更导致直接调用方/被调方新破损且已标明 `trigger_source_symbol` 的 `P1` `outside_diff`** 可打破范围锁。
+- **增量范围锁（Incremental Scope Lock）**：`preflight` 默认进入 `INCREMENTAL` 模式，仅对 `last_reviewed_commit..head_sha`（含同基线 `amend`/`fixup`/`rebase -i` 强推经 `compute_same_base_tree_diff` 计算的两点树直比，真正换基到新主干或历史不可达时才安全回退 `FULL`）及其图邻域切片（除非显式传入 `--full`）。存量未改动且未被本轮破坏的文件/符号对新 `P1`/`P2` 上锁，候选项一律以 `out_of_incremental_scope` 拒绝，严禁在未改动代码上留 `[nit]` 或“可选后续优化”。仅经证实的 `P0`，以及**因本轮增量契约变更导致直接调用方/被调方新破损且已标明 `trigger_source_symbol` 的 `P1` `outside_diff`** 可打破范围锁。
 - **无噪音线程更新与可选自动收口**：第 2 轮起只更新顶层 PR Summary（将已修复项迁入 `已解决：X/Y`），不在历史行内线程上追加机器人回复；当仓库显式启用 `auto_resolve_addressed: true` 且平台支持时，`publish` 会对已验证 `addressed` 的本系统行内线程执行 best-effort 自动 resolve。
 - **严格子集、同类位置合并与去重**：Pass 2 经 `validate-pass2` 校验后，输出严格为 Pass 1 候选子集；`duplicate + merged_into` 兄弟点位自动合并至主发现的 `related_locations` 并持久化到 `<!-- csr:finding ... -->` 标签，与历史未关闭项（`duplicate`）及已授权异议指纹（`already_dismissed`）确定性去重。
 

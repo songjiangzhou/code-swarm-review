@@ -19,7 +19,13 @@ from core.fingerprints import (
     parse_finding_tags,
     parse_state_tag,
 )
-from core.git_ops import commit_exists_locally, read_commit_file_history, resolve_default_branch_sha
+from core.git_ops import (
+    commit_exists_locally,
+    compute_same_base_tree_diff,
+    read_commit_file_history,
+    resolve_default_branch_sha,
+    validate_sha,
+)
 from core.io_ops import read_json_file, read_text_file, write_json_file
 from core.memory import (
     compute_adoption_evidence,
@@ -102,6 +108,23 @@ def _emit_json(payload: dict[str, Any]) -> None:
 
 
 _commit_exists_locally = commit_exists_locally
+
+
+def _try_same_base_tree_diff(
+    adapter: SCMAdapter, repo_root: str, pr_base_sha: str, old_head: str, new_head: str
+) -> tuple[str | None, str | None]:
+    try:
+        shas = tuple(
+            validate_sha(s, k)
+            for k, s in (("pr_base_sha", pr_base_sha), ("old_head_sha", old_head), ("new_head_sha", new_head))
+        )
+    except ValueError as exc:
+        return None, str(exc)
+    for sha in shas:
+        if not _commit_exists_locally(repo_root, sha):
+            with contextlib.suppress(SCMError, ValueError):
+                adapter.fetch_commit(repo_root, sha)
+    return compute_same_base_tree_diff(repo_root, shas[0], shas[1], shas[2])
 
 
 def _validate_date_str(date_str: str) -> str:
@@ -241,6 +264,9 @@ def _cmd_preflight(args: argparse.Namespace) -> int:
             checkout = prepare_checkout(repo_root, pr_info, adapter, keep_worktree=args.keep_worktree)
         else:
             checkout = prepare_checkout(repo_root, pr_info, adapter, keep_worktree=args.keep_worktree)
+            if not _commit_exists_locally(repo_root, pr_info.base_sha):
+                with contextlib.suppress(SCMError, ValueError):
+                    adapter.fetch_commit(repo_root, validate_sha(pr_info.base_sha.strip(), "base_sha"))
             base_config, base_rules_md, pos_rules_md, sup_rules_md, const_sources, base_noise_memory = _load_base_artifacts(
                 repo_root, pr_info.base_sha
             )
@@ -255,30 +281,34 @@ def _cmd_preflight(args: argparse.Namespace) -> int:
         warnings: list[str] = []
         full_diff_text = adapter.get_pr_diff(pr_key)
 
+        incremental_source = "full"
         if not args.full and prior_state.last_reviewed_commit:
-            last_commit = prior_state.last_reviewed_commit.strip()
-            current_head = pr_info.head_sha.strip()
+            last_commit, current_head = prior_state.last_reviewed_commit.strip(), pr_info.head_sha.strip()
             if last_commit and current_head and last_commit == current_head:
-                diff_text = ""
-                mode = "INCREMENTAL"
+                diff_text, mode, incremental_source = "", "INCREMENTAL", "same_head"
             else:
                 try:
-                    diff_text = adapter.get_pr_diff(
-                        pr_key,
-                        base_sha=last_commit,
-                        head_sha=current_head,
+                    diff_text = adapter.get_pr_diff(pr_key, base_sha=last_commit, head_sha=current_head)
+                    mode, incremental_source = "INCREMENTAL", "range"
+                except SCMError as exc:
+                    tree_diff, reason = _try_same_base_tree_diff(
+                        adapter, repo_root, pr_info.base_sha.strip(), last_commit, current_head
                     )
-                    mode = "INCREMENTAL"
-                except (SCMError, ValueError) as exc:
+                    if tree_diff is not None:
+                        diff_text, mode, incremental_source = tree_diff, "INCREMENTAL", "same_base_tree"
+                    else:
+                        warnings.append(
+                            f"Incremental diff {last_commit}..{current_head} unavailable "
+                            f"({exc}; same-base tree diff unavailable: {reason}); falling back to FULL diff."
+                        )
+                        diff_text, mode = full_diff_text, "FULL"
+                except ValueError as exc:
                     warnings.append(
-                        f"Incremental diff {last_commit}..{current_head} "
-                        f"unavailable ({exc}); falling back to FULL diff."
+                        f"Incremental diff {last_commit}..{current_head} unavailable ({exc}); falling back to FULL diff."
                     )
-                    diff_text = full_diff_text
-                    mode = "FULL"
+                    diff_text, mode = full_diff_text, "FULL"
         else:
-            diff_text = full_diff_text
-            mode = "FULL"
+            diff_text, mode = full_diff_text, "FULL"
 
         run_dir = Path(repo_root) / ".csr" / "runs" / f"pr-{pr_key}" / f"round-{round_num}"
         run_dir.mkdir(parents=True, exist_ok=True)
@@ -294,6 +324,7 @@ def _cmd_preflight(args: argparse.Namespace) -> int:
             "pr_key": pr_key,
             "round": round_num,
             "mode": mode,
+            "incremental_source": incremental_source,
             "pr_info": to_dict(pr_info),
             "checkout": to_dict(checkout),
             "config": to_dict(base_config),
