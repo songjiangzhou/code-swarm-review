@@ -136,6 +136,38 @@ class FileBackedSCMAdapter(InMemorySCMAdapter):
         super().approve_pr(pr_ref, commit_sha, body=body)
         self._save_state()
 
+    def _require_pr(self, pr_ref: str) -> PRInfo:
+        for pr in self._prs.values():
+            if pr.url and pr.url == pr_ref:
+                return pr
+        return super()._require_pr(pr_ref)
+
+    def add_comment_reaction(
+        self,
+        pr_ref: str,
+        comment_id: str,
+        reaction: str,
+        *,
+        is_review_comment: bool = True,
+    ) -> None:
+        super().add_comment_reaction(
+            pr_ref, comment_id, reaction, is_review_comment=is_review_comment
+        )
+        self._save_state()
+
+    def reply_review_thread(self, pr_ref: str, thread_id: str, body: str) -> str:
+        reply_id = super().reply_review_thread(pr_ref, thread_id, body)
+        self._save_state()
+        return reply_id
+
+    def resolve_review_thread(self, pr_ref: str, thread_id: str) -> None:
+        super().resolve_review_thread(pr_ref, thread_id)
+        self._save_state()
+
+    def set_capabilities(self, capabilities: SCMCapabilities) -> None:
+        self._capabilities = capabilities
+        self._save_state()
+
     def get_pr_diff(
         self, pr_ref: str, base_sha: str | None = None, head_sha: str | None = None
     ) -> str:
@@ -168,6 +200,34 @@ class SelfApproveFailingSCMAdapter(FileBackedSCMAdapter):
 
     def approve_pr(self, pr_ref: str, commit_sha: str, body: str = "") -> None:
         raise SCMError("HTTP 422: Can not approve your own pull request")
+
+
+class MidBatchFailingSCMAdapter(FileBackedSCMAdapter):
+    """Test adapter that fails on the 2nd reaction or 2nd thread resolution call."""
+
+    def add_comment_reaction(
+        self,
+        pr_ref: str,
+        comment_id: str,
+        reaction: str,
+        *,
+        is_review_comment: bool = True,
+    ) -> None:
+        if comment_id == "PRRC_2":
+            raise SCMError("simulated rate limit on 2nd reaction")
+        super().add_comment_reaction(
+            pr_ref, comment_id, reaction, is_review_comment=is_review_comment
+        )
+
+    def resolve_review_thread(self, pr_ref: str, thread_id: str) -> None:
+        if thread_id == "PRRT_2":
+            raise SCMError("simulated network error on 2nd resolve")
+        super().resolve_review_thread(pr_ref, thread_id)
+
+    def reply_review_thread(self, pr_ref: str, thread_id: str, body: str) -> str:
+        if thread_id == "PRRT_2":
+            raise SCMError("simulated network error on 2nd reply")
+        return super().reply_review_thread(pr_ref, thread_id, body)
 
 
 def _clean_git_env() -> dict[str, str]:
@@ -3685,6 +3745,7 @@ class TestCLIEndToEnd(unittest.TestCase):
             root / "skills" / "swarm-review" / "prompts" / "pass2-adversarial.md",
             root / "skills" / "review-feedback-sync" / "SKILL.md",
             root / "skills" / "review-feedback-sync" / "prompts" / "classify-feedback.md",
+            root / "skills" / "pr-comment-resolver" / "SKILL.md",
         ]
 
         # Every core.cli subcommand must be documented in README.md and skills.
@@ -3730,6 +3791,7 @@ class TestCLIEndToEnd(unittest.TestCase):
         for skill_doc in [
             root / "skills" / "swarm-review" / "SKILL.md",
             root / "skills" / "review-feedback-sync" / "SKILL.md",
+            root / "skills" / "pr-comment-resolver" / "SKILL.md",
         ]:
             text = skill_doc.read_text(encoding="utf-8")
             for block_match in bash_block_re.finditer(text):
@@ -4773,6 +4835,810 @@ class TestCLIEndToEnd(unittest.TestCase):
         )
         self.assertIn("Daily Review Feedback Digest", report_md)
         self.assertIn("chore(csr):", commit_msg)
+
+    def _seed_comment_resolver_repo(
+        self,
+        tmp_path: Path,
+        *,
+        capabilities: SCMCapabilities | None = None,
+        second_resolved: bool = False,
+    ) -> tuple[Path, Path, FileBackedSCMAdapter]:
+        repo = tmp_path / "repo"
+        state_file = tmp_path / "scm-state.json"
+        base_sha = _init_repo_with_config(repo, state_file)
+        head_sha = _git(repo, "rev-parse", "HEAD")
+
+        adapter = FileBackedSCMAdapter(str(repo), {"state_file": str(state_file)})
+        if capabilities is not None:
+            adapter.set_capabilities(capabilities)
+        pr = PRInfo(
+            id="42",
+            number=42,
+            title="Harden auth middleware",
+            body="Adds guard",
+            url="https://github.com/octo/repo/pull/42",
+            state="OPEN",
+            is_draft=False,
+            author_login="alice",
+            base_branch="main",
+            head_branch="feat/auth",
+            base_sha=base_sha,
+            head_sha=head_sha,
+        )
+        adapter.seed_pr(
+            pr,
+            full_diff="diff --git a/app.py b/app.py\n+return 1\n",
+            threads=[
+                ReviewThread(
+                    id="PRRT_1",
+                    path="src/auth.py",
+                    line=12,
+                    start_line=10,
+                    is_resolved=False,
+                    comments=[
+                        PRComment(
+                            id="PRRC_1",
+                            author_login="bob",
+                            body="Missing None check before accessing token.user_id",
+                        )
+                    ],
+                ),
+                ReviewThread(
+                    id="PRRT_2",
+                    path="src/util.py",
+                    line=25,
+                    start_line=25,
+                    is_resolved=second_resolved,
+                    comments=[
+                        PRComment(
+                            id="PRRC_2",
+                            author_login="carol",
+                            body="Consider renaming helper variable",
+                        )
+                    ],
+                ),
+            ],
+        )
+        return repo, state_file, adapter
+
+    def test_pr_comment_resolver_e2e_up_down_and_resolve(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo, state_file, _ = self._seed_comment_resolver_repo(tmp_path)
+
+            # 1. Fetch comments using full PR URL
+            proc_fetch = _run_cli(
+                "fetch-comments",
+                "--pr",
+                "https://github.com/octo/repo/pull/42",
+                "--repo-root",
+                str(repo),
+            )
+            self.assertEqual(proc_fetch.returncode, 0, proc_fetch.stderr)
+            fetch_out = json.loads(proc_fetch.stdout)
+            self.assertEqual(fetch_out["pr_key"], "42")
+            self.assertEqual(fetch_out["items_count"], 2)
+            comments_path = Path(fetch_out["out_path"])
+            self.assertTrue(comments_path.is_file())
+            manifest = json.loads(comments_path.read_text(encoding="utf-8"))
+            self.assertEqual([i["item_id"] for i in manifest["items"]], ["T-001", "T-002"])
+
+            # 2. Apply reactions: T-001 up, T-002 down
+            triage_path = comments_path.parent / "triage.json"
+            triage_path.write_text(
+                json.dumps(
+                    {
+                        "decisions": [
+                            {"item_id": "T-001", "vote": "up", "reason": "确实缺空值检查"},
+                            {"item_id": "T-002", "vote": "down", "reason": "命名符合模块约定"},
+                        ]
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            proc_rx = _run_cli(
+                "apply-reactions",
+                "--comments",
+                str(comments_path),
+                "--decisions",
+                str(triage_path),
+                "--repo-root",
+                str(repo),
+            )
+            self.assertEqual(proc_rx.returncode, 0, proc_rx.stderr)
+            rx_out = json.loads(proc_rx.stdout)
+            self.assertEqual(rx_out["applied_count"], 2)
+            self.assertEqual(rx_out["up_count"], 1)
+            self.assertEqual(rx_out["down_count"], 1)
+
+            # 3. Resolve only T-001 (the upvoted & fixed item)
+            resolutions_path = comments_path.parent / "resolutions.json"
+            resolutions_path.write_text(
+                json.dumps(
+                    {
+                        "resolved": [
+                            {"item_id": "T-001", "reply_body": "已补充空值检查并验证通过"}
+                        ]
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            proc_res = _run_cli(
+                "resolve-comments",
+                "--comments",
+                str(comments_path),
+                "--decisions",
+                str(triage_path),
+                "--resolutions",
+                str(resolutions_path),
+                "--repo-root",
+                str(repo),
+            )
+            self.assertEqual(proc_res.returncode, 0, proc_res.stderr)
+            res_out = json.loads(proc_res.stdout)
+            self.assertEqual(res_out["resolved_count"], 1)
+            self.assertEqual(res_out["skipped_count"], 0)
+
+            # Inspect persisted SCM state
+            reloaded = FileBackedSCMAdapter(str(repo), {"state_file": str(state_file)})
+            threads = {t.id: t for t in reloaded.list_review_threads("42")}
+            self.assertTrue(threads["PRRT_1"].is_resolved)
+            self.assertEqual([r.content for r in threads["PRRT_1"].comments[0].reactions], ["+1"])
+            self.assertTrue(
+                any("已补充空值检查" in c.body for c in threads["PRRT_1"].comments[1:])
+            )
+            self.assertFalse(threads["PRRT_2"].is_resolved)
+            self.assertEqual([r.content for r in threads["PRRT_2"].comments[0].reactions], ["-1"])
+
+    def test_resolve_comments_fails_closed_on_downvoted_item(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo, state_file, _ = self._seed_comment_resolver_repo(tmp_path)
+
+            proc_fetch = _run_cli("fetch-comments", "--pr", "42", "--repo-root", str(repo))
+            self.assertEqual(proc_fetch.returncode, 0, proc_fetch.stderr)
+            comments_path = Path(json.loads(proc_fetch.stdout)["out_path"])
+
+            triage_path = comments_path.parent / "triage.json"
+            triage_path.write_text(
+                json.dumps(
+                    {
+                        "decisions": [
+                            {"item_id": "T-001", "vote": "up"},
+                            {"item_id": "T-002", "vote": "down"},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            resolutions_path = comments_path.parent / "resolutions.json"
+            resolutions_path.write_text(
+                json.dumps({"resolved": ["T-001", "T-002"]}), encoding="utf-8"
+            )
+
+            proc_res = _run_cli(
+                "resolve-comments",
+                "--comments",
+                str(comments_path),
+                "--decisions",
+                str(triage_path),
+                "--resolutions",
+                str(resolutions_path),
+                "--repo-root",
+                str(repo),
+            )
+            self.assertNotEqual(proc_res.returncode, 0)
+            self.assertIn("not_upvoted", proc_res.stderr)
+
+            # Fail-closed guarantee: even T-001 must NOT have been mutated.
+            reloaded = FileBackedSCMAdapter(str(repo), {"state_file": str(state_file)})
+            threads = {t.id: t for t in reloaded.list_review_threads("42")}
+            self.assertFalse(threads["PRRT_1"].is_resolved)
+            self.assertFalse(threads["PRRT_2"].is_resolved)
+
+    def test_resolve_comments_skips_already_resolved_idempotently(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo, _, _ = self._seed_comment_resolver_repo(tmp_path, second_resolved=True)
+
+            proc_fetch = _run_cli(
+                "fetch-comments", "--pr", "42", "--include-resolved", "--repo-root", str(repo)
+            )
+            self.assertEqual(proc_fetch.returncode, 0, proc_fetch.stderr)
+            comments_path = Path(json.loads(proc_fetch.stdout)["out_path"])
+
+            triage_path = comments_path.parent / "triage.json"
+            triage_path.write_text(
+                json.dumps({"decisions": [{"item_id": "T-002", "vote": "up"}]}),
+                encoding="utf-8",
+            )
+            resolutions_path = comments_path.parent / "resolutions.json"
+            resolutions_path.write_text(
+                json.dumps({"resolved": ["T-002"]}), encoding="utf-8"
+            )
+
+            proc_res = _run_cli(
+                "resolve-comments",
+                "--comments",
+                str(comments_path),
+                "--decisions",
+                str(triage_path),
+                "--resolutions",
+                str(resolutions_path),
+                "--repo-root",
+                str(repo),
+            )
+            self.assertEqual(proc_res.returncode, 0, proc_res.stderr)
+            out = json.loads(proc_res.stdout)
+            self.assertEqual(out["resolved_count"], 0)
+            self.assertEqual(out["skipped_count"], 1)
+
+    def test_pr_comment_resolver_capability_degradation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            caps = SCMCapabilities(
+                supports_inline_comments=True,
+                supports_reactions=False,
+                supports_thread_resolution=False,
+            )
+            repo, state_file, _ = self._seed_comment_resolver_repo(tmp_path, capabilities=caps)
+
+            proc_fetch = _run_cli("fetch-comments", "--pr", "42", "--repo-root", str(repo))
+            self.assertEqual(proc_fetch.returncode, 0, proc_fetch.stderr)
+            comments_path = Path(json.loads(proc_fetch.stdout)["out_path"])
+
+            triage_path = comments_path.parent / "triage.json"
+            triage_path.write_text(
+                json.dumps(
+                    {
+                        "decisions": [
+                            {"item_id": "T-001", "vote": "up", "reason": "采纳修改"},
+                            {"item_id": "T-002", "vote": "down", "reason": "不采纳"},
+                        ]
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            proc_rx = _run_cli(
+                "apply-reactions",
+                "--comments",
+                str(comments_path),
+                "--decisions",
+                str(triage_path),
+                "--repo-root",
+                str(repo),
+            )
+            self.assertEqual(proc_rx.returncode, 0, proc_rx.stderr)
+            rx_out = json.loads(proc_rx.stdout)
+            self.assertEqual(rx_out["degraded_count"], 2)
+
+            resolutions_path = comments_path.parent / "resolutions.json"
+            resolutions_path.write_text(
+                json.dumps({"resolved": ["T-001"]}), encoding="utf-8"
+            )
+            proc_res = _run_cli(
+                "resolve-comments",
+                "--comments",
+                str(comments_path),
+                "--decisions",
+                str(triage_path),
+                "--resolutions",
+                str(resolutions_path),
+                "--repo-root",
+                str(repo),
+            )
+            self.assertEqual(proc_res.returncode, 0, proc_res.stderr)
+            res_out = json.loads(proc_res.stdout)
+            self.assertEqual(res_out["degraded_count"], 1)
+
+            reloaded = FileBackedSCMAdapter(str(repo), {"state_file": str(state_file)})
+            threads = {t.id: t for t in reloaded.list_review_threads("42")}
+            self.assertGreaterEqual(len(threads["PRRT_1"].comments), 3)
+            self.assertGreaterEqual(len(threads["PRRT_2"].comments), 2)
+
+    def test_pr_comment_resolver_no_inline_comments_folded_summary_and_shared_comment(self) -> None:
+        from core.fingerprints import encode_finding_tag, encode_state_tag
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = tmp_path / "repo"
+            state_file = tmp_path / "scm-state.json"
+            base_sha = _init_repo_with_config(repo, state_file)
+            head_sha = _git(repo, "rev-parse", "HEAD")
+
+            adapter = FileBackedSCMAdapter(str(repo), {"state_file": str(state_file)})
+            adapter.set_capabilities(
+                SCMCapabilities(
+                    supports_inline_comments=False,
+                    supports_reactions=True,
+                    supports_thread_resolution=False,
+                )
+            )
+            tag1 = encode_finding_tag(
+                "F-001", "aaaaaaaaaaaa", "P1", "null-safety", "in_diff", 1,
+                file_path="src/a.py", start_line=10, end_line=11,
+            )
+            tag2 = encode_finding_tag(
+                "F-002", "bbbbbbbbbbbb", "P2", "style", "in_diff", 1,
+                file_path="src/b.py", start_line=20, end_line=20,
+            )
+            summary_body = (
+                "### 行内问题\n"
+                f"{tag1}\n{tag2}\n"
+                f"{encode_state_tag(1, head_sha, 3, ['F-001', 'F-002'])}"
+            )
+            adapter.seed_pr(
+                PRInfo(
+                    id="42",
+                    number=42,
+                    title="Intranet PR",
+                    body="",
+                    url="https://git.internal/org/repo/pull/42",
+                    state="OPEN",
+                    is_draft=False,
+                    author_login="alice",
+                    base_branch="main",
+                    head_branch="feat/intranet",
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                ),
+                comments=[
+                    PRComment(
+                        id="c-summary",
+                        author_login="csr-bot",
+                        body=summary_body,
+                        created_at="2026-12-27T10:00:00Z",
+                    )
+                ],
+                threads=[],
+            )
+
+            proc_fetch = _run_cli("fetch-comments", "--pr", "42", "--repo-root", str(repo))
+            self.assertEqual(proc_fetch.returncode, 0, proc_fetch.stderr)
+            fetch_out = json.loads(proc_fetch.stdout)
+            self.assertEqual(fetch_out["items_count"], 2)
+            comments_path = Path(fetch_out["out_path"])
+
+            triage_path = comments_path.parent / "triage.json"
+            triage_path.write_text(
+                json.dumps(
+                    {
+                        "decisions": [
+                            {"item_id": "T-001", "vote": "up", "reason": "采纳 F-001"},
+                            {"item_id": "T-002", "vote": "down", "reason": "忽略 F-002"},
+                        ]
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            proc_rx = _run_cli(
+                "apply-reactions",
+                "--comments",
+                str(comments_path),
+                "--decisions",
+                str(triage_path),
+                "--repo-root",
+                str(repo),
+            )
+            self.assertEqual(proc_rx.returncode, 0, proc_rx.stderr)
+            rx_out = json.loads(proc_rx.stdout)
+            # Shared container comment must degrade to labeled PR comments instead of colliding reactions.
+            self.assertEqual(rx_out["degraded_count"], 2)
+            reloaded = FileBackedSCMAdapter(str(repo), {"state_file": str(state_file)})
+            pr_comments = reloaded.list_pr_comments("42")
+            self.assertEqual(pr_comments[0].reactions, [])
+            self.assertEqual(len(pr_comments), 3)
+
+    def test_resolve_comments_double_run_refreshes_live_state_idempotently(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo, state_file, _ = self._seed_comment_resolver_repo(tmp_path)
+
+            proc_fetch = _run_cli("fetch-comments", "--pr", "42", "--repo-root", str(repo))
+            self.assertEqual(proc_fetch.returncode, 0, proc_fetch.stderr)
+            comments_path = Path(json.loads(proc_fetch.stdout)["out_path"])
+
+            triage_path = comments_path.parent / "triage.json"
+            triage_path.write_text(
+                json.dumps({"decisions": [{"item_id": "T-001", "vote": "up"}]}),
+                encoding="utf-8",
+            )
+            resolutions_path = comments_path.parent / "resolutions.json"
+            resolutions_path.write_text(
+                json.dumps({"resolved": [{"item_id": "T-001", "reply_body": "已修复"}]}),
+                encoding="utf-8",
+            )
+
+            # First run resolves and posts 1 reply
+            proc1 = _run_cli(
+                "resolve-comments",
+                "--comments",
+                str(comments_path),
+                "--decisions",
+                str(triage_path),
+                "--resolutions",
+                str(resolutions_path),
+                "--repo-root",
+                str(repo),
+            )
+            self.assertEqual(proc1.returncode, 0, proc1.stderr)
+            self.assertEqual(json.loads(proc1.stdout)["resolved_count"], 1)
+
+            # Second run with SAME stale comments.json must refresh live thread state and skip!
+            proc2 = _run_cli(
+                "resolve-comments",
+                "--comments",
+                str(comments_path),
+                "--decisions",
+                str(triage_path),
+                "--resolutions",
+                str(resolutions_path),
+                "--repo-root",
+                str(repo),
+            )
+            self.assertEqual(proc2.returncode, 0, proc2.stderr)
+            out2 = json.loads(proc2.stdout)
+            self.assertEqual(out2["resolved_count"], 0)
+            self.assertEqual(out2["skipped_count"], 1)
+
+            reloaded = FileBackedSCMAdapter(str(repo), {"state_file": str(state_file)})
+            t1 = next(t for t in reloaded.list_review_threads("42") if t.id == "PRRT_1")
+            # Root comment + exactly 1 reply (no duplicate reply on 2nd run)
+            self.assertEqual(len(t1.comments), 2)
+
+    def test_fetch_comments_rejects_untrusted_working_tree_plugin_without_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo, _, _ = self._seed_comment_resolver_repo(tmp_path)
+
+            # Mutate working-tree .csr/config.json scm.options without committing to main.
+            cfg_path = repo / ".csr" / "config.json"
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["scm"]["options"]["tampered"] = True
+            cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+
+            proc_blocked = _run_cli("fetch-comments", "--pr", "42", "--repo-root", str(repo))
+            self.assertNotEqual(proc_blocked.returncode, 0)
+            self.assertIn("trust-working-tree-plugin", proc_blocked.stderr)
+
+            proc_allowed = _run_cli(
+                "fetch-comments",
+                "--pr",
+                "42",
+                "--repo-root",
+                str(repo),
+                "--trust-working-tree-plugin",
+            )
+            self.assertEqual(proc_allowed.returncode, 0, proc_allowed.stderr)
+
+    def test_apply_reactions_and_resolve_comments_save_partial_results_on_mid_batch_error(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = tmp_path / "repo"
+            state_file = tmp_path / "scm-state.json"
+            base_sha = _init_repo_with_config(
+                repo,
+                state_file,
+                extra_config={
+                    "scm": {
+                        "provider": "test-plugin",
+                        "plugin_module": "tests.test_cli_e2e:MidBatchFailingSCMAdapter",
+                        "options": {"state_file": str(state_file)},
+                    }
+                },
+            )
+            head_sha = _git(repo, "rev-parse", "HEAD")
+            adapter = MidBatchFailingSCMAdapter(str(repo), {"state_file": str(state_file)})
+            adapter.seed_pr(
+                PRInfo(
+                    id="42",
+                    number=42,
+                    title="Batch test",
+                    body="",
+                    url="https://github.com/octo/repo/pull/42",
+                    state="OPEN",
+                    is_draft=False,
+                    author_login="alice",
+                    base_branch="main",
+                    head_branch="feat/batch",
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                ),
+                threads=[
+                    ReviewThread(
+                        id="PRRT_1",
+                        path="src/a.py",
+                        line=1,
+                        comments=[PRComment(id="PRRC_1", author_login="bob", body="Issue 1")],
+                    ),
+                    ReviewThread(
+                        id="PRRT_2",
+                        path="src/b.py",
+                        line=2,
+                        comments=[PRComment(id="PRRC_2", author_login="bob", body="Issue 2")],
+                    ),
+                ],
+            )
+
+            proc_fetch = _run_cli("fetch-comments", "--pr", "42", "--repo-root", str(repo))
+            self.assertEqual(proc_fetch.returncode, 0, proc_fetch.stderr)
+            comments_path = Path(json.loads(proc_fetch.stdout)["out_path"])
+
+            triage_path = comments_path.parent / "triage.json"
+            triage_path.write_text(
+                json.dumps(
+                    {
+                        "decisions": [
+                            {"item_id": "T-001", "vote": "up"},
+                            {"item_id": "T-002", "vote": "up"},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rx_out_path = comments_path.parent / "reactions.json"
+            proc_rx = _run_cli(
+                "apply-reactions",
+                "--comments",
+                str(comments_path),
+                "--decisions",
+                str(triage_path),
+                "--repo-root",
+                str(repo),
+                "--out",
+                str(rx_out_path),
+            )
+            self.assertNotEqual(proc_rx.returncode, 0)
+            self.assertTrue(rx_out_path.is_file())
+            rx_partial = json.loads(rx_out_path.read_text(encoding="utf-8"))
+            self.assertTrue(rx_partial["partial"])
+            self.assertEqual(rx_partial["applied_count"], 1)
+            self.assertEqual(rx_partial["failed_item_id"], "T-002")
+
+            resolutions_path = comments_path.parent / "resolutions.json"
+            resolutions_path.write_text(
+                json.dumps({"resolved": ["T-001", "T-002"]}), encoding="utf-8"
+            )
+            res_out_path = comments_path.parent / "resolve-result.json"
+            proc_res = _run_cli(
+                "resolve-comments",
+                "--comments",
+                str(comments_path),
+                "--decisions",
+                str(triage_path),
+                "--resolutions",
+                str(resolutions_path),
+                "--repo-root",
+                str(repo),
+                "--out",
+                str(res_out_path),
+            )
+            self.assertNotEqual(proc_res.returncode, 0)
+            self.assertTrue(res_out_path.is_file())
+            res_partial = json.loads(res_out_path.read_text(encoding="utf-8"))
+            self.assertTrue(res_partial["partial"])
+            self.assertEqual(res_partial["resolved_count"], 1)
+            self.assertEqual(res_partial["failed_item_id"], "T-002")
+
+    def test_degraded_dismiss_newline_and_finding_id_prefix_and_partial_degraded_count(
+        self,
+    ) -> None:
+        from core.fingerprints import encode_finding_tag, encode_state_tag, parse_dismiss_commands
+        from core.state import sync_review_state
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = tmp_path / "repo"
+            state_file = tmp_path / "scm-state.json"
+            base_sha = _init_repo_with_config(repo, state_file)
+            head_sha = _git(repo, "rev-parse", "HEAD")
+
+            adapter = FileBackedSCMAdapter(str(repo), {"state_file": str(state_file)})
+            adapter.set_capabilities(
+                SCMCapabilities(
+                    supports_inline_comments=False,
+                    supports_reactions=False,
+                    supports_thread_resolution=False,
+                )
+            )
+            tag_p0 = encode_finding_tag(
+                "F-001", "aaaaaaaaaaaa", "P0", "security", "in_diff", 1,
+                file_path="src/a.py", start_line=1, end_line=2,
+            )
+            tag_p2 = encode_finding_tag(
+                "F-002", "bbbbbbbbbbbb", "P2", "style", "in_diff", 1,
+                file_path="src/b.py", start_line=5, end_line=6,
+            )
+            tag_up = encode_finding_tag(
+                "F-003", "cccccccccccc", "P1", "logic", "in_diff", 1,
+                file_path="src/c.py", start_line=9, end_line=10,
+            )
+            pr = PRInfo(
+                id="42",
+                number=42,
+                title="Degraded dismiss sync",
+                body="",
+                url="https://git.internal/org/repo/pull/42",
+                state="OPEN",
+                is_draft=False,
+                author_login="alice",
+                base_branch="main",
+                head_branch="feat/degraded",
+                base_sha=base_sha,
+                head_sha=head_sha,
+            )
+            adapter.seed_pr(
+                pr,
+                comments=[
+                    PRComment(
+                        id="c-summary",
+                        author_login="csr-bot",
+                        body=(
+                            f"{tag_p0}\n{tag_p2}\n{tag_up}\n"
+                            f"{encode_state_tag(1, head_sha, 1, ['F-001', 'F-002', 'F-003'])}"
+                        ),
+                        created_at="2026-12-27T10:00:00Z",
+                    )
+                ],
+                threads=[],
+            )
+
+            proc_fetch = _run_cli("fetch-comments", "--pr", "42", "--repo-root", str(repo))
+            self.assertEqual(proc_fetch.returncode, 0, proc_fetch.stderr)
+            comments_path = Path(json.loads(proc_fetch.stdout)["out_path"])
+
+            triage_path = comments_path.parent / "triage.json"
+            triage_path.write_text(
+                json.dumps(
+                    {
+                        "decisions": [
+                            {
+                                "item_id": "T-001",
+                                "vote": "down",
+                                "reason": "上游已校验",
+                                "reply_body": "dismiss F-001: 上游已校验",
+                            },
+                            {"item_id": "T-002", "vote": "down", "reason": "风格保持一致"},
+                            {"item_id": "T-003", "vote": "up", "reason": "确有边界问题"},
+                        ]
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            proc_rx = _run_cli(
+                "apply-reactions",
+                "--comments", str(comments_path),
+                "--decisions", str(triage_path),
+                "--repo-root", str(repo),
+            )
+            self.assertEqual(proc_rx.returncode, 0, proc_rx.stderr)
+
+            resolutions_path = comments_path.parent / "resolutions.json"
+            resolutions_path.write_text(
+                json.dumps({"resolved": [{"item_id": "T-003", "reply_body": "已修复"}]}),
+                encoding="utf-8",
+            )
+            proc_res = _run_cli(
+                "resolve-comments",
+                "--comments", str(comments_path),
+                "--decisions", str(triage_path),
+                "--resolutions", str(resolutions_path),
+                "--repo-root", str(repo),
+            )
+            self.assertEqual(proc_res.returncode, 0, proc_res.stderr)
+
+            reloaded = FileBackedSCMAdapter(str(repo), {"state_file": str(state_file)})
+            pr_comments = reloaded.list_pr_comments("42")
+            # Every posted comment is authored by PR author ("alice") to test tiered dismissal rules.
+            authored_comments = [
+                PRComment(
+                    id=c.id,
+                    author_login="csr-bot" if c.id == "c-summary" else "alice",
+                    body=c.body,
+                    created_at=c.created_at,
+                )
+                for c in pr_comments
+            ]
+            all_cmds = [cmd for c in authored_comments[1:] for cmd in parse_dismiss_commands(c.body)]
+            self.assertIn(("F-001", "上游已校验"), all_cmds)
+            self.assertIn(("F-002", "风格保持一致"), all_cmds)
+            # Top-level resolve comment must use [F-003], not local temporary [T-003].
+            resolve_comment = authored_comments[-1].body
+            self.assertTrue(resolve_comment.startswith("[F-003]\n"), resolve_comment)
+
+            synced = sync_review_state(pr, authored_comments, [])
+            by_id = {f.id: f for f in synced.findings}
+            self.assertEqual(by_id["F-001"].status, "author_disputed_p0")
+            self.assertEqual(by_id["F-002"].status, "dismissed")
+            self.assertEqual(by_id["F-003"].status, "open")
+
+            # Also verify degraded_count is NOT inflated when a degraded write fails mid-batch.
+            repo2 = tmp_path / "repo2"
+            state_file2 = tmp_path / "scm-state2.json"
+            base_sha2 = _init_repo_with_config(
+                repo2,
+                state_file2,
+                extra_config={
+                    "scm": {
+                        "provider": "test-plugin",
+                        "plugin_module": "tests.test_cli_e2e:MidBatchFailingSCMAdapter",
+                        "options": {"state_file": str(state_file2)},
+                    }
+                },
+            )
+            adapter2 = MidBatchFailingSCMAdapter(str(repo2), {"state_file": str(state_file2)})
+            adapter2.set_capabilities(
+                SCMCapabilities(
+                    supports_inline_comments=True,
+                    supports_reactions=False,
+                    supports_thread_resolution=False,
+                )
+            )
+            adapter2.seed_pr(
+                PRInfo(
+                    id="43",
+                    number=43,
+                    title="Degraded fail test",
+                    body="",
+                    url="https://github.com/octo/repo/pull/43",
+                    state="OPEN",
+                    is_draft=False,
+                    author_login="alice",
+                    base_branch="main",
+                    head_branch="feat/deg-fail",
+                    base_sha=base_sha2,
+                    head_sha=base_sha2,
+                ),
+                threads=[
+                    ReviewThread(
+                        id="PRRT_1", path="src/a.py", line=1,
+                        comments=[PRComment(id="PRRC_1", author_login="bob", body="Issue 1")],
+                    ),
+                    ReviewThread(
+                        id="PRRT_2", path="src/b.py", line=2,
+                        comments=[PRComment(id="PRRC_2", author_login="bob", body="Issue 2")],
+                    ),
+                ],
+            )
+            p_f2 = _run_cli("fetch-comments", "--pr", "43", "--repo-root", str(repo2))
+            self.assertEqual(p_f2.returncode, 0, p_f2.stderr)
+            c_path2 = Path(json.loads(p_f2.stdout)["out_path"])
+            t_path2 = c_path2.parent / "triage.json"
+            t_path2.write_text(
+                json.dumps({"decisions": [{"item_id": "T-001", "vote": "up"}, {"item_id": "T-002", "vote": "up"}]}),
+                encoding="utf-8",
+            )
+            rx_out2 = c_path2.parent / "reactions.json"
+            p_rx2 = _run_cli(
+                "apply-reactions",
+                "--comments", str(c_path2),
+                "--decisions", str(t_path2),
+                "--repo-root", str(repo2),
+                "--out", str(rx_out2),
+            )
+            self.assertNotEqual(p_rx2.returncode, 0)
+            self.assertEqual(json.loads(rx_out2.read_text(encoding="utf-8"))["degraded_count"], 1)
+
+            r_path2 = c_path2.parent / "resolutions.json"
+            r_path2.write_text(json.dumps({"resolved": ["T-001", "T-002"]}), encoding="utf-8")
+            res_out2 = c_path2.parent / "resolve-result.json"
+            p_res2 = _run_cli(
+                "resolve-comments",
+                "--comments", str(c_path2),
+                "--decisions", str(t_path2),
+                "--resolutions", str(r_path2),
+                "--repo-root", str(repo2),
+                "--out", str(res_out2),
+            )
+            self.assertNotEqual(p_res2.returncode, 0)
+            self.assertEqual(json.loads(res_out2.read_text(encoding="utf-8"))["degraded_count"], 1)
 
 
 if __name__ == "__main__":

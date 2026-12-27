@@ -34,14 +34,17 @@ _FINDING_ID_NUM_RE = re.compile(r"^F-(\d+)$", re.IGNORECASE)
 _THUMBS_DOWN_TOKENS: frozenset[str] = frozenset({"-1", "thumbs_down"})
 _HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 _NON_REJECTION_REPLY_RE = re.compile(
-    r"^\s*(?:(?:thanks|thank\s+you|thx|good\s+catch|great\s+catch|nice\s+catch|"
+    r"^\s*(?:(?:(?:thanks|thank\s+you|thx|good\s+catch|great\s+catch|nice\s+catch|"
     r"ack|acknowledged|ok|okay|sure|got\s+it|makes\s+sense|fair\s+point|sgtm|yep|yes)"
     r"[,!.:;\s]+)?"
     r"(?:i['’]?(?:ll|\s+will)\s+)?"
     r"(?:fix(?:ed|ing)?|will\s+fix|done|addressed|updated|pushed|resolved|"
     r"will\s+check|checking|will\s+look\s+into|looking\s+into|taking\s+a\s+look|"
     r"investigating|can\s+you\s+clarify|could\s+you\s+clarify|please\s+clarify|"
-    r"what\s+do\s+you\s+mean)\b",
+    r"what\s+do\s+you\s+mean)\b|"
+    r"(?:\[[^\]]+\]\s*)*\[👍\s*采纳\]|"
+    r"(?:(?:收到|好的|感谢|谢谢)[，,！!。.\s]*)?(?:已|将|会|马上|稍后)(?:按点赞意见|修复|修改|解决|处理|补充|更新|调整|采纳|完成|提交|推送|验证)|"
+    r"(?:同意|采纳)(?:修改|采纳|建议)?(?:[，,！!。.\s]*$|[，,！!。.\s]+(?:已|将|会|马上|稍后)))",
     re.IGNORECASE,
 )
 

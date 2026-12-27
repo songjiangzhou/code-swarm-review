@@ -2569,6 +2569,53 @@ class TestMultiRoundConvergenceE2E(unittest.TestCase):
         self.assertEqual(r3_by_id["F-010"].status, "dismissed")
         self.assertEqual(r3_by_id["F-010"].fp, "fp_sum_dis")
 
+    def test_chinese_acceptance_and_fix_replies_do_not_dispute_p0(self) -> None:
+        pr = _make_pr(author_login="alice")
+        tag_p0 = encode_finding_tag(
+            "F-001", "deadbeef0001", "P0", "security", "in_diff", 1
+        )
+        summary = PRComment(
+            id="c-sum",
+            author_login="csr-bot",
+            body=encode_state_tag(1, pr.head_sha, 1, ["F-001"]),
+            created_at="2026-12-27T01:00:00Z",
+        )
+        for reply_body in (
+            "[👍 采纳]\n确实存在权限绕过风险",
+            "[F-001] [👍 采纳]\n马上修复",
+            "已按点赞意见完成修复并验证通过。",
+            "已补充空值校验并补齐单元测试验证通过。",
+            "好的，马上修改",
+        ):
+            thread = ReviewThread(
+                id="t-p0",
+                path="src/auth.py",
+                line=10,
+                comments=[
+                    PRComment(id="rc-1", author_login="csr-bot", body=f"P0 bug\n{tag_p0}"),
+                    PRComment(id="rc-2", author_login="alice", body=reply_body),
+                ],
+            )
+            state = sync_review_state(pr, [summary], [thread])
+            self.assertEqual(
+                state.findings[0].status,
+                "open",
+                f"Expected Chinese acceptance reply {reply_body!r} to keep P0 open",
+            )
+
+        # Genuine Chinese objection from author must still mark P0 as author_disputed_p0.
+        dispute_thread = ReviewThread(
+            id="t-p0-dispute",
+            path="src/auth.py",
+            line=10,
+            comments=[
+                PRComment(id="rc-1", author_login="csr-bot", body=f"P0 bug\n{tag_p0}"),
+                PRComment(id="rc-2", author_login="alice", body="不同意，上游网关已鉴权"),
+            ],
+        )
+        dispute_state = sync_review_state(pr, [summary], [dispute_thread])
+        self.assertEqual(dispute_state.findings[0].status, "author_disputed_p0")
+
 
 if __name__ == "__main__":
     unittest.main()
