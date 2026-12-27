@@ -659,6 +659,37 @@ class TestModelsAndConfig(unittest.TestCase):
             atomic_write_text(new_file, "updated\n")
             self.assertEqual(stat.S_IMODE(new_file.stat().st_mode), 0o640)
 
+    def test_slicer_config_defaults_parsing_and_validation(self):
+        default_cfg = CSRConfig()
+        self.assertEqual(default_cfg.slicer.max_files, 15)
+        self.assertEqual(default_cfg.slicer.max_lines, 499)
+        self.assertEqual(default_cfg.slicer.tail_slack_lines, 50)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / ".csr" / "config.json"
+            cfg_path.parent.mkdir(parents=True, exist_ok=True)
+            cfg_path.write_text(
+                json.dumps({"slicer": {"max_files": 20, "max_lines": 400, "tail_slack_lines": 0}}),
+                encoding="utf-8",
+            )
+            loaded = load_config(tmp)
+            self.assertEqual(loaded.slicer.max_files, 20)
+            self.assertEqual(loaded.slicer.max_lines, 400)
+            self.assertEqual(loaded.slicer.tail_slack_lines, 0)
+
+            for bad_slicer in (
+                "invalid",
+                {"max_files": 0},
+                {"max_files": True},
+                {"max_lines": 0},
+                {"max_lines": 1.5},
+                {"tail_slack_lines": -1},
+                {"tail_slack_lines": False},
+            ):
+                cfg_path.write_text(json.dumps({"slicer": bad_slicer}), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    load_config(tmp)
+
 
 if __name__ == "__main__":
     unittest.main()
