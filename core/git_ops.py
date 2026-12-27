@@ -95,3 +95,51 @@ def resolve_default_branch_sha(repo_root: str) -> str | None:
         if proc.returncode == 0 and proc.stdout.strip():
             return proc.stdout.strip()
     return None
+
+
+def read_commit_file_history(
+    repo_root: str,
+    ref: str | None = None,
+    *,
+    max_commits: int = 200,
+    max_files_per_commit: int = 50,
+) -> list[list[str]]:
+    """Collect deduplicated changed-file lists per non-merge commit reachable from ``ref``."""
+    if isinstance(max_commits, bool) or max_commits < 1:
+        raise ValueError(f"Invalid max_commits: {max_commits!r}")
+    if isinstance(max_files_per_commit, bool) or max_files_per_commit < 2:
+        raise ValueError(f"Invalid max_files_per_commit: {max_files_per_commit!r}")
+    target_ref = validate_base_sha(ref) if ref is not None else "HEAD"
+
+    proc = run_git(
+        repo_root,
+        [
+            "-c",
+            "core.quotepath=false",
+            "log",
+            "--no-merges",
+            "--name-only",
+            "--pretty=format:%x1e",
+            "-n",
+            str(max_commits),
+            f"{target_ref}^{{commit}}",
+            "--",
+        ],
+        errors="replace",
+    )
+    if proc.returncode != 0:
+        return []
+
+    history: list[list[str]] = []
+    for raw_record in proc.stdout.split("\x1e"):
+        seen: set[str] = set()
+        files: list[str] = []
+        for raw_line in raw_record.splitlines():
+            path = raw_line.strip()
+            if not path or path in seen:
+                continue
+            seen.add(path)
+            files.append(path)
+        if 2 <= len(files) <= max_files_per_commit:
+            history.append(files)
+    return history

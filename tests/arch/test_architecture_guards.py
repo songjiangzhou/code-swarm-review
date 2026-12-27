@@ -34,6 +34,7 @@ MODULE_LAYERS: dict[str, str] = {
     "core.memory_store": "L1",
     "core.scm": "L1",
     # L2: Pure deterministic engines (offline, zero IO/subprocess/wall-clock)
+    "core.slicing_graph": "L2",
     "core.slicer": "L2",
     "core.state": "L2",
     "core.review_comments": "L2",
@@ -60,12 +61,13 @@ ALLOWED_DOWNSTREAM: dict[str, frozenset[str]] = {
 
 # Intra-L2 unidirectional order (higher rank may depend on lower rank, never reverse).
 L2_ORDER: dict[str, int] = {
-    "core.slicer": 0,
-    "core.state": 1,
-    "core.review_comments": 2,
-    "core.scoring": 2,
-    "core.memory": 2,
-    "core.renderer": 3,
+    "core.slicing_graph": 0,
+    "core.slicer": 1,
+    "core.state": 2,
+    "core.review_comments": 3,
+    "core.scoring": 3,
+    "core.memory": 3,
+    "core.renderer": 4,
 }
 
 PURE_FORBIDDEN_IMPORTS: frozenset[str] = frozenset(

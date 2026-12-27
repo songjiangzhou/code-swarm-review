@@ -800,6 +800,347 @@ class TestBuildSlices(unittest.TestCase):
         self.assertIn("payments/billing.py", coupled_slice.files)
         self.assertEqual(manifest.ignored_files, ["vendor/link.go"])
 
+    def test_two_hop_shared_external_neighbor_groups_files_without_polluting_graph_context(self):
+        diff = "".join(
+            [
+                _make_edit_diff("a/x.py", added=10),
+                _make_edit_diff("a/d1.py", added=10),
+                _make_edit_diff("z/y.py", added=10),
+                _make_edit_diff("z/d2.py", added=10),
+            ]
+        )
+        edges = [
+            {
+                "source_file": "a/x.py",
+                "target_file": "shared/contract.py",
+                "weight": 2.0,
+                "relation": "CALLS",
+            },
+            {
+                "source_file": "z/y.py",
+                "target_file": "shared/contract.py",
+                "weight": 2.0,
+                "relation": "CALLS",
+            },
+        ]
+        manifest = build_slices(
+            diff_text=diff,
+            graph_edges=edges,
+            file_outlines=None,
+            ignore_patterns=[],
+            max_files=2,
+        )
+        coupled_slice = next(s for s in manifest.slices if "a/x.py" in s.files)
+        self.assertEqual(coupled_slice.files, ["a/x.py", "z/y.py"])
+        ctx_edges = coupled_slice.graph_context["edges"]
+        self.assertEqual(len(ctx_edges), 2)
+        for edge in ctx_edges:
+            endpoints = {edge["source_file"], edge["target_file"]}
+            self.assertNotEqual(endpoints, {"a/x.py", "z/y.py"})
+            self.assertIn("shared/contract.py", endpoints)
+        self.assertEqual(
+            coupled_slice.graph_context["external_neighbors"],
+            ["shared/contract.py"],
+        )
+
+    def test_two_hop_hub_damping_prevents_glueing_unrelated_files(self):
+        parts = [
+            _make_edit_diff("pkg_a/f1.py", added=220),
+            _make_edit_diff("pkg_a/f2.py", added=220),
+            _make_edit_diff("pkg_b/m.py", added=220),
+            _make_edit_diff("pkg_b/sibling.py", added=220),
+            _make_edit_diff("pkg_c/m.py", added=220),
+            _make_edit_diff("pkg_c/sibling.py", added=220),
+        ]
+        hub_callers = ["pkg_a/f1.py", "pkg_b/m.py", "pkg_c/m.py"]
+        for i in range(7):
+            path = f"pkg_d{i}/m.py"
+            parts.append(_make_edit_diff(path, added=100))
+            hub_callers.append(path)
+        self.assertEqual(len(hub_callers), 10)
+        self.assertEqual(len({p.split("/")[0] for p in hub_callers}), 10)
+
+        diff = "".join(parts)
+        edges = [
+            {
+                "source_file": "pkg_a/f1.py",
+                "target_file": "pkg_a/f2.py",
+                "weight": 5.0,
+                "relation": "CALLS",
+            },
+            *[
+                {
+                    "source_file": caller,
+                    "target_file": "common/logger.py",
+                    "weight": 1.0,
+                    "relation": "CALLS",
+                }
+                for caller in hub_callers
+            ],
+        ]
+        manifest = build_slices(
+            diff_text=diff,
+            graph_edges=edges,
+            file_outlines=None,
+            ignore_patterns=[],
+            max_files=10,
+            max_lines=499,
+        )
+        slice_a = next(s for s in manifest.slices if "pkg_a/f1.py" in s.files)
+        slice_b = next(s for s in manifest.slices if "pkg_b/m.py" in s.files)
+        slice_c = next(s for s in manifest.slices if "pkg_c/m.py" in s.files)
+
+        self.assertEqual(slice_a.files, ["pkg_a/f1.py", "pkg_a/f2.py"])
+        self.assertEqual(slice_b.files, ["pkg_b/m.py", "pkg_b/sibling.py"])
+        self.assertEqual(slice_c.files, ["pkg_c/m.py", "pkg_c/sibling.py"])
+        self.assertNotEqual(slice_b.slice_id, slice_c.slice_id)
+        for s in manifest.slices:
+            for edge in s.graph_context["edges"]:
+                endpoints = {edge["source_file"], edge["target_file"]}
+                self.assertFalse(
+                    len(endpoints & set(hub_callers)) == 2,
+                    f"unexpected synthetic edge between hub callers: {edge}",
+                )
+
+    def test_large_connected_component_splits_along_weak_bridge_community(self):
+        clique_a = [f"alpha/a{i}.py" for i in range(6)]
+        clique_b = [f"beta/b{i}.py" for i in range(6)]
+        diff = "".join(_make_edit_diff(p, added=10) for p in clique_a + clique_b)
+        edges: list[dict[str, object]] = []
+        for clique in (clique_a, clique_b):
+            for i in range(len(clique)):
+                for j in range(i + 1, len(clique)):
+                    edges.append(
+                        {
+                            "source_file": clique[i],
+                            "target_file": clique[j],
+                            "weight": 5.0,
+                            "relation": "CALLS",
+                        }
+                    )
+        edges.append(
+            {
+                "source_file": clique_a[-1],
+                "target_file": clique_b[0],
+                "weight": 0.5,
+                "relation": "CALLS",
+            }
+        )
+        manifest = build_slices(
+            diff_text=diff,
+            graph_edges=edges,
+            file_outlines=None,
+            ignore_patterns=[],
+            max_files=10,
+        )
+        self.assertEqual(len(manifest.slices), 2)
+        slice_file_sets = [set(s.files) for s in manifest.slices]
+        self.assertIn(set(clique_a), slice_file_sets)
+        self.assertIn(set(clique_b), slice_file_sets)
+
+    def test_line_oversized_component_splits_along_weak_bridge_community(self):
+        clique_a = [f"alpha/a{i}.py" for i in range(3)]
+        clique_b = [f"beta/b{i}.py" for i in range(3)]
+        diff = "".join(_make_edit_diff(p, added=100) for p in clique_a + clique_b)
+        edges: list[dict[str, object]] = []
+        for clique in (clique_a, clique_b):
+            for i in range(len(clique)):
+                for j in range(i + 1, len(clique)):
+                    edges.append(
+                        {
+                            "source_file": clique[i],
+                            "target_file": clique[j],
+                            "weight": 5.0,
+                            "relation": "CALLS",
+                        }
+                    )
+        edges.append(
+            {
+                "source_file": clique_a[-1],
+                "target_file": clique_b[0],
+                "weight": 0.5,
+                "relation": "CALLS",
+            }
+        )
+        manifest = build_slices(
+            diff_text=diff,
+            graph_edges=edges,
+            file_outlines=None,
+            ignore_patterns=[],
+            max_files=10,
+            max_lines=499,
+        )
+        self.assertEqual(len(manifest.slices), 2)
+        slice_file_sets = [set(s.files) for s in manifest.slices]
+        self.assertIn(set(clique_a), slice_file_sets)
+        self.assertIn(set(clique_b), slice_file_sets)
+
+    def test_co_change_edges_param_fuses_implicit_coupling_and_exposes_relation(self):
+        diff = "".join(
+            [
+                _make_edit_diff("db/m1.sql", added=220),
+                _make_edit_diff("db/other.sql", added=220),
+                _make_edit_diff("app/model.py", added=220),
+                _make_edit_diff("app/other.py", added=220),
+            ]
+        )
+        co_change = [
+            {
+                "source_file": "db/m1.sql",
+                "target_file": "app/model.py",
+                "weight": 0.9,
+                "relation": "CO_CHANGE",
+            }
+        ]
+        manifest = build_slices(
+            diff_text=diff,
+            graph_edges=[],
+            file_outlines=None,
+            ignore_patterns=[],
+            co_change_edges=co_change,
+        )
+        coupled_slice = next(s for s in manifest.slices if "db/m1.sql" in s.files)
+        self.assertEqual(coupled_slice.files, ["app/model.py", "db/m1.sql"])
+        self.assertEqual(
+            coupled_slice.graph_context["edges"],
+            [
+                {
+                    "source_file": "db/m1.sql",
+                    "target_file": "app/model.py",
+                    "weight": 0.9,
+                    "relation": "CO_CHANGE",
+                }
+            ],
+        )
+
+    def test_ignored_and_binary_paths_excluded_from_two_hop_clustering_and_graph_context(self):
+        diff = "".join(
+            [
+                _make_edit_diff("pkg_a/alpha.py", added=5),
+                _make_edit_diff("pkg_a/other.py", added=5),
+                _make_edit_diff("pkg_b/beta.py", added=5),
+                _make_edit_diff("pkg_b/other.py", added=5),
+                _make_edit_diff("package-lock.json", added=5),
+                (
+                    "diff --git a/assets/logo.bin b/assets/logo.bin\n"
+                    "Binary files a/assets/logo.bin and b/assets/logo.bin differ\n"
+                ),
+            ]
+        )
+        co_change = [
+            {
+                "source_file": "pkg_a/alpha.py",
+                "target_file": "package-lock.json",
+                "weight": 0.9,
+                "relation": "CO_CHANGE",
+            },
+            {
+                "source_file": "pkg_b/beta.py",
+                "target_file": "package-lock.json",
+                "weight": 0.9,
+                "relation": "CO_CHANGE",
+            },
+            {
+                "source_file": "pkg_a/alpha.py",
+                "target_file": "vendor/shared.go",
+                "weight": 0.8,
+                "relation": "CO_CHANGE",
+            },
+            {
+                "source_file": "pkg_b/beta.py",
+                "target_file": "vendor/shared.go",
+                "weight": 0.8,
+                "relation": "CO_CHANGE",
+            },
+            {
+                "source_file": "pkg_a/alpha.py",
+                "target_file": "assets/logo.bin",
+                "weight": 0.7,
+                "relation": "CO_CHANGE",
+            },
+            {
+                "source_file": "pkg_b/beta.py",
+                "target_file": "assets/logo.bin",
+                "weight": 0.7,
+                "relation": "CO_CHANGE",
+            },
+        ]
+        manifest = build_slices(
+            diff_text=diff,
+            graph_edges=[],
+            file_outlines=None,
+            ignore_patterns=["package-lock.json", "vendor/**"],
+            max_files=2,
+            co_change_edges=co_change,
+        )
+        slice_file_sets = [set(s.files) for s in manifest.slices]
+        self.assertEqual(
+            slice_file_sets,
+            [{"pkg_a/alpha.py", "pkg_a/other.py"}, {"pkg_b/beta.py", "pkg_b/other.py"}],
+        )
+        for slc in manifest.slices:
+            self.assertEqual(slc.graph_context["edges"], [])
+            self.assertEqual(slc.graph_context["external_neighbors"], [])
+
+    def test_renamed_file_inherits_historical_co_change_edges_in_clustering_and_graph_context(
+        self,
+    ):
+        rename_diff = "\n".join(
+            [
+                "diff --git a/pkg_a/old_mod.py b/pkg_a/new_mod.py",
+                "similarity index 90%",
+                "rename from pkg_a/old_mod.py",
+                "rename to pkg_a/new_mod.py",
+                "--- a/pkg_a/old_mod.py",
+                "+++ b/pkg_a/new_mod.py",
+                "@@ -1,2 +1,2 @@",
+                " keep",
+                "-old_val = 1",
+                "+new_val = 2",
+                "",
+            ]
+        )
+        diff = "".join(
+            [
+                rename_diff,
+                _make_edit_diff("pkg_a/sibling.py", added=5),
+                _make_edit_diff("pkg_b/partner.py", added=5),
+                _make_edit_diff("pkg_b/sibling.py", added=5),
+            ]
+        )
+        co_change = [
+            {
+                "source_file": "pkg_a/old_mod.py",
+                "target_file": "pkg_b/partner.py",
+                "weight": 0.9,
+                "relation": "CO_CHANGE",
+            }
+        ]
+        co_change_snapshot = [dict(edge) for edge in co_change]
+        manifest = build_slices(
+            diff_text=diff,
+            graph_edges=[],
+            file_outlines=None,
+            ignore_patterns=[],
+            max_files=2,
+            co_change_edges=co_change,
+        )
+        self.assertEqual(co_change, co_change_snapshot)
+        coupled_slice = next(s for s in manifest.slices if "pkg_a/new_mod.py" in s.files)
+        self.assertEqual(coupled_slice.files, ["pkg_a/new_mod.py", "pkg_b/partner.py"])
+        self.assertEqual(
+            coupled_slice.graph_context["edges"],
+            [
+                {
+                    "source_file": "pkg_a/new_mod.py",
+                    "target_file": "pkg_b/partner.py",
+                    "weight": 0.9,
+                    "relation": "CO_CHANGE",
+                }
+            ],
+        )
+        self.assertNotIn("pkg_a/old_mod.py", coupled_slice.graph_context["external_neighbors"])
+
 
 class TestSlicerRealGitE2E(unittest.TestCase):
     def _git(self, cwd: str, *args: str) -> str:
