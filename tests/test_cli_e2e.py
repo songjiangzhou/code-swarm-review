@@ -62,6 +62,7 @@ class FileBackedSCMAdapter(InMemorySCMAdapter):
         self._next_comment_seq = int(data.get("next_comment_seq", 1))
         self._next_thread_seq = int(data.get("next_thread_seq", 1))
         self.fetched_heads = [tuple(item) for item in data.get("fetched_heads", [])]
+        self.fetched_commits = [str(item) for item in data.get("fetched_commits", [])]
         self.approvals = [tuple(item) for item in data.get("approvals", [])]
 
     def _save_state(self) -> None:
@@ -83,6 +84,7 @@ class FileBackedSCMAdapter(InMemorySCMAdapter):
             "next_comment_seq": self._next_comment_seq,
             "next_thread_seq": self._next_thread_seq,
             "fetched_heads": [list(item) for item in self.fetched_heads],
+            "fetched_commits": list(getattr(self, "fetched_commits", [])),
             "approvals": [list(item) for item in self.approvals],
         }
         self._state_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
@@ -109,6 +111,25 @@ class FileBackedSCMAdapter(InMemorySCMAdapter):
         sha = super().fetch_pr_head(pr_ref, repo_root)
         self._save_state()
         return sha
+
+    def fetch_commit(self, repo_root: str, sha: str) -> bool:
+        if not hasattr(self, "fetched_commits"):
+            self.fetched_commits = []
+        self.fetched_commits.append(sha)
+        remote_repo = self.options.get("remote_repo")
+        if not remote_repo:
+            self._save_state()
+            return False
+        proc = subprocess.run(
+            ["git", "-C", repo_root, "fetch", "--no-tags", str(remote_repo), sha],
+            env=_clean_git_env(),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        self._save_state()
+        return proc.returncode == 0
 
     def post_pr_comment(
         self, pr_ref: str, body: str, existing_comment_id: str | None = None
@@ -2939,7 +2960,7 @@ class TestCLIEndToEnd(unittest.TestCase):
             wt_list = _git(repo, "worktree", "list", "--porcelain")
             self.assertNotIn("pr-910-", wt_list)
 
-    def test_e2e_round2_incremental_then_force_push_round3_auto_fallback_to_full(self) -> None:
+    def test_e2e_round2_incremental_then_same_base_force_push_stays_incremental(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             repo = tmp_path / "repo"
@@ -3043,6 +3064,7 @@ class TestCLIEndToEnd(unittest.TestCase):
             self.assertEqual(_run_cli("preflight", "--pr", "911", "--repo-root", str(repo), "--out", str(pf2_p)).returncode, 0)
             pf2 = json.loads(pf2_p.read_text(encoding="utf-8"))
             self.assertEqual(pf2["mode"], "INCREMENTAL")
+            self.assertEqual(pf2["incremental_source"], "range")
             self.assertEqual(pf2["round"], 2)
 
             p1_r2 = r2 / "pass1"
@@ -3084,10 +3106,15 @@ class TestCLIEndToEnd(unittest.TestCase):
             proc = _run_cli("preflight", "--pr", "911", "--repo-root", str(repo), "--out", str(pf3_p))
             self.assertEqual(proc.returncode, 0, proc.stderr)
             pf3 = json.loads(pf3_p.read_text(encoding="utf-8"))
-            self.assertEqual(pf3["mode"], "FULL")
+            self.assertEqual(pf3["mode"], "INCREMENTAL")
+            self.assertEqual(pf3["incremental_source"], "same_base_tree")
             self.assertEqual(pf3["round"], 3)
-            self.assertEqual(pf3["diff_path"], pf3["full_diff_path"])
-            self.assertTrue(any("falling back to FULL diff" in w for w in pf3["warnings"]))
+            self.assertTrue(pf3["diff_path"].endswith("incremental.diff"))
+            self.assertNotEqual(pf3["diff_path"], pf3["full_diff_path"])
+            self.assertEqual(pf3["warnings"], [])
+            inc_r3_text = Path(pf3["diff_path"]).read_text(encoding="utf-8")
+            self.assertIn("+    return user.get('name', '').upper()", inc_r3_text)
+            self.assertIn("-    return user['name'].upper()", inc_r3_text)
 
             p1_r3 = r3 / "pass1"
             p1_r3.mkdir()
@@ -3099,7 +3126,7 @@ class TestCLIEndToEnd(unittest.TestCase):
                 0,
             )
             s3_p = r3 / "sum.txt"
-            s3_p.write_text("Round 3 fixed after rebase.", encoding="utf-8")
+            s3_p.write_text("Round 3 fixed after same-base rebase.", encoding="utf-8")
             pub3_p = r3 / "pub.json"
             self.assertEqual(
                 _run_cli("publish", "--preflight", str(pf3_p), "--final", str(f3_p), "--summary-text", str(s3_p), "--out", str(pub3_p)).returncode,
@@ -3110,9 +3137,255 @@ class TestCLIEndToEnd(unittest.TestCase):
             self.assertEqual(pub3["live_head_sha"], c3_sha)
             adapter = FileBackedSCMAdapter(str(repo), {"state_file": str(state_file)})
             summary_body = {c.id: c.body for c in adapter.list_pr_comments("911")}[pub3["summary_comment_id"]]
-            self.assertIn("<summary>注意事项（1）</summary>", summary_body)
-            self.assertIn("falling back to FULL diff", summary_body)
+            self.assertNotIn("falling back to FULL diff", summary_body)
             self.assertEqual(_run_cli("cleanup", "--preflight", str(pf3_p)).returncode, 0)
+
+    def test_e2e_same_base_empty_tree_rewrite_and_rebased_or_missing_fallback_to_full(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = tmp_path / "repo"
+            state_file = tmp_path / "scm-state.json"
+            base_sha = _init_repo_with_config(repo, state_file)
+
+            _git(repo, "checkout", "-b", "feat/same-base-cases")
+            (repo / "src" / "app.py").write_text(
+                "def process(user):\n    return user.get('name', '').upper()\n", encoding="utf-8"
+            )
+            _git(repo, "add", "src/app.py")
+            _git(repo, "commit", "-m", "c1: initial impl")
+            c1_sha = _git(repo, "rev-parse", "HEAD")
+
+            # (a) Pure commit message rewrite (identical tree, different SHA, no range diff)
+            _git(repo, "commit", "--amend", "-m", "c1: reworded impl")
+            c1_reword_sha = _git(repo, "rev-parse", "HEAD")
+            full_reword = _git(repo, "diff", f"{base_sha}..{c1_reword_sha}")
+
+            # Advance main and rebase PR onto newer main (different merge-base)
+            _git(repo, "checkout", "main")
+            (repo / "README.md").write_text("# Demo\n\nMain moved\n", encoding="utf-8")
+            _git(repo, "add", "README.md")
+            _git(repo, "commit", "-m", "docs: main v2")
+            main_v2 = _git(repo, "rev-parse", "HEAD")
+
+            _git(repo, "checkout", "-B", "feat/same-base-cases", main_v2)
+            (repo / "src" / "app.py").write_text(
+                "def process(user):\n    return user.get('name', '').strip().upper()\n",
+                encoding="utf-8",
+            )
+            _git(repo, "add", "src/app.py")
+            _git(repo, "commit", "-m", "c2: rebased onto main v2")
+            c2_rebased_sha = _git(repo, "rev-parse", "HEAD")
+            full_rebased = _git(repo, "diff", f"{main_v2}..{c2_rebased_sha}")
+            _git(repo, "checkout", "main")
+
+            def _state_comment(commit_sha: str, round_num: int = 1) -> PRComment:
+                return PRComment(
+                    id=f"c-state-{round_num}",
+                    author_login="csr-bot",
+                    body=(
+                        "Summary\n"
+                        f"<!-- csr:state version=1 round={round_num} commit={commit_sha} "
+                        "score=3/5 open=none -->"
+                    ),
+                    created_at=f"2026-12-27T0{round_num}:00:00Z",
+                )
+
+            # Case (a): empty tree change stays INCREMENTAL via same_base_tree
+            adapter = FileBackedSCMAdapter(str(repo), {"state_file": str(state_file)})
+            pr_reword = PRInfo(
+                id="912",
+                number=912,
+                title="Same-base empty tree rewrite",
+                body="",
+                url="https://example.test/pr/912",
+                state="OPEN",
+                is_draft=False,
+                author_login="alice",
+                base_branch="main",
+                head_branch="feat/same-base-cases",
+                base_sha=base_sha,
+                head_sha=c1_reword_sha,
+            )
+            adapter.seed_pr(pr_reword, full_diff=full_reword, comments=[_state_comment(c1_sha, 1)])
+
+            pf_a_path = tmp_path / "pf_a.json"
+            proc_a = _run_cli("preflight", "--pr", "912", "--repo-root", str(repo), "--out", str(pf_a_path))
+            self.assertEqual(proc_a.returncode, 0, proc_a.stderr)
+            pf_a = json.loads(pf_a_path.read_text(encoding="utf-8"))
+            self.assertEqual(pf_a["mode"], "INCREMENTAL")
+            self.assertEqual(pf_a["incremental_source"], "same_base_tree")
+            self.assertEqual(pf_a["warnings"], [])
+            self.assertEqual(Path(pf_a["diff_path"]).read_text(encoding="utf-8"), "")
+            self.assertEqual(_run_cli("cleanup", "--preflight", str(pf_a_path)).returncode, 0)
+
+            # Case (b): true rebase onto main_v2 falls back to FULL with warning & summary notice
+            pr_rebased = PRInfo(**{**to_dict(pr_reword), "id": "913", "number": 913, "base_sha": main_v2, "head_sha": c2_rebased_sha})
+            adapter.seed_pr(pr_rebased, full_diff=full_rebased, comments=[_state_comment(c1_sha, 1)])
+
+            r_b = tmp_path / "r_b"
+            r_b.mkdir()
+            pf_b_path = r_b / "pf_b.json"
+            proc_b = _run_cli("preflight", "--pr", "913", "--repo-root", str(repo), "--out", str(pf_b_path))
+            self.assertEqual(proc_b.returncode, 0, proc_b.stderr)
+            pf_b = json.loads(pf_b_path.read_text(encoding="utf-8"))
+            self.assertEqual(pf_b["mode"], "FULL")
+            self.assertEqual(pf_b["incremental_source"], "full")
+            self.assertEqual(pf_b["diff_path"], pf_b["full_diff_path"])
+            self.assertTrue(any("falling back to FULL diff" in w and "merge-base changed" in w for w in pf_b["warnings"]))
+
+            p1_b = r_b / "pass1"
+            p1_b.mkdir()
+            v_b = r_b / "verdicts.json"
+            v_b.write_text(json.dumps({"verdicts": [], "prior_updates": {}}), encoding="utf-8")
+            f_b = r_b / "final.json"
+            self.assertEqual(
+                _run_cli("validate-pass2", "--preflight", str(pf_b_path), "--pass1-dir", str(p1_b), "--verdicts", str(v_b), "--risk-level", "LOW", "--out", str(f_b)).returncode,
+                0,
+            )
+            s_b = r_b / "sum.txt"
+            s_b.write_text("Rebased onto main v2.", encoding="utf-8")
+            pub_b = r_b / "pub.json"
+            self.assertEqual(
+                _run_cli("publish", "--preflight", str(pf_b_path), "--final", str(f_b), "--summary-text", str(s_b), "--out", str(pub_b)).returncode,
+                0,
+            )
+            pub_b_data = json.loads(pub_b.read_text(encoding="utf-8"))
+            adapter = FileBackedSCMAdapter(str(repo), {"state_file": str(state_file)})
+            summary_b = {c.id: c.body for c in adapter.list_pr_comments("913")}[pub_b_data["summary_comment_id"]]
+            self.assertIn("<summary>注意事项（1）</summary>", summary_b)
+            self.assertIn("falling back to FULL diff", summary_b)
+            self.assertEqual(_run_cli("cleanup", "--preflight", str(pf_b_path)).returncode, 0)
+
+            # Case (c): unreachable last_reviewed_commit & malformed SHA fall back cleanly to FULL
+            for pr_num, bad_last in ((914, "e" * 40), (915, "--evil-flag")):
+                pr_bad = PRInfo(**{**to_dict(pr_reword), "id": str(pr_num), "number": pr_num})
+                adapter.seed_pr(pr_bad, full_diff=full_reword, comments=[_state_comment(bad_last, 1)])
+            for pr_num in (914, 915):
+                pf_c_path = tmp_path / f"pf_{pr_num}.json"
+                proc_c = _run_cli("preflight", "--pr", str(pr_num), "--repo-root", str(repo), "--out", str(pf_c_path))
+                self.assertEqual(proc_c.returncode, 0, proc_c.stderr)
+                pf_c = json.loads(pf_c_path.read_text(encoding="utf-8"))
+                self.assertEqual(pf_c["mode"], "FULL")
+                self.assertEqual(pf_c["incremental_source"], "full")
+                self.assertTrue(any("falling back to FULL diff" in w for w in pf_c["warnings"]))
+                self.assertEqual(_run_cli("cleanup", "--preflight", str(pf_c_path)).returncode, 0)
+            reloaded_c = FileBackedSCMAdapter(str(repo), {"state_file": str(state_file)})
+            self.assertIn("e" * 40, reloaded_c.fetched_commits)
+            self.assertNotIn("--evil-flag", reloaded_c.fetched_commits)
+
+    def test_e2e_same_base_tree_diff_fetches_missing_base_and_last_commit_via_adapter(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            remote_repo = tmp_path / "remote.git"
+            author_repo = tmp_path / "author"
+            reviewer_repo = tmp_path / "reviewer"
+            state_file = tmp_path / "scm-state.json"
+
+            _git(tmp_path, "init", "--bare", str(remote_repo))
+            _git(remote_repo, "config", "uploadpack.allowAnySHA1InWant", "true")
+
+            base_sha = _init_repo_with_config(
+                author_repo,
+                state_file,
+                extra_config={
+                    "scm": {
+                        "provider": "test-plugin",
+                        "plugin_module": "tests.test_cli_e2e:FileBackedSCMAdapter",
+                        "options": {
+                            "state_file": str(state_file),
+                            "remote_repo": str(remote_repo),
+                        },
+                    }
+                },
+            )
+            _git(author_repo, "remote", "add", "origin", str(remote_repo))
+            _git(author_repo, "push", "origin", "main")
+
+            # Clone reviewer_repo BEFORE main_v2 and c1_sha exist
+            _git(tmp_path, "clone", str(remote_repo), str(reviewer_repo))
+            _git(reviewer_repo, "config", "user.email", "rev@example.com")
+            _git(reviewer_repo, "config", "user.name", "Reviewer")
+
+            # Author creates c1 (old reviewed commit), pushes to remote, then rewrites c2 off same base_sha
+            _git(author_repo, "checkout", "-b", "feat/remote-fetch")
+            (author_repo / "src" / "app.py").write_text(
+                "def process(user):\n    return user['name'].upper()\n", encoding="utf-8"
+            )
+            _git(author_repo, "add", "src/app.py")
+            _git(author_repo, "commit", "-m", "c1: buggy")
+            c1_sha = _git(author_repo, "rev-parse", "HEAD")
+            _git(author_repo, "push", "origin", f"{c1_sha}:refs/csr-archive/c1")
+
+            _git(author_repo, "checkout", "-B", "feat/remote-fetch", base_sha)
+            (author_repo / "src" / "app.py").write_text(
+                "def process(user):\n    return user.get('name', '').upper()\n", encoding="utf-8"
+            )
+            _git(author_repo, "add", "src/app.py")
+            _git(author_repo, "commit", "-m", "c2: squashed fix")
+            c2_sha = _git(author_repo, "rev-parse", "HEAD")
+            full_diff = _git(author_repo, "diff", f"{base_sha}..{c2_sha}")
+            _git(author_repo, "push", "origin", "feat/remote-fetch")
+
+            # Meanwhile main advances to main_v2 on remote (not yet in reviewer_repo)
+            _git(author_repo, "checkout", "main")
+            (author_repo / "README.md").write_text("# Demo\n\nRemote main v2\n", encoding="utf-8")
+            _git(author_repo, "add", "README.md")
+            _git(author_repo, "commit", "-m", "docs: remote main v2")
+            main_v2 = _git(author_repo, "rev-parse", "HEAD")
+            _git(author_repo, "push", "origin", "main")
+
+            # Reviewer only fetches c2_sha (so reviewer_repo lacks BOTH main_v2 and c1_sha!)
+            _git(reviewer_repo, "fetch", "--no-tags", "origin", c2_sha)
+            _git(reviewer_repo, "checkout", "--detach", c2_sha)
+
+            adapter = FileBackedSCMAdapter(
+                str(reviewer_repo),
+                {"state_file": str(state_file), "remote_repo": str(remote_repo)},
+            )
+            pr = PRInfo(
+                id="916",
+                number=916,
+                title="Remote fetch same-base PR",
+                body="",
+                url="https://example.test/pr/916",
+                state="OPEN",
+                is_draft=False,
+                author_login="alice",
+                base_branch="main",
+                head_branch="feat/remote-fetch",
+                base_sha=main_v2,
+                head_sha=c2_sha,
+            )
+            prior_comment = PRComment(
+                id="c-state-1",
+                author_login="csr-bot",
+                body=(
+                    "Round 1\n"
+                    f"<!-- csr:state version=1 round=1 commit={c1_sha} "
+                    "score=3/5 open=none -->"
+                ),
+                created_at="2026-12-27T01:00:00Z",
+            )
+            adapter.seed_pr(pr, full_diff=full_diff, comments=[prior_comment])
+
+            pf_path = tmp_path / "pf_remote.json"
+            proc = _run_cli("preflight", "--pr", "916", "--repo-root", str(reviewer_repo), "--out", str(pf_path))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            pf = json.loads(pf_path.read_text(encoding="utf-8"))
+            self.assertEqual(pf["mode"], "INCREMENTAL")
+            self.assertEqual(pf["incremental_source"], "same_base_tree")
+            self.assertEqual(pf["warnings"], [])
+            inc_text = Path(pf["diff_path"]).read_text(encoding="utf-8")
+            self.assertIn("-    return user['name'].upper()", inc_text)
+            self.assertIn("+    return user.get('name', '').upper()", inc_text)
+
+            reloaded = FileBackedSCMAdapter(
+                str(reviewer_repo),
+                {"state_file": str(state_file), "remote_repo": str(remote_repo)},
+            )
+            self.assertIn(main_v2, reloaded.fetched_commits)
+            self.assertIn(c1_sha, reloaded.fetched_commits)
+            self.assertEqual(_run_cli("cleanup", "--preflight", str(pf_path)).returncode, 0)
 
     def test_e2e_zero_slice_pr_lockfiles_and_binary_only_approves_5_of_5(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
