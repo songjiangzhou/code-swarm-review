@@ -159,3 +159,42 @@ class IntranetSCMAdapter(SCMAdapter):
         ``merged_at`` falls inclusively between ``since_iso`` and ``until_iso``.
         """
         raise NotImplementedError("Implement list_merged_prs() for your intranet Git platform")
+
+    def add_comment_reaction(
+        self,
+        pr_ref: str,
+        comment_id: str,
+        reaction: str,
+        *,
+        is_review_comment: bool = True,
+    ) -> None:
+        """Add a ``+1`` or ``-1`` reaction to a review or PR comment.
+
+        If ``supports_reactions=False``, raise ``SCMError`` when called directly
+        (CLI callers automatically degrade to thread/PR replies).
+        """
+        raise NotImplementedError("Implement add_comment_reaction() for your intranet Git platform")
+
+    def reply_review_thread(
+        self,
+        pr_ref: str,
+        thread_id: str,
+        body: str,
+    ) -> str:
+        """Reply to an inline review thread and return the created reply comment ID.
+
+        If ``supports_inline_comments=False``, CLI callers fall back to ``post_pr_comment``.
+        """
+        raise NotImplementedError("Implement reply_review_thread() for your intranet Git platform")
+
+    def resolve_review_thread(
+        self,
+        pr_ref: str,
+        thread_id: str,
+    ) -> None:
+        """Mark an inline review thread as resolved.
+
+        If ``supports_thread_resolution=False``, raise ``SCMError`` when called directly
+        (CLI callers automatically degrade to a resolution reply).
+        """
+        raise NotImplementedError("Implement resolve_review_thread() for your intranet Git platform")

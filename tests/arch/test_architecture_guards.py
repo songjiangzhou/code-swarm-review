@@ -36,14 +36,17 @@ MODULE_LAYERS: dict[str, str] = {
     # L2: Pure deterministic engines (offline, zero IO/subprocess/wall-clock)
     "core.slicer": "L2",
     "core.state": "L2",
+    "core.review_comments": "L2",
     "core.scoring": "L2",
     "core.memory": "L2",
     "core.renderer": "L2",
     # L3: External SCM platform adapters
+    "core.scm.github_queries": "L3",
     "core.scm.github": "L3",
     "core.scm.intranet_template": "L3",
     # L4: CLI orchestration entrypoint & publish helpers
     "core.publish_ops": "L4",
+    "core.resolve_ops": "L4",
     "core.cli": "L4",
 }
 
@@ -59,6 +62,7 @@ ALLOWED_DOWNSTREAM: dict[str, frozenset[str]] = {
 L2_ORDER: dict[str, int] = {
     "core.slicer": 0,
     "core.state": 1,
+    "core.review_comments": 2,
     "core.scoring": 2,
     "core.memory": 2,
     "core.renderer": 3,
@@ -532,7 +536,7 @@ class TestArchitectureGuards(unittest.TestCase):
 
     def test_arch_008_skills_contract(self) -> None:
         violations: list[str] = []
-        for skill in ("swarm-review", "review-feedback-sync"):
+        for skill in ("swarm-review", "review-feedback-sync", "pr-comment-resolver"):
             skill_doc = REPO_ROOT / "skills" / skill / "SKILL.md"
             if not skill_doc.is_file():
                 violations.append(

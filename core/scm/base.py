@@ -73,3 +73,31 @@ class SCMAdapter(ABC):
         until_iso: str,
     ) -> list[PRInfo]:
         """List PRs merged into ``target_branch`` within ``[since_iso, until_iso]`` UTC."""
+
+    def add_comment_reaction(
+        self,
+        pr_ref: str,
+        comment_id: str,
+        reaction: str,
+        *,
+        is_review_comment: bool = True,
+    ) -> None:
+        """Add a thumbs-up (``+1``) or thumbs-down (``-1``) reaction to a PR/review comment."""
+        raise SCMError("add_comment_reaction is not supported by this adapter")
+
+    def reply_review_thread(
+        self,
+        pr_ref: str,
+        thread_id: str,
+        body: str,
+    ) -> str:
+        """Post a reply inside an existing review thread and return the created comment ID."""
+        raise SCMError("reply_review_thread is not supported by this adapter")
+
+    def resolve_review_thread(
+        self,
+        pr_ref: str,
+        thread_id: str,
+    ) -> None:
+        """Mark an existing review thread as resolved when ``supports_thread_resolution`` is True."""
+        raise SCMError("resolve_review_thread is not supported by this adapter")

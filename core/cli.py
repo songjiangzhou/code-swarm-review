@@ -51,12 +51,14 @@ from core.publish_ops import (
     clamp_inline_comments_to_diff,
     extract_right_side_hunk_ranges,
     hydrate_inline_comment_urls,
+    validate_bootstrap_plugin,
 )
 from core.renderer import (
     render_inline_comments,
     render_outside_diff_markdown,
     render_summary_markdown,
 )
+from core.resolve_ops import register_resolve_subcommands
 from core.scm import SCMAdapter, SCMError, load_adapter
 from core.scoring import compute_score, evaluate_auto_approve, risk_rank
 from core.slicer import build_slices, parse_unified_diff
@@ -191,53 +193,12 @@ def _validate_bootstrap_plugin(
     provider_override: str | None,
     trust_working_tree_plugin: bool,
 ) -> None:
-    """Reject untrusted working-tree scm config before base_sha is verified."""
-    if trust_working_tree_plugin:
-        return
-    default_sha = _resolve_default_branch_sha(repo_root)
-    if default_sha is not None:
-        default_config = load_config(repo_root, base_sha=default_sha)
-        if provider_override:
-            if default_config.scm.options == init_config.scm.options:
-                return
-            raise ValueError(
-                "Refusing to load untrusted scm.options from working-tree "
-                ".csr/config.json (differs from default branch scm config) before base_sha "
-                "is verified; pass --trust-working-tree-plugin to explicitly allow it."
-            )
-        if default_config.scm == init_config.scm:
-            return
-        changed_fields: list[str] = []
-        if default_config.scm.plugin_module != init_config.scm.plugin_module:
-            changed_fields.append("scm.plugin_module")
-        if default_config.scm.provider != init_config.scm.provider:
-            changed_fields.append("scm.provider")
-        if default_config.scm.options != init_config.scm.options:
-            changed_fields.append("scm.options")
-        changed_summary = ", ".join(changed_fields) or "scm config"
-        raise ValueError(
-            f"Refusing to load untrusted {changed_summary} from working-tree "
-            ".csr/config.json (differs from default branch scm config) before base_sha "
-            "is verified; pass --trust-working-tree-plugin to explicitly allow it or "
-            "--provider to use a registered provider."
-        )
-    untrusted_fields: list[str] = []
-    if not provider_override and init_config.scm.plugin_module:
-        untrusted_fields.append("scm.plugin_module")
-    if init_config.scm.options:
-        untrusted_fields.append("scm.options")
-    if not untrusted_fields:
-        return
-    untrusted_summary = ", ".join(untrusted_fields)
-    hint = (
-        "pass --trust-working-tree-plugin to explicitly allow it or "
-        "--provider to use a registered provider."
-        if untrusted_fields == ["scm.plugin_module"]
-        else "pass --trust-working-tree-plugin to explicitly allow it."
-    )
-    raise ValueError(
-        f"Refusing to load untrusted {untrusted_summary} from working-tree "
-        f".csr/config.json before base_sha is verified; {hint}"
+    validate_bootstrap_plugin(
+        repo_root,
+        init_config,
+        provider_override=provider_override,
+        trust_working_tree_plugin=trust_working_tree_plugin,
+        resolve_default_sha=_resolve_default_branch_sha,
     )
 
 
@@ -1142,6 +1103,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_mem.add_argument("--date", required=True, help="Date YYYY-MM-DD.")
     p_mem.add_argument("--repo-root", default=".", help="Repository root directory.")
     p_mem.set_defaults(func=_cmd_memory_update)
+
+    register_resolve_subcommands(subparsers)
 
     return parser
 

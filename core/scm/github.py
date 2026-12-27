@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import json
-import re
 import subprocess
 from collections.abc import Callable
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from typing import Any
 
 from core.models import (
@@ -18,257 +17,56 @@ from core.models import (
     SCMCapabilities,
 )
 from core.scm.base import SCMAdapter, SCMError
+from core.scm.github_queries import (
+    ADD_REACTION_MUTATION,
+    ADD_THREAD_REPLY_MUTATION,
+    COMMENT_ID_RE,
+    COMMENT_REACTIONS_QUERY,
+    MERGED_PR_PAGE_LIMIT,
+    PR_NUMBER_RE,
+    PR_URL_RE,
+    PR_VIEW_FIELDS,
+    RESOLVE_REVIEW_THREAD_MUTATION,
+    REVIEW_THREADS_QUERY,
+    SHA_RE,
+    THREAD_COMMENTS_QUERY,
+    as_dict,
+    normalize_reaction_content,
+    normalize_write_reaction,
+    parse_iso,
+    parse_json,
+    parse_paginated_json_array,
+    reaction_to_graphql_enum,
+    validate_branch,
+    validate_comment_id,
+    validate_node_id,
+    validate_repo_slug,
+    validate_sha,
+)
 
 CommandRunner = Callable[[list[str], str | None], str]
 
-_PR_VIEW_FIELDS = (
-    "number,id,title,body,url,state,isDraft,author,"
-    "baseRefName,headRefName,baseRefOid,headRefOid,mergeCommit,mergedAt"
-)
-
-_PR_NUMBER_RE = re.compile(r"\A[1-9][0-9]*\Z")
-_PR_URL_RE = re.compile(
-    r"\Ahttps://[A-Za-z0-9.-]+(?::[0-9]+)?/"
-    r"([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/([1-9][0-9]*)"
-    r"(?:/(?:files|commits|checks))?/?(?:[?#][^\s\x00-\x1f\x7f]*)?\Z"
-)
-_SHA_RE = re.compile(r"\A[0-9a-fA-F]{7,64}\Z")
-_REPO_PART_RE = re.compile(r"\A[A-Za-z0-9_.-]+\Z")
-_COMMENT_ID_RE = re.compile(r"\A[1-9][0-9]*\Z")
-_BRANCH_FORBIDDEN_CHARS = frozenset('~^:?*[\\"')
-_MERGED_PR_PAGE_LIMIT = 200
+_PR_VIEW_FIELDS = PR_VIEW_FIELDS
+_PR_NUMBER_RE = PR_NUMBER_RE
+_PR_URL_RE = PR_URL_RE
+_SHA_RE = SHA_RE
+_MERGED_PR_PAGE_LIMIT = MERGED_PR_PAGE_LIMIT
+_REVIEW_THREADS_QUERY = REVIEW_THREADS_QUERY
+_THREAD_COMMENTS_QUERY = THREAD_COMMENTS_QUERY
+_COMMENT_REACTIONS_QUERY = COMMENT_REACTIONS_QUERY
+_as_dict = as_dict
+_validate_repo_slug = validate_repo_slug
+_validate_sha = validate_sha
+_validate_comment_id = validate_comment_id
+_validate_branch = validate_branch
+_parse_iso = parse_iso
+_normalize_reaction_content = normalize_reaction_content
+_parse_json = parse_json
+_parse_paginated_json_array = parse_paginated_json_array
 
 
 class _NonAncestorError(SCMError):
     """Internal marker for confirmed non-ancestor compare results (skip local fallback)."""
-
-
-def _as_dict(value: Any) -> dict[str, Any]:
-    return value if isinstance(value, dict) else {}
-
-_REACTION_CONTENT_MAP: dict[str, str] = {
-    "THUMBS_UP": "+1",
-    "THUMBS_DOWN": "-1",
-    "LAUGH": "laugh",
-    "HOORAY": "hooray",
-    "CONFUSED": "confused",
-    "HEART": "heart",
-    "ROCKET": "rocket",
-    "EYES": "eyes",
-}
-
-_REVIEW_THREADS_QUERY = """\
-query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
-  repository(owner: $owner, name: $repo) {
-    pullRequest(number: $number) {
-      reviewThreads(first: 50, after: $cursor) {
-        pageInfo {
-          hasNextPage
-          endCursor
-        }
-        nodes {
-          id
-          isResolved
-          isOutdated
-          path
-          line
-          startLine
-          originalLine
-          originalStartLine
-          comments(first: 50) {
-            pageInfo {
-              hasNextPage
-              endCursor
-            }
-            nodes {
-              id
-              url
-              author {
-                login
-              }
-              body
-              createdAt
-              reactions(first: 50) {
-                pageInfo {
-                  hasNextPage
-                  endCursor
-                }
-                nodes {
-                  content
-                  user {
-                    login
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
-    }
-  }
-}"""
-
-_THREAD_COMMENTS_QUERY = """\
-query($id: ID!, $cursor: String!) {
-  node(id: $id) {
-    ... on PullRequestReviewThread {
-      comments(first: 100, after: $cursor) {
-        pageInfo {
-          hasNextPage
-          endCursor
-        }
-        nodes {
-          id
-          url
-          author {
-            login
-          }
-          body
-          createdAt
-          reactions(first: 50) {
-            pageInfo {
-              hasNextPage
-              endCursor
-            }
-            nodes {
-              content
-              user {
-                login
-              }
-            }
-          }
-        }
-      }
-    }
-  }
-}"""
-
-_COMMENT_REACTIONS_QUERY = """\
-query($id: ID!, $cursor: String!) {
-  node(id: $id) {
-    ... on PullRequestReviewComment {
-      reactions(first: 50, after: $cursor) {
-        pageInfo {
-          hasNextPage
-          endCursor
-        }
-        nodes {
-          content
-          user {
-            login
-          }
-        }
-      }
-    }
-  }
-}"""
-
-
-def _validate_repo_slug(repo_slug: str) -> tuple[str, str]:
-    if not isinstance(repo_slug, str) or repo_slug.count("/") != 1:
-        raise ValueError(f"Invalid GitHub repository slug: {repo_slug!r}")
-    owner, repo = repo_slug.split("/", 1)
-    for part in (owner, repo):
-        if (
-            not part
-            or part.startswith("-")
-            or part in (".", "..")
-            or not _REPO_PART_RE.match(part)
-        ):
-            raise ValueError(f"Invalid GitHub repository slug: {repo_slug!r}")
-    return owner, repo
-
-
-def _validate_sha(sha: str, label: str = "sha") -> str:
-    if not isinstance(sha, str) or not _SHA_RE.match(sha):
-        raise ValueError(f"Invalid {label}: {sha!r}")
-    return sha
-
-
-def _validate_comment_id(comment_id: str) -> str:
-    if not isinstance(comment_id, str) or not _COMMENT_ID_RE.match(comment_id):
-        raise ValueError(f"Invalid GitHub comment ID: {comment_id!r}")
-    return comment_id
-
-
-def _validate_branch(branch: str) -> str:
-    if (
-        not isinstance(branch, str)
-        or not branch
-        or branch.startswith("-")
-        or branch.startswith("/")
-        or branch.endswith("/")
-        or branch.endswith(".")
-        or branch.endswith(".lock")
-        or ".." in branch
-        or "//" in branch
-        or "@{" in branch
-        or any(
-            ch.isspace()
-            or ord(ch) < 32
-            or ord(ch) == 127
-            or ch in _BRANCH_FORBIDDEN_CHARS
-            for ch in branch
-        )
-    ):
-        raise ValueError(f"Invalid branch name: {branch!r}")
-    return branch
-
-
-def _parse_iso(ts: str) -> datetime:
-    if not isinstance(ts, str) or not ts.strip():
-        raise ValueError(f"Invalid ISO-8601 timestamp: {ts!r}")
-    normalized = ts.strip()
-    if normalized.endswith(("Z", "z")):
-        normalized = normalized[:-1] + "+00:00"
-    dt = datetime.fromisoformat(normalized)
-    if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
-
-
-def _normalize_reaction_content(raw: str) -> str:
-    if not isinstance(raw, str) or not raw.strip():
-        return ""
-    stripped = raw.strip()
-    upper = stripped.upper()
-    if upper in _REACTION_CONTENT_MAP:
-        return _REACTION_CONTENT_MAP[upper]
-    return stripped.lower()
-
-
-def _parse_json(raw: str, context: str) -> Any:
-    try:
-        return json.loads(raw)
-    except json.JSONDecodeError as exc:
-        raise SCMError(f"Failed to parse JSON for {context}: {exc}") from exc
-
-
-def _parse_paginated_json_array(raw: str, context: str) -> list[Any]:
-    """Parse single or concatenated JSON arrays emitted by ``gh api --paginate``."""
-    stripped = raw.strip()
-    if not stripped:
-        return []
-    decoder = json.JSONDecoder()
-    idx = 0
-    length = len(stripped)
-    items: list[Any] = []
-    while idx < length:
-        while idx < length and stripped[idx].isspace():
-            idx += 1
-        if idx >= length:
-            break
-        try:
-            page, next_idx = decoder.raw_decode(stripped, idx)
-        except json.JSONDecodeError as exc:
-            raise SCMError(f"Failed to parse paginated JSON for {context}: {exc}") from exc
-        if not isinstance(page, list):
-            raise SCMError(
-                f"Expected JSON array page for {context}, got {type(page).__name__}"
-            )
-        items.extend(page)
-        idx = next_idx
-    return items
 
 
 class GitHubAdapter(SCMAdapter):
@@ -1029,3 +827,89 @@ class GitHubAdapter(SCMAdapter):
             rest_data = self._fetch_rest_pr(owner, repo, number)
             results.append(self._build_pr_info(view_data, rest_data))
         return results
+
+    def add_comment_reaction(
+        self,
+        pr_ref: str,
+        comment_id: str,
+        reaction: str,
+        *,
+        is_review_comment: bool = True,
+    ) -> None:
+        number = self._extract_pr_number(pr_ref)
+        normalized = normalize_write_reaction(reaction)
+        if not isinstance(comment_id, str) or not comment_id:
+            raise ValueError(f"Invalid GitHub comment ID: {comment_id!r}")
+        if COMMENT_ID_RE.match(comment_id):
+            owner, repo = self._resolve_repo()
+            endpoint = (
+                f"repos/{owner}/{repo}/pulls/comments/{comment_id}/reactions"
+                if is_review_comment
+                else f"repos/{owner}/{repo}/issues/comments/{comment_id}/reactions"
+            )
+            payload = json.dumps({"content": normalized})
+            self._run(
+                ["gh", "api", "-X", "POST", endpoint, "--input", "-"],
+                stdin_text=payload,
+            )
+            return
+
+        node_id = validate_node_id(comment_id, "comment_id")
+        gql_content = reaction_to_graphql_enum(normalized)
+        payload_data = self._run_graphql(
+            ADD_REACTION_MUTATION,
+            {"subjectId": node_id, "content": gql_content},
+            f"graphql addReaction on PR {number} comment {node_id}",
+        )
+        reaction_obj = _as_dict(_as_dict(payload_data.get("data")).get("addReaction")).get(
+            "reaction"
+        )
+        if not isinstance(reaction_obj, dict):
+            raise SCMError(
+                f"Missing addReaction data in GraphQL response for comment {node_id}"
+            )
+
+    def reply_review_thread(
+        self,
+        pr_ref: str,
+        thread_id: str,
+        body: str,
+    ) -> str:
+        number = self._extract_pr_number(pr_ref)
+        tid = validate_node_id(thread_id, "thread_id")
+        if not isinstance(body, str) or not body.strip():
+            raise ValueError("Review thread reply body must be a non-empty string")
+        payload_data = self._run_graphql(
+            ADD_THREAD_REPLY_MUTATION,
+            {"threadId": tid, "body": body},
+            f"graphql addPullRequestReviewThreadReply on PR {number} thread {tid}",
+        )
+        comment_obj = _as_dict(
+            _as_dict(payload_data.get("data")).get("addPullRequestReviewThreadReply")
+        ).get("comment")
+        reply_id = _as_dict(comment_obj).get("id")
+        if not isinstance(reply_id, str) or not reply_id.strip():
+            raise SCMError(
+                f"Missing reply comment id in GraphQL response for thread {tid}"
+            )
+        return reply_id
+
+    def resolve_review_thread(
+        self,
+        pr_ref: str,
+        thread_id: str,
+    ) -> None:
+        number = self._extract_pr_number(pr_ref)
+        tid = validate_node_id(thread_id, "thread_id")
+        payload_data = self._run_graphql(
+            RESOLVE_REVIEW_THREAD_MUTATION,
+            {"threadId": tid},
+            f"graphql resolveReviewThread on PR {number} thread {tid}",
+        )
+        thread_obj = _as_dict(
+            _as_dict(payload_data.get("data")).get("resolveReviewThread")
+        ).get("thread")
+        if not isinstance(thread_obj, dict) or thread_obj.get("isResolved") is not True:
+            raise SCMError(
+                f"GitHub did not confirm resolution for review thread {tid}"
+            )

@@ -1113,5 +1113,67 @@ class TestMemoryPropertyInvariants(unittest.TestCase):
                             self.assertNotIn(f"`{pkey}`", suppressed_section)
 
 
+class TestReviewCommentsPropertyInvariants(unittest.TestCase):
+    def test_resolution_guard_never_approves_downvoted_unvoted_unknown_or_resolved(self) -> None:
+        from core.review_comments import validate_resolution_targets
+
+        rng = _make_rng(9)
+        for round_idx in range(ROUNDS_PER_INVARIANT):
+            n_items = rng.randint(2, 12)
+            items = [
+                {
+                    "item_id": f"T-{i + 1:03d}",
+                    "kind": "review_thread",
+                    "thread_id": f"PRRT_{i + 1}",
+                    "comment_id": f"PRRC_{i + 1}",
+                    "is_resolved": rng.random() < 0.25,
+                }
+                for i in range(n_items)
+            ]
+            item_by_id = {it["item_id"]: it for it in items}
+
+            decisions: list[dict[str, Any]] = []
+            vote_map: dict[str, str] = {}
+            for it in items:
+                roll = rng.random()
+                if roll < 0.45:
+                    vote = "up"
+                elif roll < 0.85:
+                    vote = "down"
+                else:
+                    continue
+                decisions.append({"item_id": it["item_id"], "vote": vote})
+                vote_map[it["item_id"]] = vote
+
+            raw_resolutions: list[dict[str, Any] | str] = []
+            for it in items:
+                if rng.random() < 0.7:
+                    raw_resolutions.append(
+                        {"item_id": it["item_id"], "reply_body": f"fix-{round_idx}"}
+                    )
+            if rng.random() < 0.5:
+                raw_resolutions.append("T-999")
+            rng.shuffle(raw_resolutions)
+
+            approved, skipped, rejected = validate_resolution_targets(
+                items, decisions, raw_resolutions
+            )
+            for entry in approved:
+                iid = entry["item_id"]
+                self.assertIn(iid, item_by_id)
+                self.assertEqual(vote_map.get(iid), "up")
+                self.assertFalse(item_by_id[iid]["is_resolved"])
+            for entry in skipped:
+                iid = entry["item_id"]
+                self.assertTrue(item_by_id[iid]["is_resolved"])
+                self.assertEqual(vote_map.get(iid), "up")
+            for entry in rejected:
+                iid = entry["item_id"]
+                if iid in item_by_id:
+                    self.assertNotEqual(vote_map.get(iid), "up")
+                else:
+                    self.assertEqual(entry["reason"], "unknown_item_id")
+
+
 if __name__ == "__main__":
     unittest.main()

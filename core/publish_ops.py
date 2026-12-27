@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from dataclasses import replace
 
+from core.config import CSRConfig, load_config
 from core.fingerprints import parse_finding_tags
+from core.git_ops import resolve_default_branch_sha
 from core.models import InlineComment, TrackedFinding
 from core.scm import SCMAdapter, SCMError
 from core.slicer import parse_unified_diff
@@ -133,3 +136,61 @@ def hydrate_inline_comment_urls(
                     target.comment_url = url
             if not missing_by_id:
                 return
+
+
+def validate_bootstrap_plugin(
+    repo_root: str,
+    init_config: CSRConfig,
+    *,
+    provider_override: str | None,
+    trust_working_tree_plugin: bool,
+    resolve_default_sha: Callable[[str], str | None] = resolve_default_branch_sha,
+) -> None:
+    """Reject untrusted working-tree scm config before base_sha is verified."""
+    if trust_working_tree_plugin:
+        return
+    default_sha = resolve_default_sha(repo_root)
+    if default_sha is not None:
+        default_config = load_config(repo_root, base_sha=default_sha)
+        if provider_override:
+            if default_config.scm.options == init_config.scm.options:
+                return
+            raise ValueError(
+                "Refusing to load untrusted scm.options from working-tree "
+                ".csr/config.json (differs from default branch scm config) before base_sha "
+                "is verified; pass --trust-working-tree-plugin to explicitly allow it."
+            )
+        if default_config.scm == init_config.scm:
+            return
+        changed_fields: list[str] = []
+        if default_config.scm.plugin_module != init_config.scm.plugin_module:
+            changed_fields.append("scm.plugin_module")
+        if default_config.scm.provider != init_config.scm.provider:
+            changed_fields.append("scm.provider")
+        if default_config.scm.options != init_config.scm.options:
+            changed_fields.append("scm.options")
+        changed_summary = ", ".join(changed_fields) or "scm config"
+        raise ValueError(
+            f"Refusing to load untrusted {changed_summary} from working-tree "
+            ".csr/config.json (differs from default branch scm config) before base_sha "
+            "is verified; pass --trust-working-tree-plugin to explicitly allow it or "
+            "--provider to use a registered provider."
+        )
+    untrusted_fields: list[str] = []
+    if not provider_override and init_config.scm.plugin_module:
+        untrusted_fields.append("scm.plugin_module")
+    if init_config.scm.options:
+        untrusted_fields.append("scm.options")
+    if not untrusted_fields:
+        return
+    untrusted_summary = ", ".join(untrusted_fields)
+    hint = (
+        "pass --trust-working-tree-plugin to explicitly allow it or "
+        "--provider to use a registered provider."
+        if untrusted_fields == ["scm.plugin_module"]
+        else "pass --trust-working-tree-plugin to explicitly allow it."
+    )
+    raise ValueError(
+        f"Refusing to load untrusted {untrusted_summary} from working-tree "
+        f".csr/config.json before base_sha is verified; {hint}"
+    )
