@@ -18,8 +18,9 @@
 ## 调查步骤
 
 1. 逐一检查 `slice.hunks` 中的每个 hunk。当 `oversized_hunk` 为 `true` 时，注意查看 `split_note`、`chunk_index` 与 `chunk_count`，并结合 chunk 之外的上下文代码分析。
-2. 使用 `codebase-memory-mcp`（作用域限定为 `graph_project_name`）开展多跳调用链追踪：
-   - 调用 `trace_path` 沿变更符号与 `graph_context.external_neighbors` 追踪上游调用方与下游被调方。
+2. 使用 `codebase-memory-mcp`（作用域限定为 `graph_project_name`）开展多跳调用链追踪与隐式契约核查：
+   - 调用 `trace_path` 沿变更符号与 `graph_context.external_neighbors` 追踪上游调用方与下游被调方，明确传入 `include_overrides: true` 与 `risk_labels: true`；涉及跨函数输入、鉴权或状态传递链路时，使用 `mode: "data_flow"` 追踪数据流传播。
+   - 检查 `slice.graph_context.edges` 中的 `CO_CHANGE`（历史共变）与 `TESTS`（受影响测试）边：当出现 `CO_CHANGE` 边时，重点检查跨文件隐式契约是否同步更新（如 Schema、配置、测试或文档是否与实现漂移）。
    - 调用 `search_graph` 与 `query_graph` 查找同类实现、重复逻辑及契约消费方。
    - 下结论前，调用 `get_code_snippet` 与 `get_file_outline` 通读调用方、被调方、守卫条件与错误处理路径的完整代码体。
 3. 同时检查两类范围：

@@ -50,9 +50,9 @@ PYTHONPATH="$CSR_HOME" python3 -m core.cli preflight \
 所有 `codebase-memory-mcp` 索引与查询均须针对 `checkout.checkout_path` 执行（当 `checkout.is_temporary` 为 `true` 时，绝不对脏主工作区建索引）。
 
 1. 使用 `index_status` / `check_index_coverage` 检查 `checkout.graph_project_name` 的索引状态。
-2. 若索引缺失或过期，在 `checkout.checkout_path` 上以项目名 `checkout.graph_project_name` 运行 `index_repository`（若异步运行则等待或检查 `index_status`）。
+2. 若索引缺失或过期，在 `checkout.checkout_path` 上以项目名 `checkout.graph_project_name` 运行 `index_repository`（当 `checkout.is_temporary` 为 `true` 时显式传入 `index_worktree: true`；若异步运行则等待或检查 `index_status`）。
 3. 若 `codebase-memory-mcp` 不可用，立即执行 Step 4 清理并用中文向用户报错停止。仅当用户明确同意降级为目录邻近度切片时，才允许向 `core.cli slice` 传入 `--allow-no-graph`（这会在 `slices.json` 与 PR 总结中写入可见告警）。
-4. 调用 `detect_changes`、`trace_path` 与 `query_graph` 分析影响面、耦合边与变更风险等级（`LOW`、`MEDIUM`、`HIGH` 或 `CRITICAL`）。对任意变更行数 `>= 500` 的文件，额外调用 `get_file_outline`。
+4. 调用 `detect_changes` 分析影响面与耦合边（先以默认 `scope: "impact"` 配合 `via: true` 获取生产影响与耦合，再**额外**以 `scope: "tests"` 配合 `via: true` 捕获受影响测试边 `relation: "TESTS"`——两者为互斥枚举值），并结合 `trace_path` 与 `query_graph` 评估变更风险等级（`LOW`、`MEDIUM`、`HIGH` 或 `CRITICAL`）。涉及大规模重构或符号删除/改名时，若已分别索引 `base_project` 与 `target_project` 快照，可选调用 `compare_graphs` 检查遗漏调用方。对任意变更行数 `>= 500` 的文件，额外调用 `get_file_outline`。
 5. 导出图耦合元数据与大文件大纲：
    - `<run_dir>/graph_edges.json`：对象数组（或 `{"edges": [...]}`），示例如下：
      ```json
@@ -73,7 +73,7 @@ PYTHONPATH="$CSR_HOME" python3 -m core.cli preflight \
        "src/billing/engine.py": [{"start_line": 120}, {"start_line": 310}]
      }
      ```
-6. 执行确定性切片（必须传入 `--base-sha <pr_info.base_sha>`，确保 `ignore_patterns` 来自基线分支）：
+6. 执行确定性切片（必须传入 `--base-sha <pr_info.base_sha>`，确保 `ignore_patterns` 来自基线分支；`core.cli slice` 默认融合 `--base-sha` 历史 Git Co-Change 与 2-hop 共享邻居阻尼聚类/大连通分量社区切分，如需关闭共变融合可传入可选 `--no-co-change`）：
 
 ```bash
 PYTHONPATH="$CSR_HOME" python3 -m core.cli slice \
@@ -169,8 +169,8 @@ PYTHONPATH="$CSR_HOME" python3 -m core.cli cleanup \
 | 步骤 | 命令 / 工具 | 产物 |
 | --- | --- | --- |
 | 0. Preflight | `python3 -m core.cli preflight --pr <ref> --repo-root <root>` | `<run_dir>/preflight.json`、`full.diff`、可选 `incremental.diff` |
-| 1a. 图分析 | `codebase-memory-mcp`：`index_status`、`check_index_coverage`、`index_repository`、`detect_changes`、`trace_path`、`query_graph`、`get_file_outline` | `<run_dir>/graph_edges.json`、`<run_dir>/outlines.json` |
-| 1b. 切片 | `python3 -m core.cli slice --diff-file ... --out ... --graph-edges ... [--allow-no-graph] --outlines ... --repo-root ... --base-sha ...` | `<run_dir>/slices.json`（`<= 10` 文件、`<= 499` 变更行） |
+| 1a. 图分析 | `codebase-memory-mcp`：`index_status`、`check_index_coverage`、`index_repository`（临时 worktree 传 `index_worktree: true`）、`detect_changes`（默认 `scope: "impact"` + `via: true` 查生产影响，再额外 `scope: "tests"` + `via: true` 查 `TESTS` 边）、`trace_path`、`query_graph`、`compare_graphs`（可选，需同时索引 `base_project` 与 `target_project` 快照）、`get_file_outline` | `<run_dir>/graph_edges.json`、`<run_dir>/outlines.json` |
+| 1b. 切片 | `python3 -m core.cli slice --diff-file ... --out ... --graph-edges ... [--allow-no-graph] [--no-co-change] --outlines ... --repo-root ... --base-sha ...` | `<run_dir>/slices.json`（`<= 10` 文件、`<= 499` 变更行；默认融合 `--base-sha` Git Co-Change、2-hop 聚类与社区切分） |
 | 2. Pass 1 | 并行子代理（`prompts/pass1-slice-reviewer.md`） | `<run_dir>/pass1/<slice_id>.json` |
 | 3. Pass 2 | 仅过滤验证代理（`prompts/pass2-adversarial.md`） | `<run_dir>/pass2/verdicts.json` |
 | 4a. 校验 | `python3 -m core.cli validate-pass2 --preflight ... --pass1-dir ... --verdicts ... --risk-level ... --out ...` | `<run_dir>/final.json` |

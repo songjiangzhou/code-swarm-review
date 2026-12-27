@@ -34,7 +34,7 @@
 
 ### 2. 对每条 Pass 1 候选执行对抗证伪（`verdicts`）
 
-针对 `<run_dir>/pass1/*.json` 中的每一条候选发现，使用 `codebase-memory-mcp`（`trace_path`、`search_graph`、`get_code_snippet`、`query_graph`）并直接阅读 `checkout_path` 内的源码，尝试将其**证伪**：
+针对 `<run_dir>/pass1/*.json` 中的每一条候选发现，使用 `codebase-memory-mcp`（`trace_path`、`search_graph`、`get_code_snippet`、`query_graph`）并直接阅读 `checkout_path` 内的源码，尝试将其**证伪**（调用 `trace_path` 时明确传入 `include_overrides: true` 与 `include_evidence: true` 以核查解析器置信度、避免低置信度同名假边误导，并在核查跨函数上游守卫与校验链路时按需使用 `mode: "data_flow"`）：
 
 1. 检查上游守卫、调用方、类型约束、中间件、校验层与异常处理器。**硬性规则**：若你查证的证据表明调用方、Schema、类型解析器或内部生成器在生产路径上已经阻断了非法输入，你**必须**以 `"upstream_guarded"` 予以 `REJECTED`——**绝不可**降级为 `P2` 后标记为 `CONFIRMED`。
 2. 核查**现实可达性与工程投入产出比**（尤其在 `base_noise_memory` 为空的冷启动仓库中）：仅仅在理论上能构造出反例不足以确认发现。当触发条件依赖以下情形时，应以 `"implausible_edge_case"` 拒绝：

@@ -24,7 +24,7 @@ summary: 方案选型、L0–L4 五层单向 DAG、基线安全边界、可插�
 | :--- | :--- | :--- | :--- |
 | **L0 绝对叶子与契约** | `models.py`, `fingerprints.py`, `config_schema.py`, `scm/base.py` | 仅 L0 内部单向 | 绝对纯化：禁 `subprocess`/`os`/`shutil`/`importlib`/磁盘 IO/`datetime.now`；公开 `SerializableModel` 与 `Literal` 运行时枚举校验 |
 | **L1 底层边界与基础设施** | `git_ops.py`, `io_ops.py`, `config.py`, `worktree.py`, `memory_store.py`, `scm/__init__.py` | L0 + L1 底座 | `git` 子进程调用唯一收口于 `git_ops.py`；原子文件/JSON 读写收口于 `io_ops.py`；`shutil.rmtree` 收口于 `worktree.py`；`config.py` re-export L0 Schema 保持兼容 |
-| **L2 纯核心引擎** | `slicer.py` → `state.py` → `scoring.py` / `review_comments.py` / `memory.py` → `renderer.py` | 仅 L0 + L2 有序子层 | 100% 离线确定性：禁依赖 L1/L3/L4，禁 `subprocess`/磁盘 IO/`datetime.now`，路径仅使用 `PurePosixPath` |
+| **L2 纯核心引擎** | `slicing_graph.py` → `slicer.py` → `state.py` → `scoring.py` / `review_comments.py` / `memory.py` → `renderer.py` | 仅 L0 + L2 有序子层 | 100% 离线确定性：禁依赖 L1/L3/L4，禁 `subprocess`/磁盘 IO/`datetime.now`，路径仅使用 `PurePosixPath` |
 | **L3 外部平台适配层** | `scm/github_queries.py`, `scm/github.py`, `scm/intranet_template.py` | L0 + L1 + L3 | `gh` CLI 与其子进程严格隔离在 `scm/github.py`；禁止反向依赖 L2/L4 |
 | **L4 编排入口** | `cli.py`, `publish_ops.py`, `resolve_ops.py` | L0–L3 | 统一经 L1 边界完成 Git/IO 编排，禁止裸 `git` `subprocess` 与跨模块私有符号导入 |
 
