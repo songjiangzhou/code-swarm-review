@@ -20,7 +20,7 @@ description: Use when 需要针对给定 PR ID 或 PR 链接处理代码检视�
 - **半自动分诊门禁（先确认、后表态与改码）**：AI 先阅读源码上下文并输出逐条分诊建议（建议 `👍 修改` 或 `👎 不改` 及一句话理由），**必须等待用户明确确认或调整清单后**，才能执行 `apply-reactions`、修改代码或执行 `resolve-comments`。即使用户催促“时间紧直接全干完”，在未给出最终确认的逐条裁决前也不得跳过分诊确认步骤（除非用户已明确逐条指定每条意见的赞/踩结论）。
 - **严格区分 👍 与 👎**：仅对最终确认为 `vote: "up"` 的检视意见修改代码；所有 `vote: "down"` 的意见严禁修改代码，也严禁标记为已解决。`resolve-comments` 在核心层强制执行 fail-closed 护栏——一旦 `--resolutions` 中混入 `down`、未表态或未知 `item_id`，命令将在任何远程写操作前直接报错中止。
 - **先验证后解决、默认不擅自推送**：必须先完成代码修改并通过受影响测试/检查验证；在提交或推送到 PR 分支前须向用户展示改动与验证结果并征得确认（默认绝不静默执行 `git push`），随后才对已实际修复并验证通过的 👍 线程执行 `resolve-comments`。
-- **能力降级与 `swarm-review` 协同**：内网平台若 `supports_reactions=False` 或 `supports_thread_resolution=False`，CLI 会自动降级为线程回复或顶层 PR 评论并统计 `degraded_count`。对 `swarm-review` 产生的 `P1` 意见点踩时，建议在 `triage.json` 中提供简明 `reply_body`（或 `dismiss <ID>: <reason>`）以便后续复审识别；`P0` 意见受分级异议规则约束，作者不可自消。
+- **能力降级与 `swarm-review` 协同**：内网平台若 `supports_reactions=False` 或 `supports_thread_resolution=False`，CLI 会自动降级为线程回复或顶层 PR 评论并统计 `degraded_count`。点踩默认仅打 👎 不刷回复；仅对需要本 PR 消噪的 `swarm-review` `P1` 意见（或经用户确认需要沉淀跨 PR 降噪依据的过设计噪声），在 `triage.json` 附带简明 `reply_body`（`P1` 用 `dismiss <ID>: <reason>`）；`P0` 意见受分级异议规则约束，作者不可自消。
 
 ## 四步处理流水线
 
@@ -47,9 +47,9 @@ PYTHONPATH="$CSR_HOME" python3 -m core.cli fetch-comments \
 
 ### Step 2：读码评估与人工确认分诊（不可跳过）
 
-1. 逐条打开 `items` 涉及的本地源码文件与上下文，核实每条检视意见是否真实有效：
-   - 存在真实缺陷、边界遗漏、契约/安全隐患或合理改进 → 建议 `up`（👍 修改）
-   - 属于误报、已有上游守卫、与项目规范/架构意图冲突或无需采纳的风格建议 → 建议 `down`（👎 不改）
+1. 逐条打开 `items` 涉及的本地源码文件与上下文，按最小改动与 YAGNI 原则核实每条检视意见是否真实有效：
+   - 存在真实缺陷、边界遗漏或明确契约/安全隐患 → 建议 `up`（👍 修改）
+   - 属于过设计（无真实故障路径的过度抽象、假设性未来扩展、超出当前 PR 范围的重构/拆层）、误报、已有上游守卫或无需采纳的风格噪声 → 建议 `down`（👎 不改）
 2. 向用户输出精简中文分诊表，包含以下列：
    - `item_id`、`文件:行号`、`来源/级别`（含已有 👍/👎）、`意见摘要`、`建议表态（👍 修改 / 👎 不改）`、`评估理由`
 3. **明确暂停等待用户确认**（用户可整体同意或微调任意条目的 `up`/`down` 及点踩回复说明）。
@@ -73,7 +73,7 @@ PYTHONPATH="$CSR_HOME" python3 -m core.cli fetch-comments \
 }
 ```
 
-字段约束：`vote` 仅允许 `"up"` 或 `"down"`；`reply_body` 为可选字段（仅在用户同意附带文字回复或对 `P1` 异议补充说明时填写）。
+字段约束：`vote` 仅允许 `"up"` 或 `"down"`；`reply_body` 为可选字段（点踩默认只打 👎 不刷回复；仅对需消噪的 `swarm-review` `P1` 或用户明确希望记录降噪依据的条目，在确认后填写简短理由或 `dismiss <ID>: <reason>`）。
 
 ### Step 3：回写点赞与点踩（`apply-reactions`）
 

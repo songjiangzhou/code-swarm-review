@@ -20,7 +20,7 @@ from core.review_comments import (
     validate_resolution_targets,
     validate_triage_decisions,
 )
-from core.scm import SCMAdapter, SCMError, load_adapter
+from core.scm import SCMAdapter, load_adapter
 from core.worktree import validate_pr_id
 
 
@@ -193,68 +193,47 @@ def _cmd_apply_reactions(args: argparse.Namespace) -> int:
         replied = False
         reply_id: str | None = None
 
-        try:
-            can_react = (
-                caps.supports_reactions
-                and not shared_comment
-                and isinstance(comment_id, str)
-                and bool(comment_id.strip())
+        can_react = (
+            caps.supports_reactions
+            and not shared_comment
+            and isinstance(comment_id, str)
+            and bool(comment_id.strip())
+        )
+        if can_react:
+            adapter.add_comment_reaction(
+                pr_key,
+                str(comment_id),
+                reaction_token,
+                is_review_comment=(kind == "review_thread"),
             )
-            if can_react:
-                adapter.add_comment_reaction(
-                    pr_key,
-                    str(comment_id),
-                    reaction_token,
-                    is_review_comment=(kind == "review_thread"),
-                )
-                if isinstance(explicit_reply, str) and explicit_reply:
-                    if isinstance(thread_id, str) and thread_id and caps.supports_inline_comments:
-                        reply_id = adapter.reply_review_thread(pr_key, thread_id, explicit_reply)
-                    else:
-                        reply_id = adapter.post_pr_comment(
-                            pr_key, f"[{label_ref}]\n{explicit_reply}"
-                        )
-                    replied = True
-                    reply_count += 1
-            else:
-                degraded = True
-                label = "👍 采纳" if vote == "up" else "👎 不采纳"
-                detail = format_degraded_vote_detail(vote, explicit_reply, reason, csr_finding)
-                if (
-                    not shared_comment
-                    and isinstance(thread_id, str)
-                    and thread_id
-                    and caps.supports_inline_comments
-                ):
-                    body = f"[{label}]\n{detail}" if detail else f"[{label}]"
-                    reply_id = adapter.reply_review_thread(pr_key, thread_id, body)
+            if isinstance(explicit_reply, str) and explicit_reply:
+                if isinstance(thread_id, str) and thread_id and caps.supports_inline_comments:
+                    reply_id = adapter.reply_review_thread(pr_key, thread_id, explicit_reply)
                 else:
-                    prefix = f"[{label_ref}] [{label}]"
-                    body = f"{prefix}\n{detail}" if detail else prefix
-                    reply_id = adapter.post_pr_comment(pr_key, body)
-                degraded_count += 1
+                    reply_id = adapter.post_pr_comment(
+                        pr_key, f"[{label_ref}]\n{explicit_reply}"
+                    )
                 replied = True
                 reply_count += 1
-        except SCMError as exc:
-            write_json_file(
-                out_path,
-                {
-                    "pr_key": pr_key,
-                    "partial": True,
-                    "failed_item_id": dec["item_id"],
-                    "error": str(exc),
-                    "applied_count": len(results),
-                    "up_count": up_count,
-                    "down_count": down_count,
-                    "degraded_count": degraded_count,
-                    "reply_count": reply_count,
-                    "results": results,
-                },
-            )
-            raise SCMError(
-                f"Partial failure in apply-reactions after {len(results)} item(s) "
-                f"on {dec['item_id']} (partial state saved to {out_path}): {exc}"
-            ) from exc
+        else:
+            degraded = True
+            label = "👍 采纳" if vote == "up" else "👎 不采纳"
+            detail = format_degraded_vote_detail(vote, explicit_reply, reason, csr_finding)
+            if (
+                not shared_comment
+                and isinstance(thread_id, str)
+                and thread_id
+                and caps.supports_inline_comments
+            ):
+                body = f"[{label}]\n{detail}" if detail else f"[{label}]"
+                reply_id = adapter.reply_review_thread(pr_key, thread_id, body)
+            else:
+                prefix = f"[{label_ref}] [{label}]"
+                body = f"{prefix}\n{detail}" if detail else prefix
+                reply_id = adapter.post_pr_comment(pr_key, body)
+            degraded_count += 1
+            replied = True
+            reply_count += 1
 
         if vote == "up":
             up_count += 1
@@ -275,7 +254,6 @@ def _cmd_apply_reactions(args: argparse.Namespace) -> int:
 
     payload: dict[str, Any] = {
         "pr_key": pr_key,
-        "partial": False,
         "applied_count": len(results),
         "up_count": up_count,
         "down_count": down_count,
@@ -357,47 +335,27 @@ def _cmd_resolve_comments(args: argparse.Namespace) -> int:
         reply_id: str | None = None
         degraded = False
 
-        try:
-            if isinstance(reply_body, str) and reply_body:
+        if isinstance(reply_body, str) and reply_body:
+            if isinstance(thread_id, str) and thread_id and caps.supports_inline_comments:
+                reply_id = adapter.reply_review_thread(pr_key, thread_id, reply_body)
+            else:
+                reply_id = adapter.post_pr_comment(
+                    pr_key, f"[{label_ref}]\n{reply_body}"
+                )
+
+        if caps.supports_thread_resolution and isinstance(thread_id, str) and thread_id:
+            adapter.resolve_review_thread(pr_key, thread_id)
+        else:
+            degraded = True
+            if reply_id is None:
+                fallback_msg = "已按点赞意见完成修复并验证通过。"
                 if isinstance(thread_id, str) and thread_id and caps.supports_inline_comments:
-                    reply_id = adapter.reply_review_thread(pr_key, thread_id, reply_body)
+                    reply_id = adapter.reply_review_thread(pr_key, thread_id, fallback_msg)
                 else:
                     reply_id = adapter.post_pr_comment(
-                        pr_key, f"[{label_ref}]\n{reply_body}"
+                        pr_key, f"[{label_ref}]\n{fallback_msg}"
                     )
-
-            if caps.supports_thread_resolution and isinstance(thread_id, str) and thread_id:
-                adapter.resolve_review_thread(pr_key, thread_id)
-            else:
-                degraded = True
-                if reply_id is None:
-                    fallback_msg = "已按点赞意见完成修复并验证通过。"
-                    if isinstance(thread_id, str) and thread_id and caps.supports_inline_comments:
-                        reply_id = adapter.reply_review_thread(pr_key, thread_id, fallback_msg)
-                    else:
-                        reply_id = adapter.post_pr_comment(
-                            pr_key, f"[{label_ref}]\n{fallback_msg}"
-                        )
-                degraded_count += 1
-        except SCMError as exc:
-            write_json_file(
-                out_path,
-                {
-                    "pr_key": pr_key,
-                    "partial": True,
-                    "failed_item_id": target["item_id"],
-                    "error": str(exc),
-                    "resolved_count": len(resolved_results),
-                    "skipped_count": len(skipped_already_resolved),
-                    "degraded_count": degraded_count,
-                    "resolved": resolved_results,
-                    "skipped_already_resolved": skipped_already_resolved,
-                },
-            )
-            raise SCMError(
-                f"Partial failure in resolve-comments after {len(resolved_results)} item(s) "
-                f"on {target['item_id']} (partial state saved to {out_path}): {exc}"
-            ) from exc
+            degraded_count += 1
 
         resolved_results.append(
             {
@@ -412,7 +370,6 @@ def _cmd_resolve_comments(args: argparse.Namespace) -> int:
 
     payload: dict[str, Any] = {
         "pr_key": pr_key,
-        "partial": False,
         "resolved_count": len(resolved_results),
         "skipped_count": len(skipped_already_resolved),
         "degraded_count": degraded_count,
