@@ -1,5 +1,5 @@
 ---
-name: review-feedback-sync
+name: csr::review-feedback-sync
 description: Use when 需要同步目标分支上已合并 Pull Request 的审查反馈、采集开发者的异议/回复/表情反应，或按每日计划更新跨 PR 噪音记忆与自动维护审查规则时使用。
 ---
 

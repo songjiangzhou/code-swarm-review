@@ -1,5 +1,5 @@
 ---
-name: swarm-review
+name: csr::swarm-review
 description: Use when 需要审查 Pull Request 或 Merge Request、在作者修复或异议后进行复审，或针对多文件 Diff 检查合并就绪度（包括使用内网 Git 平台的仓库）时使用。
 ---
 

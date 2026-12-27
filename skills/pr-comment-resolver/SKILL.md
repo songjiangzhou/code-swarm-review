@@ -1,5 +1,5 @@
 ---
-name: pr-comment-resolver
+name: csr::pr-comment-resolver
 description: Use when 需要针对给定 PR ID 或 PR 链接处理代码检视意见、逐条评估并表态点赞（👍）或点踩（👎）、仅修复采纳的意见并在验证后将已修复线程标记为已解决（包括使用内网 Git 平台的仓库）时使用。
 ---
 
