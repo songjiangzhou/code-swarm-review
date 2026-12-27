@@ -64,7 +64,6 @@ _normalize_reaction_content = normalize_reaction_content
 _parse_json = parse_json
 _parse_paginated_json_array = parse_paginated_json_array
 
-
 class _NonAncestorError(SCMError):
     """Internal marker for confirmed non-ancestor compare results (skip local fallback)."""
 
@@ -95,6 +94,8 @@ class GitHubAdapter(SCMAdapter):
         self._runner: CommandRunner = runner or self._default_runner
         self._configured_repo: tuple[str, str] | None = None
         self._resolved_repo: tuple[str, str] | None = None
+        self._viewer_login: str | None = None
+        self._viewer_login_loaded: bool = False
         if self.options.get("repo") is not None:
             parsed = _validate_repo_slug(self.options["repo"])
             self._configured_repo = parsed
@@ -730,6 +731,19 @@ class GitHubAdapter(SCMAdapter):
             ],
             stdin_text=payload,
         )
+
+    def get_viewer_login(self) -> str | None:
+        if self._viewer_login_loaded:
+            return self._viewer_login
+        self._viewer_login_loaded = True
+        try:
+            data = _parse_json(self._run(["gh", "api", "user"]), "gh api user")
+        except SCMError:
+            self._viewer_login = None
+            return None
+        raw_login = data.get("login") if isinstance(data, dict) else None
+        self._viewer_login = raw_login.strip() if isinstance(raw_login, str) and raw_login.strip() else None
+        return self._viewer_login
 
     def list_merged_prs(
         self,

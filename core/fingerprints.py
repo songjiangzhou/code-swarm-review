@@ -244,32 +244,44 @@ def encode_state_tag(
             items.append((rnd_int, sha_tok))
         items.sort(key=lambda pair: pair[0])
         parts.append(f"history={','.join(f'{r}:{s}' for r, s in items)}")
-
     return f"<!-- {' '.join(parts)} -->"
+
+
+def _parse_history_kv(raw_history: str) -> dict[int, str]:
+    history: dict[int, str] = {}
+    for entry in raw_history.split(","):
+        cleaned = entry.strip()
+        if ":" not in cleaned:
+            continue
+        rnd_str, sha_str = cleaned.split(":", 1)
+        sha_clean = sha_str.strip()
+        if not sha_clean:
+            continue
+        try:
+            rnd_int = int(rnd_str.strip())
+        except ValueError:
+            continue
+        if rnd_int >= 0:
+            history[rnd_int] = sha_clean
+    return dict(sorted(history.items()))
 
 
 def parse_state_tag(body: str) -> dict[str, Any] | None:
     """Parse the last valid ``<!-- csr:state ... -->`` tag from a comment body."""
     if not body:
         return None
-    cleaned_body = _strip_markdown_non_metadata(body)
     parsed: dict[str, Any] | None = None
-    for match in _STATE_TAG_RE.finditer(cleaned_body):
+    for match in _STATE_TAG_RE.finditer(_strip_markdown_non_metadata(body)):
         kv = dict(_KV_RE.findall(match.group(1)))
         if "round" not in kv or "commit" not in kv or "score" not in kv:
             continue
         try:
-            round_num = int(kv["round"])
-            version = int(kv.get("version", "1"))
+            round_num, version = int(kv["round"]), int(kv.get("version", "1"))
         except ValueError:
             continue
-        if round_num < 0 or version < 1:
-            continue
         commit = kv["commit"].strip()
-        if not commit:
-            continue
         score_match = _SCORE_RE.match(kv["score"].strip())
-        if not score_match:
+        if round_num < 0 or version < 1 or not commit or not score_match:
             continue
         parsed = {
             "version": version,
@@ -282,28 +294,27 @@ def parse_state_tag(body: str) -> dict[str, Any] | None:
             parsed["dismissed_ids"] = _parse_id_list(kv["dismissed"])
         if "addressed" in kv:
             parsed["addressed_ids"] = _parse_id_list(kv["addressed"])
-        if "history" in kv:
-            history: dict[int, str] = {}
-            for entry in kv["history"].split(","):
-                cleaned = entry.strip()
-                if not cleaned or ":" not in cleaned:
-                    continue
-                rnd_str, sha_str = cleaned.split(":", 1)
-                sha_clean = sha_str.strip()
-                if not sha_clean:
-                    continue
-                try:
-                    rnd_int = int(rnd_str.strip())
-                except ValueError:
-                    continue
-                if rnd_int >= 0:
-                    history[rnd_int] = sha_clean
-            if history:
-                parsed["history"] = dict(sorted(history.items()))
+        if "history" in kv and (hist := _parse_history_kv(kv["history"])):
+            parsed["history"] = hist
     return parsed
 
 
 _MAX_DETAIL_TOKEN_LEN = 32768
+
+
+def _norm_related_loc(
+    item: Any, f_key: str, s_key: str, e_key: str
+) -> tuple[str, int, int] | None:
+    if not isinstance(item, dict):
+        return None
+    path = _normalize_file_path(str(item.get(f_key) or ""))
+    s_raw, e_raw = item.get(s_key), item.get(e_key)
+    if not path or isinstance(s_raw, bool) or not isinstance(s_raw, int) or s_raw < 0:
+        return None
+    e_val = s_raw if (isinstance(e_raw, bool) or not isinstance(e_raw, int) or e_raw < 0) else e_raw
+    if s_raw > 0 and e_val > 0 and e_val < s_raw:
+        s_raw, e_val = e_val, s_raw
+    return path, s_raw, e_val
 
 
 def _encode_finding_detail(
@@ -312,44 +323,55 @@ def _encode_finding_detail(
     claim: str | None = None,
     suggested_fix: str | None = None,
     suggested_fix_code: str | None = None,
+    related_locations: list[dict[str, Any]] | None = None,
 ) -> str | None:
-    payload: dict[str, str] = {}
-    if title and title.strip():
-        payload["t"] = title.strip()
-    if claim and claim.strip():
-        payload["c"] = claim.strip()
-    if suggested_fix and suggested_fix.strip():
-        payload["f"] = suggested_fix.strip()
-    if suggested_fix_code and suggested_fix_code.strip():
-        payload["fc"] = suggested_fix_code
+    payload: dict[str, Any] = {}
+    for short_key, val, strip_val in (
+        ("t", title, True), ("c", claim, True), ("f", suggested_fix, True), ("fc", suggested_fix_code, False)
+    ):
+        if val and val.strip():
+            payload[short_key] = val.strip() if strip_val else val
+    if related_locations:
+        encoded_locs = [
+            {"f": p, "s": s, "e": e}
+            for loc in related_locations
+            if (norm := _norm_related_loc(loc, "file", "start_line", "end_line")) is not None
+            for p, s, e in (norm,)
+        ]
+        if encoded_locs:
+            payload["rl"] = encoded_locs
     if not payload:
         return None
     raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
 
 
-def _decode_finding_detail(token: str) -> dict[str, str]:
+def _decode_finding_detail(token: str) -> dict[str, Any]:
     cleaned = token.strip()
     if not cleaned or len(cleaned) > _MAX_DETAIL_TOKEN_LEN:
         return {}
     padded = cleaned + ("=" * (-len(cleaned) % 4))
     try:
-        raw = base64.urlsafe_b64decode(padded.encode("ascii"))
-        data = json.loads(raw.decode("utf-8"))
+        data = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
     except (ValueError, UnicodeDecodeError, TypeError):
         return {}
     if not isinstance(data, dict):
         return {}
-    out: dict[str, str] = {}
-    for short_key, full_key in (
-        ("t", "title"),
-        ("c", "claim"),
-        ("f", "suggested_fix"),
-        ("fc", "suggested_fix_code"),
-    ):
-        val = data.get(short_key)
-        if isinstance(val, str) and val.strip():
-            out[full_key] = val
+    out: dict[str, Any] = {
+        full_key: val
+        for short_key, full_key in (("t", "title"), ("c", "claim"), ("f", "suggested_fix"), ("fc", "suggested_fix_code"))
+        if isinstance(val := data.get(short_key), str) and val.strip()
+    }
+    raw_locs = data.get("rl")
+    if isinstance(raw_locs, list):
+        decoded_locs = [
+            {"file": p, "start_line": s, "end_line": e}
+            for item in raw_locs
+            if (norm := _norm_related_loc(item, "f", "s", "e")) is not None
+            for p, s, e in (norm,)
+        ]
+        if decoded_locs:
+            out["related_locations"] = decoded_locs
     return out
 
 
@@ -369,22 +391,18 @@ def encode_finding_tag(
     claim: str | None = None,
     suggested_fix: str | None = None,
     suggested_fix_code: str | None = None,
+    related_locations: list[dict[str, Any]] | None = None,
 ) -> str:
     """Encode a finding's identity metadata as an HTML comment tag."""
     if isinstance(round_num, bool) or not isinstance(round_num, int) or round_num < 0:
         raise ValueError(f"Invalid round_num: {round_num!r}")
-    fid_tok = _validate_tag_token("finding_id", finding_id)
-    fp_tok = _validate_tag_token("fp", fp)
-    sev_tok = _validate_tag_token("severity", severity).upper()
-    cat_tok = _validate_tag_token("category", category)
-    scope_tok = _validate_tag_token("scope", scope)
     parts = [
         "csr:finding version=1",
-        f"id={fid_tok}",
-        f"fp={fp_tok}",
-        f"severity={sev_tok}",
-        f"category={cat_tok}",
-        f"scope={scope_tok}",
+        f"id={_validate_tag_token('finding_id', finding_id)}",
+        f"fp={_validate_tag_token('fp', fp)}",
+        f"severity={_validate_tag_token('severity', severity).upper()}",
+        f"category={_validate_tag_token('category', category)}",
+        f"scope={_validate_tag_token('scope', scope)}",
         f"round={round_num}",
     ]
     if commit is not None and commit.strip():
@@ -409,10 +427,8 @@ def encode_finding_tag(
                 s_val, e_val = e_val, s_val
             parts.append(f"lines={s_val}-{e_val}")
     detail_tok = _encode_finding_detail(
-        title=title,
-        claim=claim,
-        suggested_fix=suggested_fix,
-        suggested_fix_code=suggested_fix_code,
+        title=title, claim=claim, suggested_fix=suggested_fix,
+        suggested_fix_code=suggested_fix_code, related_locations=related_locations,
     )
     if detail_tok:
         parts.append(f"detail={detail_tok}")
@@ -423,12 +439,10 @@ def parse_finding_tags(body: str) -> list[dict[str, Any]]:
     """Extract all valid ``<!-- csr:finding ... -->`` tags from a comment body."""
     if not body:
         return []
-    cleaned_body = _strip_markdown_non_metadata(body)
     results: list[dict[str, Any]] = []
-    for match in _FINDING_TAG_RE.finditer(cleaned_body):
+    for match in _FINDING_TAG_RE.finditer(_strip_markdown_non_metadata(body)):
         kv = dict(_KV_RE.findall(match.group(1)))
-        finding_id = kv.get("id", "").strip()
-        fp = kv.get("fp", "").strip()
+        finding_id, fp = kv.get("id", "").strip(), kv.get("fp", "").strip()
         if not finding_id or not fp:
             continue
         try:
@@ -439,8 +453,7 @@ def parse_finding_tags(body: str) -> list[dict[str, Any]]:
             round_num = int(kv.get("round", "1"))
         except ValueError:
             round_num = 1
-        if round_num < 0:
-            round_num = 1
+        round_num = 1 if round_num < 0 else round_num
         raw_sev = kv.get("severity", "P2").strip().upper()
         raw_scope = kv.get("scope", "in_diff").strip().lower()
         entry: dict[str, Any] = {
@@ -452,20 +465,13 @@ def parse_finding_tags(body: str) -> list[dict[str, Any]]:
             "scope": raw_scope if raw_scope in ("in_diff", "outside_diff") else "in_diff",
             "round": round_num,
         }
-        commit_val = kv.get("commit", "").strip()
-        if commit_val:
+        if commit_val := kv.get("commit", "").strip():
             entry["commit"] = commit_val
-        file_val = kv.get("file", "").strip()
-        if file_val:
+        if file_val := kv.get("file", "").strip():
             entry["file"] = urllib.parse.unquote(file_val)
-        lines_val = kv.get("lines", "").strip()
-        if lines_val:
-            lines_match = _LINES_RE.fullmatch(lines_val)
-            if lines_match:
-                entry["start_line"] = int(lines_match.group(1))
-                entry["end_line"] = int(lines_match.group(2))
-        detail_val = kv.get("detail", "").strip()
-        if detail_val:
+        if (lines_val := kv.get("lines", "").strip()) and (lm := _LINES_RE.fullmatch(lines_val)):
+            entry["start_line"], entry["end_line"] = int(lm.group(1)), int(lm.group(2))
+        if detail_val := kv.get("detail", "").strip():
             entry.update(_decode_finding_detail(detail_val))
         results.append(entry)
     return results
@@ -473,9 +479,7 @@ def parse_finding_tags(body: str) -> list[dict[str, Any]]:
 
 def has_outside_diff_tag(body: str) -> bool:
     """Return True if ``body`` carries the ``<!-- csr:outside-diff ... -->`` marker."""
-    if not body:
-        return False
-    return bool(_OUTSIDE_DIFF_TAG_RE.search(_strip_markdown_non_metadata(body)))
+    return bool(body and _OUTSIDE_DIFF_TAG_RE.search(_strip_markdown_non_metadata(body)))
 
 
 def is_csr_metadata_comment(body: str) -> bool:
@@ -483,11 +487,7 @@ def is_csr_metadata_comment(body: str) -> bool:
     if not body:
         return False
     cleaned = _strip_markdown_non_metadata(body)
-    return bool(
-        _STATE_TAG_RE.search(cleaned)
-        or _FINDING_TAG_RE.search(cleaned)
-        or _OUTSIDE_DIFF_TAG_RE.search(cleaned)
-    )
+    return bool(_STATE_TAG_RE.search(cleaned) or _FINDING_TAG_RE.search(cleaned) or _OUTSIDE_DIFF_TAG_RE.search(cleaned))
 
 
 def parse_dismiss_commands(body: str) -> list[tuple[str, str]]:
@@ -501,13 +501,10 @@ def parse_dismiss_commands(body: str) -> list[tuple[str, str]]:
         for m in _HTML_COMMENT_RE.finditer(stripped)
         if not any(s <= m.start() < e for s, e in code_spans)
     ]
-    cleaned = _mask_spans(stripped, comment_spans)
     commands: list[tuple[str, str]] = []
-    for match in _DISMISS_CMD_RE.finditer(cleaned):
+    for match in _DISMISS_CMD_RE.finditer(_mask_spans(stripped, comment_spans)):
         if any(s <= match.start() < e for s, e in code_spans):
             continue
-        finding_id = match.group(1).upper()
-        reason = match.group(2).strip()
-        if reason:
-            commands.append((finding_id, reason))
+        if reason := match.group(2).strip():
+            commands.append((match.group(1).upper(), reason))
     return commands

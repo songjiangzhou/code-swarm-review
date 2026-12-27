@@ -24,7 +24,7 @@ summary: 方案选型、L0–L4 五层单向 DAG、基线安全边界、可插�
 | :--- | :--- | :--- | :--- |
 | **L0 绝对叶子与契约** | `models.py`, `fingerprints.py`, `config_schema.py`, `scm/base.py` | 仅 L0 内部单向 | 绝对纯化：禁 `subprocess`/`os`/`shutil`/`importlib`/磁盘 IO/`datetime.now`；公开 `SerializableModel` 与 `Literal` 运行时枚举校验 |
 | **L1 底层边界与基础设施** | `git_ops.py`, `io_ops.py`, `config.py`, `worktree.py`, `memory_store.py`, `scm/__init__.py` | L0 + L1 底座 | `git` 子进程调用唯一收口于 `git_ops.py`；原子文件/JSON 读写收口于 `io_ops.py`；`shutil.rmtree` 收口于 `worktree.py`；`config.py` re-export L0 Schema 保持兼容 |
-| **L2 纯核心引擎** | `slicing_graph.py` → `slicer.py` → `state.py` → `scoring.py` / `review_comments.py` / `memory.py` → `renderer.py` | 仅 L0 + L2 有序子层 | 100% 离线确定性：禁依赖 L1/L3/L4，禁 `subprocess`/磁盘 IO/`datetime.now`，路径仅使用 `PurePosixPath` |
+| **L2 纯核心引擎** | `slicing_graph.py`, `slicer_tracks.py`, `pass2_ops.py` → `slicer.py` → `state.py` → `scoring.py` / `review_comments.py` / `memory.py` → `renderer.py` | 仅 L0 + L2 有序子层 | 100% 离线确定性：禁依赖 L1/L3/L4，禁 `subprocess`/磁盘 IO/`datetime.now`，路径仅使用 `PurePosixPath` |
 | **L3 外部平台适配层** | `scm/github_queries.py`, `scm/github.py`, `scm/intranet_template.py` | L0 + L1 + L3 | `gh` CLI 与其子进程严格隔离在 `scm/github.py`；禁止反向依赖 L2/L4 |
 | **L4 编排入口** | `cli.py`, `publish_ops.py`, `resolve_ops.py` | L0–L3 | 统一经 L1 边界完成 Git/IO 编排，禁止裸 `git` `subprocess` 与跨模块私有符号导入 |
 
@@ -36,7 +36,7 @@ summary: 方案选型、L0–L4 五层单向 DAG、基线安全边界、可插�
 
 - **提交入库文件（`.csr/`）**：`.csr/config.json`、`.csr/rules.md`、`.csr/noise-memory.json`。
 - **临时运行产物（`.gitignore` 忽略，存于主仓 `.csr/`）**：`.csr/worktrees/`、`.csr/runs/`、`.csr/feedback/`、`.csr/reports/`。
-- **基线读取红线**：在 `swarm-review` 全流程中，`.csr/config.json`（含 `auto_approve`、`strictness`、`ignore_patterns`）、`.csr/rules.md` 与 `.csr/noise-memory.json` **必须通过 `git show <base_sha>:.csr/...` 从 PR 基线分支读取**，严禁从 PR head 或临时 worktree 磁盘加载（防止 PR 篡改自身审查规则或放宽 `auto_approve`）。当 `base_sha` 已传入但目标文件在基线不存在时，返回安全默认值，绝不回退读工作区文件。
+- **基线读取红线**：在 `swarm-review` 全流程中，`.csr/config.json`（含 `auto_approve`、`strictness`、`ignore_patterns`、`constitution_files`、`auto_resolve_addressed`）、`.csr/rules.md`、基线正向宪法文件（如 `AGENTS.md`）与 `.csr/noise-memory.json` **必须通过 `git cat-file` 从 PR `base_sha` 读取**，严禁从 PR head 或临时 worktree 磁盘加载（防止 PR 篡改自身审查规则或放宽 `auto_approve`）。`memory_store.split_rules_md` 与 `config.load_base_constitution` 将正向规则与自动噪音抑制区块确定性分流。当 `base_sha` 已传入但目标文件在基线不存在时，返回安全默认值，绝不回退读工作区文件。
 - **插件安全**：加载外部 `scm.plugin_module` 时同样受基线配置约束；在 `base_sha` 拉取前拒绝执行未验证工作区插件，除非显式传入 `--trust-working-tree-plugin`。
 
 ## 4. 可插拔 SCM 适配层

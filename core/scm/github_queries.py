@@ -214,7 +214,6 @@ def validate_node_id(node_id: str, label: str = "node_id") -> str:
         raise ValueError(f"Invalid GitHub {label}: {node_id!r}")
     return node_id
 
-
 def validate_branch(branch: str) -> str:
     if (
         not isinstance(branch, str)
@@ -279,7 +278,6 @@ def reaction_to_graphql_enum(normalized_reaction: str) -> str:
     if normalized_reaction == "-1":
         return "THUMBS_DOWN"
     raise ValueError(f"Unsupported normalized reaction: {normalized_reaction!r}")
-
 
 def parse_json(raw: str, context: str) -> Any:
     try:

@@ -2,20 +2,17 @@
 
 from __future__ import annotations
 
-import posixpath
 import re
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any
 
 from core.fingerprints import (
-    compute_finding_fp,
     has_outside_diff_tag,
     is_csr_metadata_comment,
     parse_dismiss_commands,
     parse_finding_tags,
     parse_state_tag,
-    slugify_claim,
 )
 from core.models import (
     Pass1Finding,
@@ -26,10 +23,21 @@ from core.models import (
     ReviewThread,
     TrackedFinding,
 )
+from core.pass2_ops import (
+    apply_suggested_fix_refinement,
+    collect_merged_related_locations,
+    effective_candidate_fp,
+    expand_clustered_verdicts,
+    is_incremental_contract_break_p1,
+    merge_related_locations,
+    norm_dedup_category,
+    norm_dedup_file,
+    parse_related_locations_payload,
+    severity_rank,
+)
 
 OPEN_STATUSES: frozenset[str] = frozenset({"open", "still_open", "author_disputed_p0"})
 _VALID_SEVERITIES: frozenset[str] = frozenset({"P0", "P1", "P2"})
-_SEVERITY_ORDER: dict[str, int] = {"P0": 0, "P1": 1, "P2": 2}
 _FINDING_ID_NUM_RE = re.compile(r"^F-(\d+)$", re.IGNORECASE)
 _THUMBS_DOWN_TOKENS: frozenset[str] = frozenset({"-1", "thumbs_down"})
 _HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
@@ -329,6 +337,7 @@ def sync_review_state(
 
     records_by_id: dict[str, _FindingRecord] = {}
     summary_finding_ids: set[str] = set()
+    container_rel_ts: dict[str, str] = {}
 
     def _register_tag(
         tag: dict[str, Any],
@@ -337,10 +346,25 @@ def sync_review_state(
         thread: ReviewThread | None,
         single_tag_in_comment: bool,
         from_summary: bool = False,
+        is_container: bool = False,
     ) -> None:
         finding_id = tag["id"]
+        related_locations = parse_related_locations_payload(tag.get("related_locations"))
         if finding_id in records_by_id:
+            if is_container:
+                cand_ts = comment.created_at.strip()
+                prev_ts = container_rel_ts.get(finding_id)
+                if prev_ts is None or _should_replace_comment(cand_ts, prev_ts):
+                    existing_finding = records_by_id[finding_id].finding
+                    if related_locations:
+                        existing_finding.related_locations = merge_related_locations(existing_finding.related_locations, related_locations)
+                    tag_sev = str(tag.get("severity") or "").strip().upper()
+                    if tag_sev in _VALID_SEVERITIES and severity_rank(tag_sev) < severity_rank(existing_finding.severity):
+                        existing_finding.severity = tag_sev
+                    container_rel_ts[finding_id] = cand_ts
             return
+        if is_container:
+            container_rel_ts[finding_id] = comment.created_at.strip()
         if from_summary and tag["scope"].strip().lower() == "in_diff":
             summary_finding_ids.add(finding_id)
         if open_ids_from_state is None or finding_id in open_ids_from_state:
@@ -357,8 +381,7 @@ def sync_review_state(
                 start_line = thread.start_line if thread.start_line is not None else (thread.line or 0)
                 end_line = thread.line if thread.line is not None else start_line
             else:
-                start_line = int(tag.get("start_line") or 0)
-                end_line = int(tag.get("end_line") or start_line)
+                start_line, end_line = int(tag.get("start_line") or 0), int(tag.get("end_line") or tag.get("start_line") or 0)
         else:
             file_path = str(tag.get("file") or "")
             start_line = int(tag.get("start_line") or 0)
@@ -366,31 +389,19 @@ def sync_review_state(
         fallback_title = f"{tag['category']} ({finding_id})"
         tag_title = str(tag.get("title") or "").strip()
         title = tag_title or (_extract_title_from_body(comment.body, fallback_title) if single_tag_in_comment else fallback_title)
-        claim = str(tag.get("claim") or "")
-        suggested_fix = str(tag.get("suggested_fix") or "")
         raw_fix_code = tag.get("suggested_fix_code")
-        suggested_fix_code = raw_fix_code if isinstance(raw_fix_code, str) else None
         comment_url = (comment.url.strip() or None) if (thread is not None and comment.url) else None
         records_by_id[finding_id] = _FindingRecord(
             finding=TrackedFinding(
-                id=finding_id,
-                fp=tag["fp"],
-                file=file_path,
-                start_line=start_line,
-                end_line=end_line,
+                id=finding_id, fp=tag["fp"], file=file_path, start_line=start_line, end_line=end_line,
                 severity=tag["severity"] if tag.get("severity") in _VALID_SEVERITIES else "P2",
-                category=tag["category"],
-                title=title,
-                claim=claim,
+                category=tag["category"], title=title, claim=str(tag.get("claim") or ""),
                 diff_scope="outside_diff" if tag.get("scope") == "outside_diff" else "in_diff",
-                status=status,
-                round_introduced=tag["round"],
-                suggested_fix=suggested_fix,
-                suggested_fix_code=suggested_fix_code,
-                comment_url=comment_url,
+                status=status, round_introduced=tag["round"], suggested_fix=str(tag.get("suggested_fix") or ""),
+                suggested_fix_code=raw_fix_code if isinstance(raw_fix_code, str) else None,
+                comment_url=comment_url, related_locations=related_locations,
             ),
-            thread=thread,
-            root_comment=comment,
+            thread=thread, root_comment=comment,
         )
 
     # Scan inline review threads first so thread metadata takes precedence over folded summaries.
@@ -407,7 +418,10 @@ def sync_review_state(
         is_container = has_state or has_outside_diff_tag(comment.body)
         single = len(tags) == 1 and not is_container
         for tag in tags:
-            _register_tag(tag, comment, thread=None, single_tag_in_comment=single, from_summary=has_state)
+            _register_tag(
+                tag, comment, thread=None, single_tag_in_comment=single,
+                from_summary=has_state, is_container=is_container,
+            )
 
     # Harvest explicit `dismiss <ID>: <reason>` commands from non-metadata comments.
     commands_by_id: dict[str, list[_DismissCommand]] = {}
@@ -455,31 +469,14 @@ def sync_review_state(
     )
 
 
-def _norm_dedup_file(path: str) -> str:
-    cleaned = path.strip().replace("\\", "/")
-    if not cleaned:
-        return ""
-    norm = posixpath.normpath(cleaned.lstrip("/"))
-    return "" if norm == "." else norm
-
-
-def _norm_dedup_category(category: str) -> str:
-    norm = re.sub(r"[\s_]+", "-", category.strip().lower())
-    return re.sub(r"-+", "-", norm).strip("-")
-
-
-def _severity_rank(severity: str) -> int:
-    return _SEVERITY_ORDER.get(severity.strip().upper(), 99)
-
-
 def dedup_pass1_findings(findings: list[Pass1Finding]) -> list[Pass1Finding]:
     """Merge Pass 1 findings sharing file, category, and start line within 5 lines."""
     indexed = list(enumerate(findings))
     indexed.sort(
         key=lambda item: (
-            _severity_rank(item[1].severity),
-            _norm_dedup_file(item[1].file),
-            _norm_dedup_category(item[1].category),
+            severity_rank(item[1].severity),
+            norm_dedup_file(item[1].file),
+            norm_dedup_category(item[1].category),
             item[1].start_line,
             item[1].end_line,
             item[1].temp_id,
@@ -489,13 +486,13 @@ def dedup_pass1_findings(findings: list[Pass1Finding]) -> list[Pass1Finding]:
 
     kept: list[tuple[int, Pass1Finding]] = []
     for orig_idx, candidate in indexed:
-        cand_file = _norm_dedup_file(candidate.file)
-        cand_cat = _norm_dedup_category(candidate.category)
+        cand_file = norm_dedup_file(candidate.file)
+        cand_cat = norm_dedup_category(candidate.category)
         merged_idx: int | None = None
         for pos, (_, existing) in enumerate(kept):
             if (
-                _norm_dedup_file(existing.file) == cand_file
-                and _norm_dedup_category(existing.category) == cand_cat
+                norm_dedup_file(existing.file) == cand_file
+                and norm_dedup_category(existing.category) == cand_cat
                 and abs(candidate.start_line - existing.start_line) <= 5
             ):
                 merged_idx = pos
@@ -542,11 +539,12 @@ def apply_pass2_verdicts(
     incremental: bool,
     *,
     strictness: int = 2,
+    cluster_aliases: dict[str, str] | None = None,
 ) -> tuple[list[TrackedFinding], list[Pass2Verdict]]:
     """Apply Pass 2 filter-only verdicts and prior-finding status updates."""
     if isinstance(strictness, bool) or not isinstance(strictness, int) or strictness not in (1, 2, 3):
         raise ValueError(f"Expected strictness to be 1, 2, or 3, got {strictness!r}")
-    updated_findings: list[TrackedFinding] = [replace(f) for f in prior_state.findings]
+    updated_findings: list[TrackedFinding] = [replace(f, related_locations=list(f.related_locations)) for f in prior_state.findings]
     prior_by_id = {f.id: f for f in updated_findings}
 
     for fid, raw_status in prior_updates.items():
@@ -559,16 +557,23 @@ def apply_pass2_verdicts(
         elif norm_status == "still_open" and existing.status != "author_disputed_p0":
             existing.status = "still_open"
 
-    existing_open_fps = {f.fp for f in updated_findings if f.status in OPEN_STATUSES}
-    existing_dismissed_fps = {f.fp for f in updated_findings if f.status == "dismissed"}
+    existing_open_by_fp = {f.fp: f for f in updated_findings if f.status in OPEN_STATUSES}
+    existing_dismissed_by_fp = {f.fp: f for f in updated_findings if f.status == "dismissed"}
+    existing_dismissed_fps = set(existing_dismissed_by_fp)
+    existing_open_by_temp_id: dict[str, TrackedFinding] = {}
+    existing_dismissed_by_temp_id: dict[str, TrackedFinding] = {}
+    suppressed_temp_ids: dict[str, str] = {}
 
     pass1_by_id = {f.temp_id: f for f in pass1_findings}
+    explicit_verdict_ids = {v.temp_id for v in verdicts}
+    effective_verdicts = expand_clustered_verdicts(pass1_findings, verdicts, cluster_aliases, incremental=incremental)
+    auto_expanded_alias_ids = {v.temp_id for v in effective_verdicts if v.temp_id not in explicit_verdict_ids}
     next_id_num = _highest_finding_number(updated_findings)
     new_round = prior_state.round + 1
 
     validated_verdicts: list[Pass2Verdict] = []
     candidate_confirmed: list[tuple[int, Pass2Verdict, Pass1Finding]] = []
-    for orig_idx, verdict in enumerate(verdicts):
+    for orig_idx, verdict in enumerate(effective_verdicts):
         out_v = replace(
             verdict,
             verdict=verdict.verdict.strip().upper(),
@@ -583,8 +588,7 @@ def apply_pass2_verdicts(
             out_v.reason_code = "invented_by_pass2"
             out_v.finding_id = None
             out_v.rationale = _append_rationale(
-                out_v.rationale,
-                "[filter-only guard] temp_id absent from Pass 1 findings.",
+                out_v.rationale, "[filter-only guard] temp_id absent from Pass 1 findings."
             )
             continue
 
@@ -604,122 +608,110 @@ def apply_pass2_verdicts(
             out_v.severity = "P0"
             out_v.reason_code = None
             out_v.rationale = _append_rationale(
-                out_v.rationale,
-                f"[P0 guard] {reason_label} overridden; P0 findings cannot be suppressed.",
+                out_v.rationale, f"[P0 guard] {reason_label} overridden; P0 findings cannot be suppressed."
             )
 
-        # Incremental lock guard: verified P0 findings break the incremental lock.
-        if (
-            incremental
-            and out_v.verdict == "REJECTED"
-            and out_v.reason_code == "out_of_incremental_scope"
-            and out_v.severity == "P0"
-        ):
-            out_v.verdict = "CONFIRMED"
-            out_v.reason_code = None
-            out_v.rationale = _append_rationale(
-                out_v.rationale,
-                "[P0 guard] out_of_incremental_scope overridden for verified P0 finding.",
-            )
+        # Incremental lock guard: verified P0 findings and incremental-diff-triggered P1 contract breaks pass through.
+        if incremental and out_v.verdict == "REJECTED" and out_v.reason_code == "out_of_incremental_scope":
+            if out_v.severity == "P0":
+                out_v.verdict = "CONFIRMED"
+                out_v.reason_code = None
+                out_v.rationale = _append_rationale(
+                    out_v.rationale, "[P0 guard] out_of_incremental_scope overridden for verified P0 finding."
+                )
+            elif is_incremental_contract_break_p1(p1, out_v):
+                out_v.verdict = "CONFIRMED"
+                out_v.reason_code = None
+                out_v.rationale = _append_rationale(
+                    out_v.rationale,
+                    "[incremental contract-break guard] P1 outside_diff directly broken by incremental diff allowed.",
+                )
 
         if out_v.verdict != "CONFIRMED":
             continue
 
         # Critical-only strictness (level 3) suppresses P2 findings deterministically.
         if strictness >= 3 and out_v.severity == "P2":
-            out_v.verdict = "REJECTED"
-            out_v.reason_code = "below_strictness_threshold"
-            out_v.finding_id = None
+            out_v.verdict, out_v.reason_code, out_v.finding_id = "REJECTED", "below_strictness_threshold", None
+            suppressed_temp_ids[out_v.temp_id] = "below_strictness_threshold"
             out_v.rationale = _append_rationale(
-                out_v.rationale,
-                "[strictness=3] P2 finding suppressed under critical-only strictness.",
+                out_v.rationale, "[strictness=3] P2 finding suppressed under critical-only strictness."
             )
             continue
 
-        symbol = p1.evidence_symbols[0] if p1.evidence_symbols else ""
-        raw_fp = out_v.fp.strip() if isinstance(out_v.fp, str) else ""
-        if raw_fp and "-->" not in raw_fp and not any(ch.isspace() for ch in raw_fp):
-            fp = raw_fp
-        else:
-            fp = compute_finding_fp(p1.file, symbol, p1.category, slugify_claim(p1.title or p1.claim))
+        fp = effective_candidate_fp(p1, out_v)
         out_v.fp = fp
 
-        if fp in existing_dismissed_fps:
-            out_v.verdict = "REJECTED"
-            out_v.reason_code = "already_dismissed"
-            out_v.finding_id = None
+        if fp in existing_dismissed_by_fp:
+            out_v.verdict, out_v.reason_code, out_v.finding_id = "REJECTED", "already_dismissed", None
+            existing_dismissed_by_temp_id[out_v.temp_id] = existing_dismissed_by_fp[fp]
+            suppressed_temp_ids[out_v.temp_id] = "already_dismissed"
             continue
 
-        if fp in existing_open_fps:
+        if fp in existing_open_by_fp:
             out_v.verdict = "REJECTED"
             out_v.reason_code = "duplicate"
             out_v.finding_id = None
+            existing_open_by_temp_id[out_v.temp_id] = existing_open_by_fp[fp]
             continue
 
         candidate_confirmed.append((orig_idx, out_v, p1))
 
     # Deduplicate newly confirmed findings AFTER Pass 2 validation so a confirmed
     # overlapping finding is never falsely rejected as invented_by_pass2.
-    candidate_confirmed.sort(
-        key=lambda item: (
-            _severity_rank(item[1].severity),
-            item[1].temp_id,
-            item[0],
-        )
-    )
+    candidate_confirmed.sort(key=lambda item: (severity_rank(item[1].severity), item[1].temp_id, item[0]))
     kept_confirmed: list[tuple[int, Pass2Verdict, Pass1Finding]] = []
-    kept_fps: set[str] = set()
+    kept_fps: dict[str, str] = {}
+    dedup_redirect: dict[str, str] = {}
     for orig_idx, out_v, p1 in candidate_confirmed:
-        cand_file = _norm_dedup_file(p1.file)
-        cand_cat = _norm_dedup_category(p1.category)
-        is_dup = out_v.fp in kept_fps
-        winner_temp_id: str | None = None
-        if not is_dup:
+        cand_file = norm_dedup_file(p1.file)
+        cand_cat = norm_dedup_category(p1.category)
+        winner_temp_id: str | None = kept_fps.get(out_v.fp or "")
+        if winner_temp_id is None:
             for _, kept_v, kept_p1 in kept_confirmed:
                 if (
-                    _norm_dedup_file(kept_p1.file) == cand_file
-                    and _norm_dedup_category(kept_p1.category) == cand_cat
+                    norm_dedup_file(kept_p1.file) == cand_file
+                    and norm_dedup_category(kept_p1.category) == cand_cat
                     and abs(p1.start_line - kept_p1.start_line) <= 5
                 ):
-                    is_dup = True
                     winner_temp_id = kept_v.temp_id
                     break
-        if is_dup:
-            out_v.verdict = "REJECTED"
-            out_v.reason_code = "duplicate"
-            out_v.finding_id = None
-            if winner_temp_id is not None:
-                out_v.rationale = _append_rationale(
-                    out_v.rationale,
-                    f"[dedup] Overlapping confirmed finding; kept {winner_temp_id}.",
-                )
+        if winner_temp_id is not None:
+            out_v.verdict, out_v.reason_code, out_v.finding_id = "REJECTED", "duplicate", None
+            out_v.merged_into = winner_temp_id
+            dedup_redirect[out_v.temp_id] = winner_temp_id
+            out_v.rationale = _append_rationale(
+                out_v.rationale, f"[dedup] Overlapping confirmed finding; kept {winner_temp_id}."
+            )
             continue
-        kept_fps.add(out_v.fp or "")
+        kept_fps[out_v.fp or ""] = out_v.temp_id
         kept_confirmed.append((orig_idx, out_v, p1))
 
     kept_confirmed.sort(key=lambda item: item[0])
+    confirmed_by_temp_id: dict[str, TrackedFinding] = {}
     for _, out_v, p1 in kept_confirmed:
         next_id_num += 1
         finding_id = f"F-{next_id_num:03d}"
         out_v.finding_id = finding_id
 
-        updated_findings.append(
-            TrackedFinding(
-                id=finding_id,
-                fp=out_v.fp or "",
-                file=p1.file,
-                start_line=p1.start_line,
-                end_line=p1.end_line,
-                severity=out_v.severity,
-                category=p1.category,
-                title=p1.title,
-                claim=p1.claim,
-                diff_scope=p1.diff_scope,
-                status="open",
-                round_introduced=new_round,
-                suggested_fix=p1.suggested_fix,
-                suggested_fix_code=p1.suggested_fix_code,
-            )
+        tracked = TrackedFinding(
+            id=finding_id, fp=out_v.fp or "", file=p1.file,
+            start_line=p1.start_line, end_line=p1.end_line,
+            severity=out_v.severity, category=p1.category, title=p1.title, claim=p1.claim,
+            diff_scope=p1.diff_scope, status="open", round_introduced=new_round,
+            suggested_fix=p1.suggested_fix, suggested_fix_code=p1.suggested_fix_code,
         )
+        apply_suggested_fix_refinement(tracked, out_v)
+        confirmed_by_temp_id[out_v.temp_id] = tracked
+        updated_findings.append(tracked)
 
+    collect_merged_related_locations(
+        validated_verdicts, pass1_by_id, confirmed_by_temp_id, dedup_redirect,
+        cluster_aliases=cluster_aliases, auto_expanded_alias_ids=auto_expanded_alias_ids,
+        existing_open_by_temp_id=existing_open_by_temp_id,
+        existing_open_by_fp=existing_open_by_fp, existing_dismissed_fps=existing_dismissed_fps,
+        existing_dismissed_by_temp_id=existing_dismissed_by_temp_id,
+        suppressed_temp_ids=suppressed_temp_ids, updated_findings=updated_findings,
+        next_id_num=next_id_num, new_round=new_round, strictness=strictness,
+    )
     return updated_findings, validated_verdicts

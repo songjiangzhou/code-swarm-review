@@ -35,6 +35,8 @@ MODULE_LAYERS: dict[str, str] = {
     "core.scm": "L1",
     # L2: Pure deterministic engines (offline, zero IO/subprocess/wall-clock)
     "core.slicing_graph": "L2",
+    "core.slicer_tracks": "L2",
+    "core.pass2_ops": "L2",
     "core.slicer": "L2",
     "core.state": "L2",
     "core.review_comments": "L2",
@@ -62,6 +64,8 @@ ALLOWED_DOWNSTREAM: dict[str, frozenset[str]] = {
 # Intra-L2 unidirectional order (higher rank may depend on lower rank, never reverse).
 L2_ORDER: dict[str, int] = {
     "core.slicing_graph": 0,
+    "core.slicer_tracks": 0,
+    "core.pass2_ops": 0,
     "core.slicer": 1,
     "core.state": 2,
     "core.review_comments": 3,

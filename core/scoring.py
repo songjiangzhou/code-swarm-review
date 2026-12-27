@@ -275,6 +275,7 @@ def evaluate_auto_approve(
     open_findings: list[TrackedFinding],
     *,
     strictness: int = 2,
+    viewer_login: str | None = None,
 ) -> AutoApproveDecision:
     """Evaluate all security and policy guards before calling ``approve_pr``."""
     level = _validate_strictness(strictness)
@@ -290,6 +291,10 @@ def evaluate_auto_approve(
         reasons.append(f"PR state is {pr_info.state!r} (requires 'OPEN')")
     if pr_info.is_draft:
         reasons.append("PR is a draft")
+    norm_viewer = (viewer_login or "").strip().lower()
+    norm_author = pr_info.author_login.strip().lower()
+    if norm_viewer and norm_author and norm_viewer == norm_author:
+        reasons.append("skipped_self_pr: authenticated viewer is the PR author")
     cur_sha = current_head_sha.strip()
     pr_sha = pr_info.head_sha.strip()
     if not cur_sha or not pr_sha or cur_sha != pr_sha:

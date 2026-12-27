@@ -11,7 +11,7 @@
 
 - **`L0` 绝对叶子与契约**：`models.py`、`fingerprints.py`、`config_schema.py`、`scm/base.py`（仅允许 L0 内部单向依赖；物理纯化，严禁 `subprocess`/`os`/`shutil`/`importlib`/磁盘 IO/`datetime.now`）。
 - **`L1` 底层边界与基础设施**：`git_ops.py`、`io_ops.py`、`config.py`（loader + re-export L0 Schema）、`worktree.py`、`memory_store.py`、`scm/__init__.py`。`git` 子进程调用唯一收口于 `git_ops.py`，原子文件/JSON IO 收口于 `io_ops.py`，`shutil.rmtree` 收口于 `worktree.py`。
-- **`L2` 纯核心引擎**：`slicer.py` → `state.py` → `scoring.py` / `review_comments.py` / `memory.py` → `renderer.py`（仅允许依赖 L0 + L2 单向子层；100% 离线确定性，严禁依赖 L1/L3/L4、`subprocess`/磁盘 IO/`datetime.now`）。
+- **`L2` 纯核心引擎**：`slicing_graph.py`、`slicer_tracks.py`、`pass2_ops.py` → `slicer.py` → `state.py` → `scoring.py` / `review_comments.py` / `memory.py` → `renderer.py`（仅允许依赖 L0 + L2 单向子层；100% 离线确定性，严禁依赖 L1/L3/L4、`subprocess`/磁盘 IO/`datetime.now`）。
 - **`L3` 外部平台适配层**：`scm/github_queries.py`、`scm/github.py`、`scm/intranet_template.py`（仅允许依赖 L0 + L1 + L3；`gh` CLI 与其子进程严格隔离于 `scm/github.py`，禁止反向依赖 L2/L4）。
 - **`L4` 编排入口**：`cli.py`、`publish_ops.py`、`resolve_ops.py`（允许依赖 L0–L3；统一经 L1 边界调用，禁止裸 `git` `subprocess` 与跨模块私有导入）。
 

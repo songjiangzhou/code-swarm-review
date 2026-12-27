@@ -227,6 +227,25 @@ def _find_auto_rules_span(content: str) -> tuple[int, int] | None:
     return None
 
 
+def split_rules_md(rules_md: str) -> tuple[str, str]:
+    """Split ``.csr/rules.md`` into ``(manual_positive_md, auto_managed_md)``.
+
+    The manual positive section excludes ``<!-- csr:auto-rules:start/end -->`` so
+    Pass 1 can receive repository rules without historical noise-suppression bias,
+    while Pass 2 retains full visibility of the auto-managed suppression block.
+    """
+    if not rules_md or not rules_md.strip():
+        return "", ""
+    span = _find_auto_rules_span(rules_md)
+    if span is None:
+        return rules_md.strip(), ""
+    start_idx, end_idx = span
+    before = rules_md[:start_idx].strip()
+    after = rules_md[end_idx:].strip()
+    positive_parts = [part for part in (before, after) if part]
+    return "\n\n".join(positive_parts), rules_md[start_idx:end_idx].strip()
+
+
 def sync_auto_rules_md(rules_path: str, memory: NoiseMemory) -> str:
     """Update only the auto-managed block in ``rules_path`` without altering human rules."""
     target = Path(rules_path)

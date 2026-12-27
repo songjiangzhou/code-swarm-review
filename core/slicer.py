@@ -11,7 +11,13 @@ from functools import lru_cache
 from pathlib import PurePosixPath
 from typing import Any
 
-from core.models import DiffHunk, FileDiff, Slice, SliceManifest
+from core.models import DiffHunk, FileDiff, Slice, SliceManifest, SliceTrack
+from core.slicer_tracks import (
+    TRACK_ORDER,
+    classify_file_track,
+    consolidate_track_buckets,
+    resolve_track_soft_max_files,
+)
 from core.slicing_graph import (
     build_clustering_adjacency,
     merge_graph_edges,
@@ -993,46 +999,6 @@ def _pack_units_sequential(
     return buckets
 
 
-def _consolidate_buckets(
-    buckets: list[list[_DiffUnit]],
-    max_files: int,
-    max_lines: int,
-) -> list[list[_DiffUnit]]:
-    """Merge whole slice buckets when both fit together without breaking cohesion."""
-    merged: list[list[_DiffUnit]] = []
-    merged_files: list[set[str]] = []
-    merged_lines: list[int] = []
-    merged_oversized: list[bool] = []
-
-    for bucket in buckets:
-        b_files = {u.file_path for u in bucket}
-        b_lines = sum(u.diff_lines for u in bucket)
-        b_oversized = any(u.oversized_hunk for u in bucket)
-
-        placed = False
-        if not b_oversized:
-            for idx in range(len(merged)):
-                if merged_oversized[idx]:
-                    continue
-                if len(merged_files[idx] | b_files) > max_files:
-                    continue
-                if merged_lines[idx] + b_lines > max_lines:
-                    continue
-                merged[idx].extend(bucket)
-                merged_files[idx].update(b_files)
-                merged_lines[idx] += b_lines
-                placed = True
-                break
-
-        if not placed:
-            merged.append(list(bucket))
-            merged_files.append(b_files)
-            merged_lines.append(b_lines)
-            merged_oversized.append(b_oversized)
-
-    return merged
-
-
 def _build_graph_context(
     slice_files: set[str],
     normalized_edges: list[dict[str, Any]],
@@ -1155,71 +1121,83 @@ def build_slices(
         edge for edge in _normalize_edges(merged_edges)
         if not any(p in binary_seen or _is_ignored(p, ignore_patterns) for p in (edge["source_file"], edge["target_file"]))
     ]
-    adjacency = build_clustering_adjacency(normalized_edges, reviewable_files)
+    files_by_track: dict[SliceTrack, set[str]] = defaultdict(set)
+    for path in reviewable_files:
+        files_by_track[classify_file_track(path)].add(path)
 
-    file_weight: dict[str, float] = {
-        path: sum(neighbors.values()) for path, neighbors in adjacency.items()
-    }
-
-    # Connected components over reviewable files.
-    visited: set[str] = set()
-    coupled_components: list[tuple[float, list[str]]] = []
-    uncoupled_files: list[str] = []
-
-    for path in sorted(reviewable_files):
-        if path in visited:
+    buckets: list[tuple[SliceTrack, list[_DiffUnit]]] = []
+    for track in TRACK_ORDER:
+        track_files = files_by_track.get(track)
+        if not track_files:
             continue
-        queue = deque([path])
-        visited.add(path)
-        comp: list[str] = []
-        while queue:
-            node = queue.popleft()
-            comp.append(node)
-            for neighbor in sorted(adjacency.get(node, {})):
-                if neighbor not in visited:
-                    visited.add(neighbor)
-                    queue.append(neighbor)
-        comp.sort()
-        if len(comp) >= 2:
-            # Sum undirected edge weights once per pair inside the component.
-            comp_weight = (
-                sum(file_weight.get(node, 0.0) for node in comp) / 2.0
+
+        adjacency = build_clustering_adjacency(normalized_edges, track_files)
+        file_weight: dict[str, float] = {
+            path: sum(neighbors.values()) for path, neighbors in adjacency.items()
+        }
+
+        visited: set[str] = set()
+        coupled_components: list[tuple[float, list[str]]] = []
+        uncoupled_files: list[str] = []
+
+        for path in sorted(track_files):
+            if path in visited:
+                continue
+            queue = deque([path])
+            visited.add(path)
+            comp: list[str] = []
+            while queue:
+                node = queue.popleft()
+                comp.append(node)
+                for neighbor in sorted(adjacency.get(node, {})):
+                    if neighbor not in visited:
+                        visited.add(neighbor)
+                        queue.append(neighbor)
+            comp.sort()
+            if len(comp) >= 2:
+                comp_weight = sum(file_weight.get(node, 0.0) for node in comp) / 2.0
+                coupled_components.append((comp_weight, comp))
+            else:
+                uncoupled_files.append(comp[0])
+
+        coupled_components.sort(key=lambda item: (-item[0], item[1]))
+        for _, comp in coupled_components:
+            comp_units = [u for p in comp for u in units_by_file[p]]
+            comp_lines = sum(u.diff_lines for u in comp_units)
+            eff_max_files = resolve_track_soft_max_files(track, max_files, len(comp), comp_lines)
+            if len(comp) > eff_max_files or comp_lines > max_lines:
+                sub_comps = partition_large_component(comp, adjacency, max_files=eff_max_files, force=True)
+            else:
+                sub_comps = [comp]
+            for sub_comp in sub_comps:
+                sub_units = [u for p in sub_comp for u in units_by_file[p]]
+                for packed in _pack_units_for_component(
+                    sub_units, adjacency, file_weight, eff_max_files, max_lines
+                ):
+                    buckets.append((track, packed))
+
+        uncoupled_by_dir: dict[str, list[_DiffUnit]] = defaultdict(list)
+        for path in sorted(uncoupled_files):
+            uncoupled_by_dir[_parent_dir(path)].extend(units_by_file[path])
+        for parent in sorted(uncoupled_by_dir):
+            dir_units = sorted(
+                uncoupled_by_dir[parent],
+                key=lambda u: (u.file_path, u.unit_index),
             )
-            coupled_components.append((comp_weight, comp))
-        else:
-            uncoupled_files.append(comp[0])
+            for packed in _pack_units_sequential(dir_units, max_files, max_lines):
+                buckets.append((track, packed))
 
-    coupled_components.sort(key=lambda item: (-item[0], item[1]))
-
-    buckets: list[list[_DiffUnit]] = []
-    for _, comp in coupled_components:
-        comp_units = [u for p in comp for u in units_by_file[p]]
-        if len(comp) > max_files or sum(u.diff_lines for u in comp_units) > max_lines:
-            sub_comps = partition_large_component(comp, adjacency, max_files=max_files, force=True)
-        else:
-            sub_comps = [comp]
-        for sub_comp in sub_comps:
-            sub_units = [u for p in sub_comp for u in units_by_file[p]]
-            buckets.extend(
-                _pack_units_for_component(
-                    sub_units, adjacency, file_weight, max_files, max_lines
-                )
-            )
-
-    uncoupled_by_dir: dict[str, list[_DiffUnit]] = defaultdict(list)
-    for path in sorted(uncoupled_files):
-        uncoupled_by_dir[_parent_dir(path)].extend(units_by_file[path])
-    for parent in sorted(uncoupled_by_dir):
-        dir_units = sorted(
-            uncoupled_by_dir[parent],
-            key=lambda u: (u.file_path, u.unit_index),
-        )
-        buckets.extend(_pack_units_sequential(dir_units, max_files, max_lines))
-
-    consolidated = _consolidate_buckets(buckets, max_files, max_lines)
+    consolidated = consolidate_track_buckets(
+        buckets,
+        get_file=lambda u: u.file_path,
+        get_lines=lambda u: u.diff_lines,
+        is_oversized=lambda u: u.oversized_hunk,
+        max_files=max_files,
+        max_lines=max_lines,
+    )
 
     slices: list[Slice] = []
-    for idx, bucket in enumerate(consolidated, start=1):
+    for idx, (track, bucket) in enumerate(consolidated, start=1):
         ordered_units = sorted(bucket, key=lambda u: (u.file_path, u.unit_index))
         slice_files = sorted({u.file_path for u in ordered_units})
         slice_hunks = [h for u in ordered_units for h in u.hunks]
@@ -1233,6 +1211,7 @@ def build_slices(
                 hunks=slice_hunks,
                 graph_context=_build_graph_context(set(slice_files), normalized_edges),
                 oversized_hunk=slice_oversized,
+                track=track,
             )
         )
 

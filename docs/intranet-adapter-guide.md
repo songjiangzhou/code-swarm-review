@@ -44,13 +44,11 @@ def __init__(self, repo_root: str, options: dict[str, Any] | None = None) -> Non
 | `supports_inline_comments` | 通过 `post_inline_comments` 发布行内评论，通过 `list_review_threads` / `reply_review_thread` 读写审阅线程 | `post_inline_comments` / 渲染器将行内发现按文件与行号折叠进顶层总结评论，同时完整保留 `<!-- csr:finding ... -->` 指纹；`pr-comment-resolver` 自动降级走顶层评论读取与 `post_pr_comment` 回复 |
 | `supports_suggestions` | 使用平台原生的 `suggestion` 代码建议块 | 降级为标准的普通围栏代码块（不带语言标记） |
 | `supports_reactions` | 读取评论上的 `+1`/`-1` 表情反应，并支持通过 `add_comment_reaction` 写入 `+1`/`-1` | 反馈同步退化为依赖 `dismiss <ID>: <reason>` 与提交 diff；`apply-reactions` 自动降级为线程回复或顶层评论记录 `[👍 采纳]`/`[👎 不采纳]` |
-| `supports_thread_resolution` | 读取线程 resolved/outdated 状态，并支持通过 `resolve_review_thread` 标记已解决 | 审查同步退化为依赖回复、diff 与 `<!-- csr:state ... -->`；`resolve-comments` 自动降级为发布已修复说明回复 |
+| `supports_thread_resolution` | 读取线程 resolved/outdated 状态，并支持通过 `resolve_review_thread` 标记已解决（`resolve-comments` 及启用 `auto_resolve_addressed: true` 时的 `publish` 均复用该接口） | 审查同步退化为依赖回复、diff 与 `<!-- csr:state ... -->`；`resolve-comments` 自动降级为发布已修复说明回复 |
 | `supports_comment_edit` | 通过 `existing_comment_id` 原地更新顶层总结与 Outside-Diff 评论 | `post_pr_comment` 每轮发布新的顶层评论；状态同步自动读取最新的 `<!-- csr:state ... -->` 评论 |
-| `supports_approve` | 当评分达到 `5/5` 且满足全部策略护栏时调用 `approve_pr` | 干净跳过 `approve_pr`，但仍正常发布 `5/5` 可合并结论 |
+| `supports_approve` | 当评分达到 `5/5` 且满足全部策略护栏时调用 `approve_pr`（若适配器覆盖了 `get_viewer_login` 且认证用户为 PR 作者本人，将优雅跳过并记录 `skipped_self_pr`） | 干净跳过 `approve_pr`，但仍正常发布 `5/5` 可合并结论 |
 
-## 3. 使用 `SCMAdapterContractMixin` 校验适配器契约
-
-> **写回方法向后兼容**：`add_comment_reaction`、`reply_review_thread` 与 `resolve_review_thread` 在 `SCMAdapter` 基类中提供了默认抛出 `SCMError` 的实现，现有仅实现原 9 个抽象方法的零 Fork 内网插件无需立即改动即可继续运行；如需支持 `pr-comment-resolver` 原生点赞/点踩、线程回复或 resolve，按能力开关覆写对应方法即可。
+> **可选与写回方法向后兼容**：`get_viewer_login()`（默认返回 `None`）以及写回方法 `add_comment_reaction`、`reply_review_thread`、`resolve_review_thread`（默认抛出 `SCMError`）均在 `SCMAdapter` 基类中提供了非抽象默认实现，现有仅实现原 9 个抽象方法的零 Fork 内网插件无需立即改动即可继续运行；如需支持自审预检、`auto_resolve_addressed` 或 `pr-comment-resolver` 原生点赞/点踩、线程回复与 resolve，按能力开关覆写对应方法即可。
 
 复用 [`SCMAdapterContractMixin`](../tests/test_scm_contract.py) 验证 PR 元数据归一化、head 拉取与区间 diff、评论指纹往返解析、已合并 PR 日期窗口过滤、写回反应/回复/线程 resolve 以及平台能力降级：
 
