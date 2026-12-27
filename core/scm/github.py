@@ -8,6 +8,7 @@ from collections.abc import Callable
 from datetime import datetime, timedelta
 from typing import Any
 
+from core.git_ops import run_git
 from core.models import (
     InlineComment,
     PRComment,
@@ -105,16 +106,21 @@ class GitHubAdapter(SCMAdapter):
         return self._CAPABILITIES
 
     def _default_runner(self, args: list[str], stdin_text: str | None = None) -> str:
-        cwd = None if (args and args[0] == "git" and "-C" in args[1:3]) else self.repo_root
-        proc = subprocess.run(
-            args,
-            input=stdin_text,
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
+        if args and args[0] == "git":
+            if len(args) >= 3 and args[1] == "-C":
+                proc = run_git(args[2], args[3:], errors="replace", input_text=stdin_text)
+            else:
+                proc = run_git(self.repo_root, args[1:], errors="replace", input_text=stdin_text)
+        else:
+            proc = subprocess.run(
+                args,
+                input=stdin_text,
+                cwd=self.repo_root,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout or "").strip()
             raise SCMError(
@@ -274,6 +280,16 @@ class GitHubAdapter(SCMAdapter):
         if not _SHA_RE.match(sha):
             raise SCMError(f"git rev-parse returned invalid SHA for {local_ref}: {sha!r}")
         return sha
+
+    def fetch_commit(self, repo_root: str, sha: str) -> bool:
+        if not isinstance(repo_root, str) or not repo_root.strip():
+            raise ValueError(f"Invalid repo_root: {repo_root!r}")
+        target = _validate_sha(sha, "sha")
+        try:
+            self._run(["git", "-C", repo_root, "fetch", "--no-tags", "origin", target])
+            return True
+        except SCMError:
+            return False
 
     def get_pr_diff(
         self,
