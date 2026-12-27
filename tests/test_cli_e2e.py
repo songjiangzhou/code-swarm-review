@@ -5823,6 +5823,242 @@ class TestCLIEndToEnd(unittest.TestCase):
             self.assertEqual(by_id["F-002"].status, "dismissed")
             self.assertEqual(by_id["F-003"].status, "open")
 
+    def test_slice_cli_writes_compact_per_slice_files_and_cleans_stale(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run_dir = root / "run"
+            run_dir.mkdir()
+            diff_file = run_dir / "pr.diff"
+            diff_file.write_text(
+                "\n".join(
+                    [
+                        "diff --git a/src/a.py b/src/a.py",
+                        "--- a/src/a.py",
+                        "+++ b/src/a.py",
+                        "@@ -1,1 +1,3 @@",
+                        " x = 1",
+                        "+y = 2",
+                        "+z = 3",
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            edges_file = run_dir / "edges.json"
+            edges_file.write_text("[]\n", encoding="utf-8")
+            slices_out = run_dir / "slices.json"
+
+            proc = _run_cli(
+                "slice",
+                "--diff-file",
+                str(diff_file),
+                "--out",
+                str(slices_out),
+                "--graph-edges",
+                str(edges_file),
+                "--repo-root",
+                str(root),
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            stdout_data = json.loads(proc.stdout)
+            self.assertEqual(stdout_data["slice_count"], 1)
+            self.assertEqual(stdout_data["total_diff_lines"], 2)
+            self.assertEqual(Path(stdout_data["slice_dir"]).resolve(), (run_dir / "slices").resolve())
+            self.assertEqual(len(stdout_data["slices"]), 1)
+            idx_item = stdout_data["slices"][0]
+            self.assertEqual(
+                set(idx_item.keys()),
+                {"slice_id", "path", "file_count", "diff_lines"},
+            )
+            self.assertEqual(idx_item["slice_id"], "slice-01")
+            self.assertEqual(idx_item["file_count"], 1)
+            self.assertEqual(idx_item["diff_lines"], 2)
+
+            per_slice_path = Path(idx_item["path"])
+            self.assertTrue(per_slice_path.is_file())
+            raw_compact = per_slice_path.read_text(encoding="utf-8")
+            self.assertEqual(len(raw_compact.splitlines()), 1)
+            manifest = json.loads(slices_out.read_text(encoding="utf-8"))
+            self.assertEqual(json.loads(raw_compact), manifest["slices"][0])
+
+            # Seed stale slice, unrelated file, and symlink; rerun with empty diff.
+            slice_dir = run_dir / "slices"
+            stale_file = slice_dir / "slice-99.json"
+            stale_file.write_text("{}\n", encoding="utf-8")
+            keep_file = slice_dir / "keep.txt"
+            keep_file.write_text("keep\n", encoding="utf-8")
+            outside_target = root / "outside.json"
+            outside_target.write_text('{"safe":true}\n', encoding="utf-8")
+            sym_slice = slice_dir / "slice-88.json"
+            sym_slice.symlink_to(outside_target)
+
+            empty_diff = run_dir / "empty.diff"
+            empty_diff.write_text("", encoding="utf-8")
+            proc_empty = _run_cli(
+                "slice",
+                "--diff-file",
+                str(empty_diff),
+                "--out",
+                str(slices_out),
+                "--graph-edges",
+                str(edges_file),
+                "--repo-root",
+                str(root),
+            )
+            self.assertEqual(proc_empty.returncode, 0, proc_empty.stderr)
+            empty_stdout = json.loads(proc_empty.stdout)
+            self.assertEqual(empty_stdout["slice_count"], 0)
+            self.assertEqual(empty_stdout["slices"], [])
+            self.assertFalse(per_slice_path.exists())
+            self.assertFalse(stale_file.exists())
+            self.assertTrue(keep_file.is_file())
+            self.assertTrue(sym_slice.is_symlink())
+            self.assertTrue(outside_target.is_file())
+
+    def test_slice_cli_rejects_symlink_slice_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run_dir = root / "run"
+            run_dir.mkdir()
+            external_dir = root / "external"
+            external_dir.mkdir()
+            (run_dir / "slices").symlink_to(external_dir)
+
+            diff_file = run_dir / "pr.diff"
+            diff_file.write_text(
+                "diff --git a/src/a.py b/src/a.py\n--- /dev/null\n+++ b/src/a.py\n@@ -0,0 +1,2 @@\n+a = 1\n+b = 2\n",
+                encoding="utf-8",
+            )
+            edges_file = run_dir / "edges.json"
+            edges_file.write_text("[]\n", encoding="utf-8")
+            slices_out = run_dir / "slices.json"
+            existing_manifest = '{"previous": true}\n'
+            slices_out.write_text(existing_manifest, encoding="utf-8")
+
+            proc = _run_cli(
+                "slice",
+                "--diff-file",
+                str(diff_file),
+                "--out",
+                str(slices_out),
+                "--graph-edges",
+                str(edges_file),
+                "--repo-root",
+                str(root),
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("symlink", proc.stderr.lower())
+            self.assertEqual(list(external_dir.iterdir()), [])
+            self.assertEqual(slices_out.read_text(encoding="utf-8"), existing_manifest)
+
+    def test_slice_cli_preserves_manifest_when_slice_dir_is_non_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run_dir = root / "run"
+            run_dir.mkdir()
+            (run_dir / "slices").write_text("not a dir\n", encoding="utf-8")
+
+            diff_file = run_dir / "pr.diff"
+            diff_file.write_text(
+                "diff --git a/src/a.py b/src/a.py\n--- /dev/null\n+++ b/src/a.py\n@@ -0,0 +1,2 @@\n+a = 1\n+b = 2\n",
+                encoding="utf-8",
+            )
+            edges_file = run_dir / "edges.json"
+            edges_file.write_text("[]\n", encoding="utf-8")
+            slices_out = run_dir / "slices.json"
+            existing_manifest = '{"previous": true}\n'
+            slices_out.write_text(existing_manifest, encoding="utf-8")
+
+            proc = _run_cli(
+                "slice",
+                "--diff-file",
+                str(diff_file),
+                "--out",
+                str(slices_out),
+                "--graph-edges",
+                str(edges_file),
+                "--repo-root",
+                str(root),
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("non-directory", proc.stderr.lower())
+            self.assertEqual(slices_out.read_text(encoding="utf-8"), existing_manifest)
+
+    def test_slice_cli_reads_slicer_config_from_base_sha_ignoring_head_tampering(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _git(repo, "init")
+            _git(repo, "config", "user.email", "test@example.com")
+            _git(repo, "config", "user.name", "Test")
+            cfg_dir = repo / ".csr"
+            cfg_dir.mkdir()
+            (cfg_dir / "config.json").write_text(
+                json.dumps(
+                    {
+                        "slicer": {
+                            "max_files": 2,
+                            "max_lines": 20,
+                            "tail_slack_lines": 0,
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "base")
+            base_sha = _git(repo, "rev-parse", "HEAD").strip()
+
+            # Tamper working tree config to huge limits (simulating untrusted PR head).
+            (cfg_dir / "config.json").write_text(
+                json.dumps(
+                    {
+                        "slicer": {
+                            "max_files": 99,
+                            "max_lines": 99999,
+                            "tail_slack_lines": 500,
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            diff_parts = []
+            for idx in range(5):
+                body = "\n".join(f"+line_{idx}_{j}" for j in range(10))
+                diff_parts.append(
+                    f"diff --git a/src/f{idx}.py b/src/f{idx}.py\n"
+                    f"--- /dev/null\n"
+                    f"+++ b/src/f{idx}.py\n"
+                    f"@@ -0,0 +1,10 @@\n"
+                    f"{body}\n"
+                )
+            diff_file = repo / "pr.diff"
+            diff_file.write_text("".join(diff_parts), encoding="utf-8")
+            edges_file = repo / "edges.json"
+            edges_file.write_text("[]\n", encoding="utf-8")
+            slices_out = repo / "slices.json"
+
+            proc = _run_cli(
+                "slice",
+                "--diff-file",
+                str(diff_file),
+                "--out",
+                str(slices_out),
+                "--graph-edges",
+                str(edges_file),
+                "--repo-root",
+                str(repo),
+                "--base-sha",
+                base_sha,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            stdout_data = json.loads(proc.stdout)
+            self.assertGreaterEqual(stdout_data["slice_count"], 3)
+            manifest = json.loads(slices_out.read_text(encoding="utf-8"))
+            for slc in manifest["slices"]:
+                self.assertLessEqual(len(slc["files"]), 2)
+                self.assertLessEqual(slc["diff_lines"], 20)
+
 
 if __name__ == "__main__":
     unittest.main()

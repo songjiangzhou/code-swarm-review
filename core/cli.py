@@ -26,7 +26,7 @@ from core.git_ops import (
     resolve_default_branch_sha,
     validate_sha,
 )
-from core.io_ops import read_json_file, read_text_file, write_json_file
+from core.io_ops import read_json_file, read_text_file, write_json_file, write_slice_files
 from core.memory import (
     compute_adoption_evidence,
     render_daily_digest,
@@ -375,18 +375,14 @@ def _cmd_slice(args: argparse.Namespace) -> int:
         elif isinstance(raw_edges, dict) and isinstance(raw_edges.get("edges"), list):
             graph_edges = raw_edges["edges"]
         else:
-            raise ValueError(
-                f"Expected JSON array or {{'edges': [...]}} in {args.graph_edges}"
-            )
+            raise ValueError(f"Expected JSON array or {{'edges': [...]}} in {args.graph_edges}")
     elif not args.allow_no_graph:
         raise ValueError(
             "--graph-edges is required for graph-backed slicing "
             "(pass --allow-no-graph to explicitly fall back to directory-proximity slicing)."
         )
     else:
-        no_graph_warning = (
-            "Graph context unavailable (--allow-no-graph): sliced by directory proximity only."
-        )
+        no_graph_warning = "Graph context unavailable (--allow-no-graph): sliced by directory proximity only."
 
     file_outlines: dict[str, list[dict[str, Any]]] | None = None
     if args.outlines:
@@ -409,18 +405,17 @@ def _cmd_slice(args: argparse.Namespace) -> int:
         file_outlines=file_outlines,
         ignore_patterns=config.ignore_patterns,
         co_change_edges=co_change_edges,
+        max_files=config.slicer.max_files,
+        max_lines=config.slicer.max_lines,
+        tail_slack_lines=config.slicer.tail_slack_lines,
     )
     if no_graph_warning:
         manifest.warnings.append(no_graph_warning)
     out_path = Path(args.out).resolve()
-    _write_json(out_path, to_dict(manifest))
-    _emit_json(
-        {
-            "out_path": str(out_path),
-            "slice_count": len(manifest.slices),
-            "total_diff_lines": manifest.total_diff_lines,
-        }
-    )
+    manifest_dict = to_dict(manifest)
+    slice_dir, slice_index = write_slice_files(out_path, manifest_dict["slices"])
+    _write_json(out_path, manifest_dict)
+    _emit_json({"out_path": str(out_path), "slice_dir": str(slice_dir), "slice_count": len(manifest.slices), "total_diff_lines": manifest.total_diff_lines, "slices": slice_index})
     return 0
 
 

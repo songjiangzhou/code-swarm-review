@@ -30,14 +30,15 @@ summary: Skill 1 四阶段管线、临时 Git Worktree 隔离、图耦合切片�
 
 `core/slicer.py` 强制执行以下不可突破的不变量（严禁由 LLM 手工按模块估算切片）：
 
-- **硬容量上限**：每个 slice 严格满足 `1 <= len(files) <= 10` **且** `1 <= diff_lines <= 499`（仅统计 hunk 内 `+` 与 `-` 变更行，不含 `+++`/`---` 文件头；图上下文以紧凑符号/调用者引用挂载，由 Pass 1 按需调用 `get_code_snippet` 读取）。
+- **硬容量上限与尾部弹性**：每个 slice 严格满足基线 `config.slicer` 配置边界——默认 `1 <= len(files) <= 15`、目标 `max_lines = 499`（仅计 hunk 内 `+`/`-` 行），叠加 `tail_slack_lines = 50` 尾部弹性缓冲，确定性硬天花板为 `max_lines + tail_slack_lines`（默认 `549` 行；设为 `0` 时严格不超过 `max_lines`）。图上下文仍以紧凑引用挂载，由 Pass 1 按需调用 `get_code_snippet` 读取。
 - **忽略与特殊文件过滤**：基于 `base_sha` 的 `ignore_patterns` 过滤 lockfile、生成产物、压缩资源与二进制文件；纯重命名或全忽略 diff 返回空切片列表且不崩溃。
-- **图耦合与分轨优先装箱（多信号融合 + `core/slicer_tracks.py`）**：
-  - **轨道隔离与软上限**：将 `production`、`test`、`docs` 文件分轨隔离（不跨轨混桶，同时保留完整 `graph_context.external_neighbors`）；对高密度核心生产连通分量（`> 5` 文件且 `>= 250` 行）启用 `<= 5` 文件的软上限避免核心逻辑过载，并在同轨内通过 best-fit 自动吸收 `< 30` 行的碎尾切片以消除低效单文件子代理。
+- **图耦合、分轨与亲和度风险隔离装箱（`core/slicing_graph.py` + `core/slicer_tracks.py` + `core/slicer_packing.py`）**：
+  - **轨道隔离与软上限**：将 `production`、`test`、`docs` 文件分轨隔离（不跨轨混桶，同时保留完整 `graph_context.external_neighbors`）；对高密度核心生产连通分量（`> 5` 文件且 `>= 250` 行）启用 `<= 5` 文件的软上限避免核心逻辑过载，并在同轨内自动吸收 `< 30` 行的微尾切片以消除低效碎块子代理。
   - **静态图 + `base_sha` Git Co-Change 融合**：基于 `graph_edges.json`（`CALLS`/`IMPORTS`/`USES`/`TESTS` 等静态边）与 `--base-sha` 前历史提交（`core/git_ops.py:read_commit_file_history` 自动过滤 merge 提交与 `> 50` 文件批量格式化提交）计算的时间衰减 Jaccard 归一化 `CO_CHANGE` 边（`core/slicing_graph.py:build_co_change_edges`），构建轨道内无向加权文件耦合图（可用 `--no-co-change` 禁用，无 Git 历史时安全降级）。
   - **Hub 阻尼 2-hop 虚拟聚类边**：`core/slicing_graph.py:build_clustering_adjacency` 对共享同一未改动外部邻居的文件构造阻尼系数为 `two_hop_decay / log2(deg + 1)` 的 2-hop 虚拟边，仅当外部节点在可审查文件中的连接度处于 `[2, max_hub_degree]`（默认 `max_hub_degree=8`）时生效，防止公共工具文件触发全 PR 粘连；虚拟边仅参与聚类装箱，绝不写入 `slice.graph_context.edges`。
-  - **大连通分量确定性社区切分与装箱**：按连通分量总权重降序处理；当连通分量超出轨道有效文件上限或 `max_lines`（`499`）时，`core/slicing_graph.py:partition_large_component` 采用确定性加权模块度贪心移动（Louvain Phase 1 + 字典序最小规范成员平局决胜）切分为紧耦合子社区再贪心装箱；无耦合文件按目录邻近度装箱。
-- **单文件超限拆分**：单文件 `diff_lines >= 500` 时，先按连续 hunk 组切分至 `< 500` 行；若单个不可分 hunk 仍超限（如新建超大文件），优先按 `outlines.json` 中的函数/类起始行切分，否则按固定行块切分并标记 `oversized_hunk: true`，同时保证变更行总数守恒。
+  - **大连通分量社区切分与亲和度风险隔离合并**：按连通分量总权重降序处理，超限时经 `partition_large_component`（确定性加权模块度贪心移动）切分再由 `pack_units_for_component` 贪心装箱，无耦合文件按目录与根目录高危分组装箱；随后经 `consolidate_buckets` 在同轨内执行亲和度 Best-Fit 合并——仅锁定大块 `oversized_hunk`（`> max_lines // 2`）而放行小尾块，按软上限合规、共享目录深度、同风险等级与紧凑度择优，阻止高危（`HIGH`/`CRITICAL`）切片与无关跨目录低危桶混拼，且任一方为微尾块（`<= tail_slack_lines`）时允许合并至硬天花板。
+- **单文件超限拆分与尾块回并**：单文件 `diff_lines > max_lines + tail_slack_lines` 时，先按连续 hunk 组切分并在末尾两块合计不超硬天花板时回并；单个超大 hunk 优先按 `outlines.json` 函数/类边界切分（否则按固定行块切分）并同样对微尾块做回并，标记 `oversized_hunk: true` 且严格保证变更行总数守恒。
+- **紧凑单切片落盘与零复写分发**：`core.cli slice` 先安全校验并落盘同级 `slices/<slice_id>.json` 无缩进紧凑 JSON（拒绝符号链接/非目录并清理旧 `slice-*.json` 常规残留），成功后再写出聚合 `slices.json`，并在 stdout 输出轻量 `slices` 路径索引，避免协调者读取并复写全量 diff。
 - **无图快速失败**：默认未提供 `--graph-edges` 时 `core.cli slice` 直接非零退出；仅在人工显式批准并传入 `--allow-no-graph` 时降级为目录邻近度切片，并在 `slices.json` 与 PR 总结中打印可见警告。
 
 ## 4. Pass 1 与 Pass 2 职责隔离

@@ -17,7 +17,7 @@ description: Use when 需要审查 Pull Request 或 Merge Request、在作者修
 ## 核心架构约束
 
 - **SCM 平台解耦**：一切 Git 托管平台操作必须通过 `python3 -m core.cli`（`SCMAdapter`）完成。严禁硬编码 `gh` 命令或私自执行临时 `git fetch` / `git worktree` 命令。
-- **确定性切片硬边界**：`python3 -m core.cli slice` 确定性强制每个切片满足 `<= 10` 个文件且 `< 500` 行变更（`max_lines=499`）。严禁按业务模块手工拆分或估算切片。
+- **确定性切片硬边界**：`python3 -m core.cli slice` 确定性强制每个切片满足基线 `config.slicer` 上限（默认 `<= 15` 个文件、目标 `<= 499` 行且含 `50` 行尾部弹性，硬上限 `<= 549` 行）。严禁手工拆分或估算切片。
 - **两阶段严格隔离**：Pass 1 专注高召回并输出 JSON 文件；Pass 2 **严格仅做过滤与对抗证伪**，绝不发明新发现。
 - **基线分支策略安全**：配置、正向仓库宪法、审查规则与噪音记忆统一由 `preflight.json` 从 PR 的 base 分支读取，严禁信任 PR head 分支上的 `.csr/` 或宪法文件。
 - **强制清理保障**：无论成功还是失败退出，临时 detached worktree 与临时 `codebase-memory-mcp` 图索引都必须清理干净。
@@ -85,7 +85,7 @@ PYTHONPATH="$CSR_HOME" python3 -m core.cli slice \
   --base-sha <pr_info.base_sha>
 ```
 
-确认 `<run_dir>/slices.json` 已生成，并从标准输出核对 `slice_count` 与 `total_diff_lines`。切片器会自动按 `production`/`test`/`docs` 分轨打包（高密度核心生产分量启用更紧凑的软文件上限，同轨 `< 30` 行碎尾自动合并），每个输出的切片均确定性保证 `1 <= len(files) <= 10` 且 `1 <= diff_lines <= 499`。若省略 `--graph-edges` 且未显式传入 `--allow-no-graph`，`core.cli slice` 会非零退出。
+确认 `<run_dir>/slices.json` 与紧凑单切片目录 `<run_dir>/slices/<slice_id>.json` 已生成，并**直接从标准输出**读取 `slice_count`、`total_diff_lines` 与 `slices` 路径索引。切片器会自动按 `production`/`test`/`docs` 分轨并结合高危隔离与亲和度装箱（高密度核心生产分量启用 `<= 5` 软文件上限，同轨微尾自动吸收），每切片满足基线 `slicer` 硬上限（默认 `1 <= len(files) <= 15` 且 `1 <= diff_lines <= 549`）。协调者**不要**读取整份 `slices.json` 正文。若省略 `--graph-edges` 且未显式传入 `--allow-no-graph`，`core.cli slice` 会非零退出。
 
 ### Step 2：Pass 1 — 并行子代理高召回
 
@@ -95,10 +95,10 @@ PYTHONPATH="$CSR_HOME" python3 -m core.cli slice \
 mkdir -p <run_dir>/pass1
 ```
 
-2. 若 `<run_dir>/slices.json` 中 `"slices": []`（例如仅修改了忽略文件/锁文件/二进制文件，或增量 diff 为空），跳过 Pass 1 分发并带着空的 `<run_dir>/pass1/` 直接进入 Step 3，以便 Pass 2 仍能复核 `prior_updates` 并完成 `validate-pass2`。
-3. 否则，按 `<run_dir>/slices.json` 中的每个切片各派发一个子代理（并发度上限为 `config.max_concurrency`，默认 `4`），使用 `prompts/pass1-slice-reviewer.md`。
+2. 若 `core.cli slice` 标准输出中 `"slice_count": 0`（如仅修改忽略/二进制文件或增量 diff 为空），跳过 Pass 1 分发并带着空的 `<run_dir>/pass1/` 直接进入 Step 3，以便 Pass 2 复核 `prior_updates`。
+3. 否则，按 stdout `slices` 索引为每个切片各派发一个子代理（并发上限 `config.max_concurrency`，默认 `4`），使用 `prompts/pass1-slice-reviewer.md`。
 4. 仅向每个子代理提供：
-   - `slices.json` 中对应的单个 `slice` 对象（含 `track`）
+   - `slice_path`：stdout 索引中的单切片文件路径（`<run_dir>/slices/<slice_id>.json`，含 `track`，由子代理自行读取，严禁内联复写 `slices.json`）
    - `checkout.checkout_path` 与 `checkout.graph_project_name`
    - `mode`（`FULL` 或 `INCREMENTAL`）
    - `preflight.base_positive_rules_md`（正向仓库宪法与领域红线；**严禁**传入 `base_suppressed_rules_md` 或 `base_noise_memory`）
@@ -155,7 +155,7 @@ PYTHONPATH="$CSR_HOME" python3 -m core.cli validate-pass2 \
 
    仅在存在较复杂调用流或架构变更时，可选撰写 `<run_dir>/diagram.mmd`（小改动直接省略）：节点数控制在 `<= 8` 个、使用简明中文标签，并以 `%%{init: {'theme': 'neutral', 'htmlLabels': false}}%%` 开头。
 
-3. 渲染结构化精简中文 Markdown 审查输出（包含 `<!-- csr:state ... -->`、面向未关闭 `in_diff` 发现的精简行内评论——`strictness=1` 下为 `P0`/`P1` 与阻塞型 `P2`，默认 `strictness=2` 下为阻塞型 `P0`/`P1` 与非阻塞型 `P2`，`strictness=3` 下仅 `P0`/`P1`，当 `supports_inline_comments` 为 `false` 时自动折叠进 `### 行内问题`——主评论中的紧凑单行 `### 问题清单` 带可点击 `[▶](url)` 跳转链接并在缺失 `comment_url` 时回退为位置与编号，以及面向 `outside_diff` 发现、带 `dismiss <ID>: <reason>` 提示的独立 `<!-- csr:outside-diff version=1 -->` 评论），经 `SCMAdapter` 发布并执行线上实时 SHA 的 `approve_pr` 门禁：
+3. 渲染结构化精简中文 Markdown 审查输出（含 `<!-- csr:state ... -->`、按 `strictness` 规则生成的 `in_diff` 行内评论与主评论单行 `### 问题清单` `[▶](url)` 链接、以及独立的 `<!-- csr:outside-diff version=1 -->` 评论），经 `SCMAdapter` 发布并执行实时 SHA 的 `approve_pr` 门禁：
 
 ```bash
 PYTHONPATH="$CSR_HOME" python3 -m core.cli publish \
@@ -182,7 +182,7 @@ PYTHONPATH="$CSR_HOME" python3 -m core.cli cleanup \
 | --- | --- | --- |
 | 0. Preflight | `python3 -m core.cli preflight --pr <ref> --repo-root <root>` | `<run_dir>/preflight.json`、`full.diff`、可选 `incremental.diff` |
 | 1a. 图分析 | `codebase-memory-mcp`：`index_status`、`check_index_coverage`、`index_repository`（临时 worktree 传 `index_worktree: true`）、`detect_changes`（默认 `scope: "impact"` + `via: true` 查生产影响，再额外 `scope: "tests"` + `via: true` 查 `TESTS` 边）、`trace_path`、`query_graph`、`compare_graphs`（可选，需同时索引 `base_project` 与 `target_project` 快照）、`get_file_outline` | `<run_dir>/graph_edges.json`、`<run_dir>/outlines.json` |
-| 1b. 切片 | `python3 -m core.cli slice --diff-file ... --out ... --graph-edges ... [--allow-no-graph] [--no-co-change] --outlines ... --repo-root ... --base-sha ...` | `<run_dir>/slices.json`（`<= 10` 文件、`<= 499` 变更行；默认融合 `--base-sha` Git Co-Change、2-hop 聚类与社区切分） |
+| 1b. 切片 | `python3 -m core.cli slice --diff-file ... --out ... --graph-edges ... [--allow-no-graph] [--no-co-change] --outlines ... --repo-root ... --base-sha ...` | `<run_dir>/slices.json` + `<run_dir>/slices/<slice_id>.json`（默认 `<= 15` 文件、`<= 549` 硬上限行；融合 `--base-sha` Co-Change、2-hop 聚类与分轨风险隔离） |
 | 2. Pass 1 | 并行子代理（`prompts/pass1-slice-reviewer.md`） | `<run_dir>/pass1/<slice_id>.json` |
 | 3a. 预聚类 | `python3 -m core.cli prepare-pass2 --pass1-dir ... --out ...` | `<run_dir>/pass2/clustered_pass1.json` |
 | 3b. Pass 2 | 仅过滤验证代理（`prompts/pass2-adversarial.md`） | `<run_dir>/pass2/verdicts.json` |
@@ -206,13 +206,12 @@ PYTHONPATH="$CSR_HOME" python3 -m core.cli cleanup \
 
 - **严禁**直接执行 `gh pr view`、`gh pr diff`、`gh pr review`、`gh api` 或裸 `git fetch origin pull/...`——一律通过 `python3 -m core.cli`。
 - **严禁**在 `.csr/worktrees/` 之外私自创建临时 worktree 或直接审查脏本地工作区——一律使用 `preflight.json` 给出的 `checkout.checkout_path`。
-- **严禁**跳过 `core.cli slice`、按模块手工切片，或让单个切片超过 `10` 个文件 / `499` 行变更。
-- **严禁**跳过导出 `<run_dir>/pass1/<slice_id>.json`，或将 Pass 1 与 Pass 2 合并为单阶段，或擅自增加第 3+ 轮润色阶段。
-- **严禁**允许 Pass 2 发明新发现或绕过 `validate-pass2`。
-- **严禁**直接从 PR head 分支或 worktree 磁盘读取 `.csr/config.json`、`.csr/rules.md` 或 `.csr/noise-memory.json`——一律使用 `preflight.json` 与 `--base-sha`。
-- **严禁**在 `INCREMENTAL` 模式下对未改动文件留 `P1`/`P2` 评论（即使贴上 `[nit]`、`non-blocking` 或“可选后续优化”标签也不允许；仅经证实的 `P0` 及因本轮增量契约变更导致直接调用方/被调方新破损且标明 `trigger_source_symbol` 的 `P1` `outside_diff` 例外）。
-- **严禁**绕过 `core.cli publish` 手动发送 `Request Changes` 或 `Approve`。
-- **严禁**跳过 `core.cli cleanup` 或跳过对临时图索引调用 `delete_project`。
+- **严禁**跳过 `core.cli slice`、手工切片、把整份 `slices.json` 复写给子代理，或超基线 `slicer` 硬上限。
+- **严禁**跳过 `<run_dir>/pass1/<slice_id>.json`、合并 Pass 1/Pass 2 或增加第 3+ 轮润色。
+- **严禁**让 Pass 2 发明新发现或绕过 `validate-pass2`。
+- **严禁**从 PR head 或 worktree 读 `.csr/` 或宪法文件——一律用 `preflight.json` 与 `--base-sha`。
+- **严禁**在 `INCREMENTAL` 模式对未改动文件留 `P1`/`P2` 评论（含 `[nit]` / “可选后续优化”；仅经证实的 `P0` 及本轮增量契约破损且标明 `trigger_source_symbol` 的 `P1` `outside_diff` 例外）。
+- **严禁**绕过 `core.cli publish` 发 `Request Changes` / `Approve`，或跳过 `core.cli cleanup` 与 `delete_project`。
 
 ## 必须拒绝的常见借口
 
@@ -220,7 +219,7 @@ PYTHONPATH="$CSR_HOME" python3 -m core.cli cleanup \
 | --- | --- |
 | “直接跑 `gh pr diff` 比走 `core.cli` 更快。” | 会破坏内网 `SCMAdapter` 解耦、基线安全策略加载与评论指纹状态同步。 |
 | “我先在 `../review-pr-N` 建个临时目录，待会儿删。” | 会在 `.csr/worktrees/` 之外残留脏 worktree 并泄漏 `codebase-memory-mcp` 索引。应由 `preflight` + `cleanup` + `delete_project` 统一管理生命周期。 |
-| “按 Auth/Billing/API/Migrations 分组比 `core.cli slice` 更清楚。” | 手工分组会悄无声息突破 `<= 10` 文件 / `< 500` 行上限，且会丢失代码图耦合边。 |
+| “按 Auth/Billing/API/Migrations 分组比 `core.cli slice` 更清楚。” | 手工分组会突破基线 `slicer` 上限并丢失图耦合边与风险隔离。 |
 | “再加第 3 轮润色可以多找几个 Bug。” | 违背两阶段隔离架构；未经对抗证伪的额外轮次会重新引入噪音并破坏收敛性。 |
 | “Pass 2 发现了个 Pass 1 漏掉的真 Bug，顺手加上吧。” | 违背仅过滤证伪契约，`validate-pass2` 会将其以 `invented_by_pass2` 直接拦截。 |
 | “我在未改动文件上只留个 `[nit / 可选后续优化]`。” | 会破坏第 2 轮及以上的强收敛保证。除经证实的 `P0` 与本轮增量契约破损的 `P1` `outside_diff`（带 `trigger_source_symbol`）外，未改动文件上的候选必须以 `out_of_incremental_scope`、`trivial_nit` 或 `speculative_or_intent` 拒绝。 |
@@ -230,8 +229,8 @@ PYTHONPATH="$CSR_HOME" python3 -m core.cli cleanup \
 ## 红旗信号 — 立即停手并纠偏
 
 - 准备直接执行任何 `gh` 命令或 `git worktree add`
-- 试图用自然语言手工分组切片，而不是读取 `slices.json`
-- 任一切片出现 `> 10` 个文件或 `>= 500` 行变更
+- 试图手工分组切片，或把整份 `slices.json` 读入上下文再复写给 Pass 1
+- 任一切片超过基线 `slicer` 硬上限（默认 `15` 文件 / `549` 变更行）
 - 写出 `temp_id` 不存在于 `pass1/*.json` 的 Pass 2 裁决
 - 在第 2 轮及以上对未改动代码用“可选后续优化”或“非阻塞建议”打擦边球
 - 将作者对 `P0` 的 `👎` 或回复当成 `dismissed`
