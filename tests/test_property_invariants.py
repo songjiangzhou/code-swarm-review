@@ -215,7 +215,7 @@ def _make_random_diff(
 
         for h in range(num_hunks):
             if include_oversized and i == 0 and h == 0:
-                n_changes = rng.randint(520, 620)
+                n_changes = rng.randint(560, 660)
             else:
                 n_changes = rng.randint(1, 45)
 
@@ -374,10 +374,12 @@ class TestSlicerPropertyInvariants(unittest.TestCase):
         max_files: int,
         max_lines: int,
         rng: random.Random,
+        tail_slack_lines: int = 50,
         bulk_only_files: set[str] | None = None,
     ) -> SliceManifest:
         edges_snapshot = [dict(e) for e in edges]
         co_change_snapshot = [dict(e) for e in co_change_edges]
+        hard_max_lines = max_lines + tail_slack_lines
 
         manifest = build_slices(
             diff_text=diff_text,
@@ -387,6 +389,7 @@ class TestSlicerPropertyInvariants(unittest.TestCase):
             max_files=max_files,
             max_lines=max_lines,
             co_change_edges=co_change_edges,
+            tail_slack_lines=tail_slack_lines,
         )
         manifest_repeat = build_slices(
             diff_text=diff_text,
@@ -396,6 +399,7 @@ class TestSlicerPropertyInvariants(unittest.TestCase):
             max_files=max_files,
             max_lines=max_lines,
             co_change_edges=co_change_edges,
+            tail_slack_lines=tail_slack_lines,
         )
         self.assertEqual(edges, edges_snapshot, f"round {round_idx}: graph_edges mutated")
         self.assertEqual(
@@ -422,6 +426,7 @@ class TestSlicerPropertyInvariants(unittest.TestCase):
             max_files=max_files,
             max_lines=max_lines,
             co_change_edges=shuffled_co_change,
+            tail_slack_lines=tail_slack_lines,
         )
         self.assertEqual(manifest_shuffled.ignored_files, manifest.ignored_files)
         self.assertEqual(manifest_shuffled.binary_files, manifest.binary_files)
@@ -487,8 +492,8 @@ class TestSlicerPropertyInvariants(unittest.TestCase):
             self.assertGreaterEqual(slc.diff_lines, 1, f"round {round_idx}: 0-line slice")
             self.assertLessEqual(
                 slc.diff_lines,
-                max_lines,
-                f"round {round_idx}: slice {slc.slice_id} exceeded max_lines={max_lines}",
+                hard_max_lines,
+                f"round {round_idx}: slice {slc.slice_id} exceeded hard_max_lines={hard_max_lines}",
             )
             self.assertTrue(
                 set(slc.files).isdisjoint(excluded),
@@ -553,8 +558,11 @@ class TestSlicerPropertyInvariants(unittest.TestCase):
             )
             if min_files > 12:
                 large_component_rounds += 1
-            max_files = 10 if round_idx % 3 != 0 else rng.choice((2, 4, 7))
+            max_files = 15 if round_idx % 3 != 0 else rng.choice((2, 4, 10))
             max_lines = 499 if round_idx % 3 != 0 else rng.choice((40, 120, 499))
+            tail_slack_lines = (
+                50 if round_idx % 3 != 0 else rng.choice((0, 15, min(50, max_lines // 2)))
+            )
 
             manifest = self._assert_manifest_invariants(
                 round_idx=round_idx,
@@ -566,6 +574,7 @@ class TestSlicerPropertyInvariants(unittest.TestCase):
                 max_files=max_files,
                 max_lines=max_lines,
                 rng=rng,
+                tail_slack_lines=tail_slack_lines,
                 bulk_only_files=bulk_only,
             )
 
@@ -579,7 +588,6 @@ class TestSlicerPropertyInvariants(unittest.TestCase):
                     f"round {round_idx}: expected oversized_hunk slice flag",
                 )
                 outline_split_rounds += 1
-
         self.assertGreaterEqual(outline_split_rounds, 10)
         self.assertGreaterEqual(large_component_rounds, 20)
 
@@ -613,6 +621,46 @@ class TestSlicerPropertyInvariants(unittest.TestCase):
                 bulk_only_files=bulk_only,
             )
         self.assertEqual(co_change_nonempty_rounds, ROUNDS_PER_INVARIANT)
+
+    def test_slicer_high_risk_cross_directory_isolation_property(self) -> None:
+        rng = _make_rng(101)
+        for round_idx in range(ROUNDS_PER_INVARIANT):
+            high_file = f"sec_{round_idx}/z_auth_guard.py"
+            peer_high = f"sec_{round_idx}/z_token_store.py"
+            same_root_low = f"sec_{round_idx}/a_helper.py"
+            unrelated_lows = [
+                f"docs_{k}/helper_{k}.py" for k in range(rng.randint(1, 4))
+            ]
+            # Alternate between coupled two-sided high-risk and single-file high-risk edge to unmodified peer.
+            review_targets = (
+                (high_file, peer_high, same_root_low, *unrelated_lows)
+                if round_idx % 2 == 0
+                else (high_file, same_root_low, *unrelated_lows)
+            )
+            chunks = []
+            for p in review_targets:
+                n = rng.randint(10, 60)
+                body = "\n".join(f"+line_{j}" for j in range(n))
+                chunks.append(
+                    f"diff --git a/{p} b/{p}\n--- /dev/null\n+++ b/{p}\n@@ -0,0 +1,{n} @@\n{body}\n"
+                )
+            edges = [
+                {
+                    "source_file": high_file,
+                    "target_file": peer_high,
+                    "weight": 2.0,
+                    "relation": "CALLS",
+                    "risk": rng.choice(("HIGH", "CRITICAL")),
+                }
+            ]
+            manifest = build_slices("".join(chunks), edges, None, [])
+            for slc in manifest.slices:
+                has_high = any(f in {high_file, peer_high} for f in slc.files)
+                has_unrelated_low = any(f in unrelated_lows for f in slc.files)
+                self.assertFalse(
+                    has_high and has_unrelated_low,
+                    f"round {round_idx}: unrelated low-risk file mixed into high-risk slice {slc.files}",
+                )
 
 
 class TestScoringAndAutoApprovePropertyInvariants(unittest.TestCase):
