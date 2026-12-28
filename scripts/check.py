@@ -14,6 +14,7 @@ Runs:
 from __future__ import annotations
 
 import argparse
+import os
 import py_compile
 import shutil
 import subprocess
@@ -28,8 +29,10 @@ REPO_ROOT = SCRIPT_DIR.parent
 def _run_step(name: str, cmd: list[str], cwd: Path = REPO_ROOT) -> int:
     sys.stdout.write(f"\n==> [{name}] {' '.join(cmd)}\n")
     sys.stdout.flush()
+    env = os.environ.copy()
+    env.pop("PYTHONPATH", None)
     t0 = time.monotonic()
-    proc = subprocess.run(cmd, cwd=cwd, check=False)
+    proc = subprocess.run(cmd, cwd=cwd, env=env, check=False)
     elapsed = time.monotonic() - t0
     if proc.returncode == 0:
         sys.stdout.write(f"✓ 通过：{name} ({elapsed:.2f}s)\n")

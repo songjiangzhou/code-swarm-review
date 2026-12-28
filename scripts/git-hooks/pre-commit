@@ -72,7 +72,7 @@ if [ "$has_core_or_skills" -eq 1 ]; then
   if command -v ruff >/dev/null 2>&1; then
     ruff check core tests/arch
   fi
-  env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_PREFIX \
+  env -u PYTHONPATH -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_PREFIX \
     python3 -W error -m unittest \
     tests.arch.test_architecture_guards \
     tests.test_cli_e2e.TestCLIEndToEnd.test_docs_skills_and_prompts_cli_contract_matches_build_parser
@@ -84,12 +84,12 @@ if [ "$has_scripts_or_ci" -eq 1 ]; then
   if command -v ruff >/dev/null 2>&1; then
     ruff check scripts tests/test_scripts_gates.py
   fi
-  env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_PREFIX \
+  env -u PYTHONPATH -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_PREFIX \
     python3 -W error -m unittest tests.test_scripts_gates
 fi
 
 # 4. 暂存含文档变更时：Wiki 健康检查
 if [ "$has_docs" -eq 1 ]; then
   echo "==> [pre-commit] LLM Wiki 健康检查"
-  python3 scripts/check_pr_docs.py --wiki-only
+  env -u PYTHONPATH python3 scripts/check_pr_docs.py --wiki-only
 fi

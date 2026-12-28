@@ -48,7 +48,7 @@ summary: 增量范围锁、分级异议权限、strictness 1–3 与 1–5 确�
 
 ## 4. Auto-Approve 实时护栏
 
-`core.cli publish` 在调用 `approve_pr` 前针对**线上实时 PR 状态**执行全量护栏校验，任一不满足即拒签：
+`code-swarm-review publish` 在调用 `approve_pr` 前针对**线上实时 PR 状态**执行全量护栏校验，任一不满足即拒签：
 
 1. 基线配置 `auto_approve.enabled == true` 且 `capabilities().supports_approve == true`；
 2. 确定性评分严格 `score == 5` 且不存在任何 `author_disputed_p0`；

@@ -8,3 +8,6 @@ __pycache__/
 .csr/runs/
 .csr/feedback/
 .csr/reports/
+build/
+dist/
+*.egg-info/

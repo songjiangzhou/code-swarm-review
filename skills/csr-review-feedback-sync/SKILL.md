@@ -5,7 +5,7 @@ description: Use when 需要同步目标分支上已合并 Pull Request 的审�
 
 # Review Feedback Sync（每日审查反馈同步与记忆演化）
 
-通过 `python3 -m core.cli` 执行每日幂等反馈挖掘，更新 `.csr/noise-memory.json`、`.csr/rules.md`（仅限自动维护区块）及每日反馈报告产物。
+通过 `code-swarm-review` CLI 执行每日幂等反馈挖掘，更新 `.csr/noise-memory.json`、`.csr/rules.md`（仅限自动维护区块）及每日反馈报告产物。
 
 **违反规则字面要求即等同于违反规则精神。**
 
@@ -16,22 +16,22 @@ description: Use when 需要同步目标分支上已合并 Pull Request 的审�
 
 ## 核心架构约束
 
-- **SCM 平台解耦**：拉取已合并 PR、审阅线程、回复、表情反应及防 squash/rebase 污染的采纳 diff，一律通过 `python3 -m core.cli sync-fetch`。严禁直接调用 `gh` 或裸跑 `git diff <reviewed>..<merge>`。
-- **确定性持久化**：更新 `.csr/noise-memory.json` 与 `.csr/rules.md` 一律通过 `python3 -m core.cli memory-update`。严禁手工编辑记忆 JSON、规则 Markdown 或私自发明自定义字段。
+- **SCM 平台解耦**：拉取已合并 PR、审阅线程、回复、表情反应及防 squash/rebase 污染的采纳 diff，一律通过 `code-swarm-review sync-fetch`。严禁直接调用 `gh` 或裸跑 `git diff <reviewed>..<merge>`。
+- **确定性持久化**：更新 `.csr/noise-memory.json` 与 `.csr/rules.md` 一律通过 `code-swarm-review memory-update`。严禁手工编辑记忆 JSON、规则 Markdown 或私自发明自定义字段。
 - **`P0` 永不抑制护栏**：`P0` 模式永远不会被抑制（`has_p0` 保持 `true`，`status` 保持 `"active"`）。针对 `P0` 的误报争议仅记录进 `false_positive_calibration`，指导 Pass 2 重点核查上游守卫，绝不静默致命缺陷类别。
 - **严格幂等性**：`memory-update` 通过 `processed_findings` 中的 `pr_id:finding_id` 去重，同一日期重复执行完全安全。
 - **仅本地写入**：本 Skill 仅在本地写入 `.csr/` 更新文件与 `.commit-msg.txt`。严禁在 Skill 内部执行 `git push` 或创建 PR；提交、推送与建 PR 统一交由外层 Cron 包装脚本负责。
 
 ## 三步同步流程
 
-从 `code-swarm-review` 仓库外部调用 `python3 -m core.cli` 时，将 `CSR_HOME` 设为本仓库路径，并传入 `PYTHONPATH="$CSR_HOME"`。
+默认直接执行 `code-swarm-review <subcommand> ...`；若环境中未找到 `code-swarm-review`，可通过 `uv tool install git+https://github.com/we-happy-do/code-swarm-review.git` 安装（仓内开发或未安装全局 CLI 时，可回退使用 `PYTHONPATH="$CSR_HOME" python3 -m core.cli <subcommand>`）。
 
 若分支名包含 `/` 或 `\`，产物文件名会自动将分隔符规范化为 `__`（例如 `release/v2` → `release__v2`）。
 
 ### Step 1：采集反馈（`sync-fetch`）
 
 ```bash
-PYTHONPATH="$CSR_HOME" python3 -m core.cli sync-fetch \
+code-swarm-review sync-fetch \
   --target-branch <branch> \
   --date <YYYY-MM-DD> \
   --tz-offset <Z|±HH:MM> \
@@ -75,7 +75,7 @@ PYTHONPATH="$CSR_HOME" python3 -m core.cli sync-fetch \
 ### Step 3：更新记忆与日报（`memory-update`）
 
 ```bash
-PYTHONPATH="$CSR_HOME" python3 -m core.cli memory-update \
+code-swarm-review memory-update \
   --classified <classified.json> \
   --target-branch <branch> \
   --date <YYYY-MM-DD> \
@@ -92,18 +92,18 @@ PYTHONPATH="$CSR_HOME" python3 -m core.cli memory-update \
 
 | 步骤 | 命令 / 契约 | 产物 |
 | --- | --- | --- |
-| 1. 采集 | `python3 -m core.cli sync-fetch --target-branch <b> --date <d> [--tz-offset ...] [--provider ...] --repo-root <root>` | `.csr/feedback/<d>-<safe_b>.json` |
+| 1. 采集 | `code-swarm-review sync-fetch --target-branch <b> --date <d> [--tz-offset ...] [--provider ...] --repo-root <root>` | `.csr/feedback/<d>-<safe_b>.json` |
 | 2. 分类 | `references/classify-feedback.md` | `<classified.json>`（`FeedbackRecord` 列表或 `{"pr_count", "records"}`） |
-| 3. 更新 | `python3 -m core.cli memory-update --classified <path> --target-branch <b> --date <d> --repo-root <root>` | `.csr/noise-memory.json`、`.csr/rules.md`、`.csr/reports/<d>-<safe_b>.md`、`.csr/reports/<d>-<safe_b>.commit-msg.txt` |
+| 3. 更新 | `code-swarm-review memory-update --classified <path> --target-branch <b> --date <d> --repo-root <root>` | `.csr/noise-memory.json`、`.csr/rules.md`、`.csr/reports/<d>-<safe_b>.md`、`.csr/reports/<d>-<safe_b>.commit-msg.txt` |
 
 抑制晋升/自动恢复阈值（`memory.dismiss_threshold`、`memory.ignore_threshold`）以及永久的 `P0` 永不抑制护栏均在 `memory-update`（`core/memory.py`）内确定性执行，详见 `docs/wiki/feedback-memory-and-rules.md`。
 
-运行 `python3 -m core.cli <subcommand> --help` 查看完整参数说明。
+运行 `code-swarm-review <subcommand> --help` 查看完整参数说明。
 
 ## 硬性禁令
 
-- **严禁**直接运行 `gh api`、`gh pr list` 或裸 `git diff <reviewed>..<merge>`——squash/rebase 合并会混入目标分支无关提交。一律使用 `core.cli sync-fetch`。
-- **严禁**手工编辑 `.csr/noise-memory.json` 或 `.csr/rules.md`，或私自发明 `processed_prs`、`suppressed: true`、`needs_rule_refinement` 等非契约字段。一律使用 `core.cli memory-update`。
+- **严禁**直接运行 `gh api`、`gh pr list` 或裸 `git diff <reviewed>..<merge>`——squash/rebase 合并会混入目标分支无关提交。一律使用 `code-swarm-review sync-fetch`。
+- **严禁**手工编辑 `.csr/noise-memory.json` 或 `.csr/rules.md`，或私自发明 `processed_prs`、`suppressed: true`、`needs_rule_refinement` 等非契约字段。一律使用 `code-swarm-review memory-update`。
 - **严禁**抑制任何 `P0` 模式，或将 `classified.json` 中 `P0` 发现的严重级别改写为 `P1`/`P2`。
 - **严禁**省略或篡改 `pr_id` / `finding_id` 原值（会破坏重跑时的 `pr_id:finding_id` 幂等去重）。
 - **严禁**在本 Skill 内执行 `git push` 或创建 PR——应仅输出 `.commit-msg.txt` 交给外层 Cron 包装脚本处理。

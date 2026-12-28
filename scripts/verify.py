@@ -82,6 +82,7 @@ def _run_step(
     sys.stdout.write(f"\n==> [{name}] {' '.join(cmd)}\n")
     sys.stdout.flush()
     env = os.environ.copy()
+    env.pop("PYTHONPATH", None)
     if extra_env:
         env.update(extra_env)
     t0 = time.monotonic()
