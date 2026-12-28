@@ -4115,12 +4115,12 @@ class TestCLIEndToEnd(unittest.TestCase):
         root = Path(REPO_PROJECT_ROOT)
         doc_files = [
             root / "README.md",
-            root / "skills" / "swarm-review" / "SKILL.md",
-            root / "skills" / "swarm-review" / "prompts" / "pass1-slice-reviewer.md",
-            root / "skills" / "swarm-review" / "prompts" / "pass2-adversarial.md",
-            root / "skills" / "review-feedback-sync" / "SKILL.md",
-            root / "skills" / "review-feedback-sync" / "prompts" / "classify-feedback.md",
-            root / "skills" / "pr-comment-resolver" / "SKILL.md",
+            root / "skills" / "csr-swarm-review" / "SKILL.md",
+            root / "skills" / "csr-swarm-review" / "references" / "pass1-slice-reviewer.md",
+            root / "skills" / "csr-swarm-review" / "references" / "pass2-adversarial.md",
+            root / "skills" / "csr-review-feedback-sync" / "SKILL.md",
+            root / "skills" / "csr-review-feedback-sync" / "references" / "classify-feedback.md",
+            root / "skills" / "csr-pr-comment-resolver" / "SKILL.md",
         ]
 
         # Every core.cli subcommand must be documented in README.md and skills.
@@ -4164,9 +4164,9 @@ class TestCLIEndToEnd(unittest.TestCase):
         # Verify every bash code block in SKILL.md files has zero `gh` CLI calls and includes required flags.
         bash_block_re = re.compile(r"```bash\n(.*?)```", re.DOTALL)
         for skill_doc in [
-            root / "skills" / "swarm-review" / "SKILL.md",
-            root / "skills" / "review-feedback-sync" / "SKILL.md",
-            root / "skills" / "pr-comment-resolver" / "SKILL.md",
+            root / "skills" / "csr-swarm-review" / "SKILL.md",
+            root / "skills" / "csr-review-feedback-sync" / "SKILL.md",
+            root / "skills" / "csr-pr-comment-resolver" / "SKILL.md",
         ]:
             text = skill_doc.read_text(encoding="utf-8")
             for block_match in bash_block_re.finditer(text):
@@ -5142,7 +5142,7 @@ class TestCLIEndToEnd(unittest.TestCase):
             return data
 
         # 1. Pass 1 slice reviewer prompt JSON example.
-        pass1_raw = _extract_single_json_example("skills/swarm-review/prompts/pass1-slice-reviewer.md")
+        pass1_raw = _extract_single_json_example("skills/csr-swarm-review/references/pass1-slice-reviewer.md")
         self.assertIn("slice_id", pass1_raw)
         self.assertIsInstance(pass1_raw.get("findings"), list)
         self.assertGreaterEqual(len(pass1_raw["findings"]), 1)
@@ -5153,7 +5153,7 @@ class TestCLIEndToEnd(unittest.TestCase):
         self.assertEqual(len(dedup_pass1_findings(pass1_findings)), len(pass1_findings))
 
         # 2. Pass 2 adversarial verifier prompt JSON example.
-        pass2_raw = _extract_single_json_example("skills/swarm-review/prompts/pass2-adversarial.md")
+        pass2_raw = _extract_single_json_example("skills/csr-swarm-review/references/pass2-adversarial.md")
         self.assertIsInstance(pass2_raw.get("verdicts"), list)
         self.assertIsInstance(pass2_raw.get("prior_updates"), dict)
         verdicts = [Pass2Verdict.from_dict(item) for item in pass2_raw["verdicts"]]
@@ -5197,7 +5197,7 @@ class TestCLIEndToEnd(unittest.TestCase):
 
         # 3. Skill 2 classify-feedback prompt JSON example.
         classified_raw = _extract_single_json_example(
-            "skills/review-feedback-sync/prompts/classify-feedback.md"
+            "skills/csr-review-feedback-sync/references/classify-feedback.md"
         )
         self.assertIsInstance(classified_raw.get("pr_count"), int)
         self.assertIsInstance(classified_raw.get("records"), list)

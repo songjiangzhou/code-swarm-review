@@ -1,5 +1,5 @@
 ---
-name: csr::review-feedback-sync
+name: csr-review-feedback-sync
 description: Use when 需要同步目标分支上已合并 Pull Request 的审查反馈、采集开发者的异议/回复/表情反应，或按每日计划更新跨 PR 噪音记忆与自动维护审查规则时使用。
 ---
 
@@ -44,9 +44,9 @@ PYTHONPATH="$CSR_HOME" python3 -m core.cli sync-fetch \
 - 防 squash/rebase 污染的采纳证据（对比 `reviewed_commit..pr.head_sha`，绝不对比 `reviewed_commit..merge_commit_sha`；若因 force-push/变基重写导致历史提交不可达，自动回退为完整 PR diff 并标记 `diff_fallback: true`）
 - `thumbs_up`、`thumbs_down`、`replies`、`dismiss_commands`、`is_resolved`、`is_outdated`
 
-### Step 2：意图分类（`prompts/classify-feedback.md`）
+### Step 2：意图分类（`references/classify-feedback.md`）
 
-读取采集 JSON 文件，依据 `prompts/classify-feedback.md` 对 `findings` 中的每一项完成分类，写出 `<classified.json>`（例如 `<repo-root>/.csr/feedback/<YYYY-MM-DD>-<safe_branch>.classified.json`），结构如下：
+读取采集 JSON 文件，依据 `references/classify-feedback.md` 对 `findings` 中的每一项完成分类，写出 `<classified.json>`（例如 `<repo-root>/.csr/feedback/<YYYY-MM-DD>-<safe_branch>.classified.json`），结构如下：
 
 ```json
 {
@@ -93,7 +93,7 @@ PYTHONPATH="$CSR_HOME" python3 -m core.cli memory-update \
 | 步骤 | 命令 / 契约 | 产物 |
 | --- | --- | --- |
 | 1. 采集 | `python3 -m core.cli sync-fetch --target-branch <b> --date <d> [--tz-offset ...] [--provider ...] --repo-root <root>` | `.csr/feedback/<d>-<safe_b>.json` |
-| 2. 分类 | `prompts/classify-feedback.md` | `<classified.json>`（`FeedbackRecord` 列表或 `{"pr_count", "records"}`） |
+| 2. 分类 | `references/classify-feedback.md` | `<classified.json>`（`FeedbackRecord` 列表或 `{"pr_count", "records"}`） |
 | 3. 更新 | `python3 -m core.cli memory-update --classified <path> --target-branch <b> --date <d> --repo-root <root>` | `.csr/noise-memory.json`、`.csr/rules.md`、`.csr/reports/<d>-<safe_b>.md`、`.csr/reports/<d>-<safe_b>.commit-msg.txt` |
 
 抑制晋升/自动恢复阈值（`memory.dismiss_threshold`、`memory.ignore_threshold`）以及永久的 `P0` 永不抑制护栏均在 `memory-update`（`core/memory.py`）内确定性执行，详见 `docs/wiki/feedback-memory-and-rules.md`。

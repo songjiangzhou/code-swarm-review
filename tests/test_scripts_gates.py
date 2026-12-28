@@ -107,9 +107,9 @@ class TestWikiIndexAndPrDocs(unittest.TestCase):
                 "docs/wiki/index.md",
                 "docs/intranet-adapter-guide.md",
                 "README.md",
-                "skills/swarm-review/SKILL.md",
-                "skills/review-feedback-sync/SKILL.md",
-                "skills/pr-comment-resolver/SKILL.md",
+                "skills/csr-swarm-review/SKILL.md",
+                "skills/csr-review-feedback-sync/SKILL.md",
+                "skills/csr-pr-comment-resolver/SKILL.md",
             },
         )
         self.assertFalse(res.ok)
@@ -134,9 +134,9 @@ class TestWikiIndexAndPrDocs(unittest.TestCase):
             "docs/wiki/index.md",
             "docs/intranet-adapter-guide.md",
             "README.md",
-            "skills/swarm-review/SKILL.md",
-            "skills/review-feedback-sync/SKILL.md",
-            "skills/pr-comment-resolver/SKILL.md",
+            "skills/csr-swarm-review/SKILL.md",
+            "skills/csr-review-feedback-sync/SKILL.md",
+            "skills/csr-pr-comment-resolver/SKILL.md",
         }
         spec_path = "docs/superpowers/specs/2026-12-25-rfc.md"
         draft_spec = "---\nstatus: draft-rfc\n---\n\n# Draft\n"
@@ -311,7 +311,7 @@ class TestVerifyStampAndHooks(unittest.TestCase):
             "category: 架构与治理\n"
             "summary: Guide summary\n"
             "---\n\n"
-            "See [dir](../../skills/swarm-review/) and [query](../../README.md?plain=1#top).\n\n"
+            "See [dir](../../skills/csr-swarm-review/) and [query](../../README.md?plain=1#top).\n\n"
             "## 6. 变更日志\n- bad\n"
         )
         idx = wiki_index.render_wiki_index(
@@ -322,9 +322,9 @@ class TestVerifyStampAndHooks(unittest.TestCase):
             "docs/wiki/index.md",
             "docs/intranet-adapter-guide.md",
             "README.md",
-            "skills/swarm-review/SKILL.md",
-            "skills/review-feedback-sync/SKILL.md",
-            "skills/pr-comment-resolver/SKILL.md",
+            "skills/csr-swarm-review/SKILL.md",
+            "skills/csr-review-feedback-sync/SKILL.md",
+            "skills/csr-pr-comment-resolver/SKILL.md",
         }
         health = check_pr_docs.evaluate_wiki_health(
             wiki_files={"guide.md": page_content, "index.md": idx},

@@ -45,7 +45,7 @@
 
 ## 安装配置
 
-三个 Skill 的定义分别位于 `skills/swarm-review`、`skills/review-feedback-sync` 与 `skills/pr-comment-resolver`（`.agents/` 已加入 `.gitignore`，避免本机软链接进入版本控制）。
+三个 Skill 的定义分别位于 `skills/csr-swarm-review`、`skills/csr-review-feedback-sync` 与 `skills/csr-pr-comment-resolver`（`.agents/` 已加入 `.gitignore`，避免本机软链接进入版本控制）。
 
 ### 全局或项目级软链接
 
@@ -54,9 +54,9 @@
 ```bash
 git clone <repo-url> ~/code/code-swarm-review
 mkdir -p ~/.agents/skills
-ln -s ~/code/code-swarm-review/skills/swarm-review ~/.agents/skills/swarm-review
-ln -s ~/code/code-swarm-review/skills/review-feedback-sync ~/.agents/skills/review-feedback-sync
-ln -s ~/code/code-swarm-review/skills/pr-comment-resolver ~/.agents/skills/pr-comment-resolver
+ln -s ~/code/code-swarm-review/skills/csr-swarm-review ~/.agents/skills/csr-swarm-review
+ln -s ~/code/code-swarm-review/skills/csr-review-feedback-sync ~/.agents/skills/csr-review-feedback-sync
+ln -s ~/code/code-swarm-review/skills/csr-pr-comment-resolver ~/.agents/skills/csr-pr-comment-resolver
 ```
 
 在其他仓库中调用 `python3 -m core.cli` 时，传入 `PYTHONPATH=~/code/code-swarm-review`（或在 `code-swarm-review` 目录下执行并传入 `--repo-root /path/to/repo`）。
@@ -168,7 +168,7 @@ ln -s ~/code/code-swarm-review/skills/pr-comment-resolver ~/.agents/skills/pr-co
 8. `python3 -m core.cli publish --preflight ... --final ... --summary-text ... [--mermaid-file ...] --out ...`
 9. `python3 -m core.cli cleanup --preflight ...` + 调用 `codebase-memory-mcp` 的 `delete_project` 清理临时图索引
 
-完整的执行契约、评分规则与分级异议权限（PR 作者不可自消 `P0`）详见 [`skills/swarm-review/SKILL.md`](skills/swarm-review/SKILL.md)。
+完整的执行契约、评分规则与分级异议权限（PR 作者不可自消 `P0`）详见 [`skills/csr-swarm-review/SKILL.md`](skills/csr-swarm-review/SKILL.md)。
 
 ## 通过 Cron 每日定时运行 Skill 2：`review-feedback-sync`
 
@@ -191,7 +191,7 @@ PYTHONPATH="$CSR_HOME" python3 -m core.cli sync-fetch \
   --tz-offset "Z" \
   --repo-root "$REPO_ROOT"
 
-# 2. 使用 skills/review-feedback-sync/prompts/classify-feedback.md 调用代理
+# 2. 使用 skills/csr-review-feedback-sync/references/classify-feedback.md 调用代理
 #    生成 .csr/feedback/${DATE}-${SAFE_BRANCH}.classified.json
 
 # 3. 幂等更新噪音记忆、rules.md 与每日反馈报告
@@ -215,7 +215,7 @@ Crontab 配置示例（每日 UTC 02:00 运行）：
 0 2 * * * /usr/local/bin/csr-daily-sync.sh >> /var/log/csr-daily-sync.log 2>&1
 ```
 
-完整的 Skill 契约与 `P0` 永不抑制保障详见 [`skills/review-feedback-sync/SKILL.md`](skills/review-feedback-sync/SKILL.md)。
+完整的 Skill 契约与 `P0` 永不抑制保障详见 [`skills/csr-review-feedback-sync/SKILL.md`](skills/csr-review-feedback-sync/SKILL.md)。
 
 ## 运行 Skill 3：`pr-comment-resolver`
 
@@ -226,7 +226,7 @@ Crontab 配置示例（每日 UTC 02:00 运行）：
 3. `python3 -m core.cli apply-reactions --comments <run_dir>/comments.json --decisions <run_dir>/triage.json --repo-root <repo-root>` 回写 👍/👎（平台不支持表情时自动降级为回复）
 4. 仅针对 `vote == "up"` 的意见修改代码并运行测试验证，向用户确认提交/推送后，调用 `python3 -m core.cli resolve-comments --comments <run_dir>/comments.json --decisions <run_dir>/triage.json --resolutions <run_dir>/resolutions.json --repo-root <repo-root>` 将已修复的 👍 线程标记为已解决
 
-完整的执行契约、半自动分诊门禁与 fail-closed 护栏详见 [`skills/pr-comment-resolver/SKILL.md`](skills/pr-comment-resolver/SKILL.md)。
+完整的执行契约、半自动分诊门禁与 fail-closed 护栏详见 [`skills/csr-pr-comment-resolver/SKILL.md`](skills/csr-pr-comment-resolver/SKILL.md)。
 
 ## 运行测试
 

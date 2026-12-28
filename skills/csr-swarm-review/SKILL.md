@@ -1,5 +1,5 @@
 ---
-name: csr::swarm-review
+name: csr-swarm-review
 description: Use when 需要审查 Pull Request 或 Merge Request、在作者修复或异议后进行复审，或针对多文件 Diff 检查合并就绪度（包括使用内网 Git 平台的仓库）时使用。
 ---
 
@@ -96,7 +96,7 @@ mkdir -p <run_dir>/pass1
 ```
 
 2. 若 `core.cli slice` 标准输出中 `"slice_count": 0`（如仅修改忽略/二进制文件或增量 diff 为空），跳过 Pass 1 分发并带着空的 `<run_dir>/pass1/` 直接进入 Step 3，以便 Pass 2 复核 `prior_updates`。
-3. 否则，按 stdout `slices` 索引为每个切片各派发一个子代理（并发上限 `config.max_concurrency`，默认 `4`），使用 `prompts/pass1-slice-reviewer.md`。
+3. 否则，按 stdout `slices` 索引为每个切片各派发一个子代理（并发上限 `config.max_concurrency`，默认 `4`），使用 `references/pass1-slice-reviewer.md`。
 4. 仅向每个子代理提供：
    - `slice_path`：stdout 索引中的单切片文件路径（`<run_dir>/slices/<slice_id>.json`，含 `track`，由子代理自行读取，严禁内联复写 `slices.json`）
    - `checkout.checkout_path` 与 `checkout.graph_project_name`
@@ -115,7 +115,7 @@ PYTHONPATH="$CSR_HOME" python3 -m core.cli prepare-pass2 \
   --out <run_dir>/pass2/clustered_pass1.json
 ```
 
-2. 派发单个 Pass 2 验证子代理（当 `config.pass2_model` 已配置且宿主运行时支持时使用对应模型），提示词使用 `prompts/pass2-adversarial.md`。
+2. 派发单个 Pass 2 验证子代理（当 `config.pass2_model` 已配置且宿主运行时支持时使用对应模型），提示词使用 `references/pass2-adversarial.md`。
 3. 向 Pass 2 提供：
    - `<run_dir>/pass2/clustered_pass1.json`（推荐主输入，每簇含 `canonical_temp_id` 与成员摘要）及 `<run_dir>/pass1/*.json`
    - `preflight.json`（含 `mode`、`prior_state`、`base_positive_rules_md`、`base_suppressed_rules_md`、`base_rules_md`、`base_noise_memory`、`checkout`）
@@ -183,9 +183,9 @@ PYTHONPATH="$CSR_HOME" python3 -m core.cli cleanup \
 | 0. Preflight | `python3 -m core.cli preflight --pr <ref> --repo-root <root>` | `<run_dir>/preflight.json`、`full.diff`、可选 `incremental.diff` |
 | 1a. 图分析 | `codebase-memory-mcp`：`index_status`、`check_index_coverage`、`index_repository`（临时 worktree 传 `index_worktree: true`）、`detect_changes`（默认 `scope: "impact"` + `via: true` 查生产影响，再额外 `scope: "tests"` + `via: true` 查 `TESTS` 边）、`trace_path`、`query_graph`、`compare_graphs`（可选，需同时索引 `base_project` 与 `target_project` 快照）、`get_file_outline` | `<run_dir>/graph_edges.json`、`<run_dir>/outlines.json` |
 | 1b. 切片 | `python3 -m core.cli slice --diff-file ... --out ... --graph-edges ... [--allow-no-graph] [--no-co-change] --outlines ... --repo-root ... --base-sha ...` | `<run_dir>/slices.json` + `<run_dir>/slices/<slice_id>.json`（默认 `<= 15` 文件、`<= 549` 硬上限行；融合 `--base-sha` Co-Change、2-hop 聚类与分轨风险隔离） |
-| 2. Pass 1 | 并行子代理（`prompts/pass1-slice-reviewer.md`） | `<run_dir>/pass1/<slice_id>.json` |
+| 2. Pass 1 | 并行子代理（`references/pass1-slice-reviewer.md`） | `<run_dir>/pass1/<slice_id>.json` |
 | 3a. 预聚类 | `python3 -m core.cli prepare-pass2 --pass1-dir ... --out ...` | `<run_dir>/pass2/clustered_pass1.json` |
-| 3b. Pass 2 | 仅过滤验证代理（`prompts/pass2-adversarial.md`） | `<run_dir>/pass2/verdicts.json` |
+| 3b. Pass 2 | 仅过滤验证代理（`references/pass2-adversarial.md`） | `<run_dir>/pass2/verdicts.json` |
 | 4a. 校验 | `python3 -m core.cli validate-pass2 --preflight ... --pass1-dir ... --verdicts ... --clusters ... --risk-level ... --out ...` | `<run_dir>/final.json` |
 | 4b. 发布 | `python3 -m core.cli publish --preflight ... --final ... --summary-text ... [--mermaid-file ...] --out ...` | `<run_dir>/publish.json` |
 | 4c. 清理 | `python3 -m core.cli cleanup --preflight ...` + `delete_project(checkout.graph_project_name)` | 移除临时 worktree 与临时图索引 |

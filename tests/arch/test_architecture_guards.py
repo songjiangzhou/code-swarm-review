@@ -544,8 +544,24 @@ class TestArchitectureGuards(unittest.TestCase):
 
     def test_arch_008_skills_contract(self) -> None:
         violations: list[str] = []
-        for skill in ("swarm-review", "review-feedback-sync", "pr-comment-resolver"):
-            skill_doc = REPO_ROOT / "skills" / skill / "SKILL.md"
+        name_re = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+        expected_skills = ("csr-swarm-review", "csr-review-feedback-sync", "csr-pr-comment-resolver")
+        skills_dir = REPO_ROOT / "skills"
+        actual_dirs = sorted(p.name for p in skills_dir.iterdir() if p.is_dir()) if skills_dir.is_dir() else []
+
+        for skill in expected_skills:
+            if skill not in actual_dirs:
+                violations.append(
+                    f"[ARCH-008] 缺少 Skill 目录：skills/{skill}/。"
+                    "替代路径：确保 `skills/<skill>/SKILL.md` 存在且目录名与 `name` 一致。"
+                )
+
+        for skill in actual_dirs:
+            if len(skill) > 64 or not name_re.match(skill):
+                violations.append(
+                    f"[ARCH-008] Skill 目录名 `skills/{skill}/` 不符合 Agent Skills 规范（仅允许 1–64 位 `a-z`/`0-9`/单连字符 `-`）。"
+                )
+            skill_doc = skills_dir / skill / "SKILL.md"
             if not skill_doc.is_file():
                 violations.append(
                     f"[ARCH-008] 缺少 Skill 契约文件：{skill_doc.relative_to(REPO_ROOT)}。"
@@ -555,11 +571,32 @@ class TestArchitectureGuards(unittest.TestCase):
             text = skill_doc.read_text(encoding="utf-8")
             if not text.startswith("---\n"):
                 violations.append(f"[ARCH-008] {skill_doc} 缺少 YAML frontmatter 起始标记 `---`。")
-            if f"name: csr::{skill}" not in text:
-                violations.append(f"[ARCH-008] {skill_doc} frontmatter 缺少 `name: csr::{skill}`。")
-            if "description: Use when " not in text:
+                continue
+            end_idx = text.find("\n---\n", 4)
+            if end_idx == -1:
+                violations.append(f"[ARCH-008] {skill_doc} 缺少 YAML frontmatter 结束标记 `---`。")
+                continue
+            frontmatter = text[4:end_idx]
+            name_match = re.search(r"^name:\s*(.+?)\s*$", frontmatter, re.MULTILINE)
+            if name_match is None:
+                violations.append(f"[ARCH-008] {skill_doc} frontmatter 缺少 `name` 字段。")
+            else:
+                declared_name = name_match.group(1)
+                if len(declared_name) > 64 or not name_re.match(declared_name):
+                    violations.append(
+                        f"[ARCH-008] {skill_doc} frontmatter `name: {declared_name}` 不符合 Agent Skills 规范（仅允许 1–64 位 `a-z`/`0-9`/单连字符 `-`）。"
+                    )
+                if declared_name != skill:
+                    violations.append(
+                        f"[ARCH-008] {skill_doc} frontmatter `name: {declared_name}` 与目录名 `{skill}` 不一致。"
+                    )
+            if "description: Use when " not in frontmatter:
                 violations.append(
                     f"[ARCH-008] {skill_doc} frontmatter `description` 须以 `Use when ` 开头以触发 Skill 路由。"
+                )
+            if (skills_dir / skill / "prompts").exists():
+                violations.append(
+                    f"[ARCH-008] {skills_dir / skill / 'prompts'} 使用了非标准子目录名 `prompts/`，请迁至 `references/`。"
                 )
         self.assertEqual(violations, [], "\n".join(violations))
 
