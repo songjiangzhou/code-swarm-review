@@ -27,6 +27,6 @@
 
 - [内网 SCM 适配器指南](../intranet-adapter-guide.md)：SCMAdapter 零 Fork 插件与内网适配、能力降级矩阵及契约测试接入
 - [项目总览与配置参考](../../README.md)：架构总览、安装方式、.csr/config.json 字段参考与日常调度示例
-- [Swarm Review Skill 契约](../../skills/swarm-review/SKILL.md)：两阶段强收敛 PR 审查执行流水线与硬禁止条款
-- [Review Feedback Sync Skill 契约](../../skills/review-feedback-sync/SKILL.md)：每日合并 PR 反馈采集、分类与噪声记忆更新契约
-- [PR Comment Resolver Skill 契约](../../skills/pr-comment-resolver/SKILL.md)：PR 检视意见半自动分诊、点赞/点踩、定向修复与标记已解决契约
+- [Swarm Review Skill 契约](../../skills/csr-swarm-review/SKILL.md)：两阶段强收敛 PR 审查执行流水线与硬禁止条款
+- [Review Feedback Sync Skill 契约](../../skills/csr-review-feedback-sync/SKILL.md)：每日合并 PR 反馈采集、分类与噪声记忆更新契约
+- [PR Comment Resolver Skill 契约](../../skills/csr-pr-comment-resolver/SKILL.md)：PR 检视意见半自动分诊、点赞/点踩、定向修复与标记已解决契约

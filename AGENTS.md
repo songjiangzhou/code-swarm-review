@@ -38,7 +38,7 @@
 ## 不可编码红线
 
 - **零外部运行时依赖**：`core/` 与 `scripts/` 严禁引入 Python 3.10+ 标准库以外的任何第三方包（`ARCH-001`）。
-- **`gh` CLI 严格隔离**：除 `core/scm/github.py` 外，全仓代码、`skills/` 与 `prompts/` 严禁出现 `gh` 调用（`ARCH-004`）。
+- **`gh` CLI 严格隔离**：除 `core/scm/github.py` 外，全仓代码、`skills/` 与 `references/` 严禁出现 `gh` 调用（`ARCH-004`）。
 - **基线安全与 P0 红线**：审查时 `.csr/config.json`、`.csr/rules.md`、`.csr/noise-memory.json` 必须从 PR `base_sha` 读取，严禁信任 PR head；`P0` 缺陷永不抑制，且 PR 作者不可自消 `P0` 触发 `auto_approve`。
 - **棘轮基线红线**：放宽 `tests/arch/ratchet-baseline.json`、架构守卫阈值或新增 `# noqa`/`# type: ignore` 逃生舱前，**必须先征得人工同意**；优先重构修复根因。
 - **敏感与临时文件禁交**：严禁提交 `.env*`（放行 `.example`/`.sample`）、`.config.json`、`CLAUDE.md`、`*.pem`/`*.key`、`.csr/{worktrees,runs,feedback,reports}/`。
@@ -48,7 +48,7 @@
 
 - `docs/wiki/index.md`：项目唯一常青知识库目录（架构守卫、审查管线、收敛评分、反馈记忆与 CI 门禁）
 - `docs/intranet-adapter-guide.md`：内网 Git 平台 `SCMAdapter` 二次开发与契约测试手册
-- `skills/swarm-review/SKILL.md`：Skill 1（图切片两阶段 PR 审查）执行契约
-- `skills/review-feedback-sync/SKILL.md`：Skill 2（每日合并 PR 反馈同步与记忆演化）执行契约
-- `skills/pr-comment-resolver/SKILL.md`：Skill 3（PR 检视意见半自动分诊、点赞/点踩、定向修复与标记已解决）执行契约
+- `skills/csr-swarm-review/SKILL.md`：Skill 1（图切片两阶段 PR 审查）执行契约
+- `skills/csr-review-feedback-sync/SKILL.md`：Skill 2（每日合并 PR 反馈同步与记忆演化）执行契约
+- `skills/csr-pr-comment-resolver/SKILL.md`：Skill 3（PR 检视意见半自动分诊、点赞/点踩、定向修复与标记已解决）执行契约
 - `README.md`：安装配置、`.csr/config.json` 参数参考与定时任务集成指南

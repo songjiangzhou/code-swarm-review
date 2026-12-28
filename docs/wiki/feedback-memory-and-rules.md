@@ -11,7 +11,7 @@ summary: Skill 2 每日同步流、防 squash/rebase 污染采纳判定、幂等
 `review-feedback-sync`（Skill 2）面向外部定时任务（如每日 Cron）设计，采用严格三步流：
 
 1. **Harvest（`core.cli sync-fetch`）**：按目标分支与日期窗口（`--target-branch`、`--date`、`--tz-offset`）拉取已合并 PR 及其 `<!-- csr:finding ... -->` 评论、线程、反应、解决状态与人类回复，写入 `.csr/feedback/<YYYY-MM-DD>-<safe_branch>.json`（分支名中的 `/`、`\` 规范化为 `__`）。
-2. **Classify（`prompts/classify-feedback.md`）**：由代理将每条收获发现分类为 `FeedbackRecord` 列表并写入 `<classified.json>`，原样保留 `pr_id`、`finding_id`、`fp` 与 `severity`（严禁将 `P0` 降级）。
+2. **Classify（`references/classify-feedback.md`）**：由代理将每条收获发现分类为 `FeedbackRecord` 列表并写入 `<classified.json>`，原样保留 `pr_id`、`finding_id`、`fp` 与 `severity`（严禁将 `P0` 降级）。
 3. **Update Memory & Digest（`core.cli memory-update`）**：幂等更新 `.csr/noise-memory.json` 与 `.csr/rules.md` 自动区块，并生成日报 `.csr/reports/<YYYY-MM-DD>-<safe_branch>.md` 与约定式提交说明 `.csr/reports/<YYYY-MM-DD>-<safe_branch>.commit-msg.txt`。
 
 - **仅本地写入原则**：Skill 2 v1 绝不在内部执行 `git push` 或创建 PR，所有 Git 认证、分支保护与提交推送交由外层 Cron 包装脚本消费 `.commit-msg.txt` 完成。

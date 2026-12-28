@@ -27,7 +27,7 @@ summary: check.py / verify.py 验证体系、verify-pass-tree 印章、确定性
 除真实 Git 仓 E2E 与模块单测外，Layer 3 验证重点加固两类防线：
 
 - **确定性属性/对抗测试（`tests/test_property_invariants.py`）**：基于固定种子 `random.Random(seed)` 运行 200+ 轮纯标准库随机对抗，覆盖 5 大核心不变量：(a) `slicer` 严格 `<= 10` 文件 / `<= 499` 行且变更行守恒；(b) `scoring` / `auto_approve` 单调性、`strictness 1–3` 与 `5/5` 充要性及 draft/`disputed_p0`/head 漂移/排除路径恒拒签；(c) `state` 分级异议（作者永不可自消 P0）与 Pass 2 严格子集；(d) `fingerprints` + `renderer` 含 Markdown/HTML 注入字符的往返无损解析；(e) `memory` 乱序/重复 `FeedbackRecord` 幂等与 `has_p0` 永不抑制。
-- **文档与 Prompt 契约测试（`tests/test_cli_e2e.py`）**：校验 `README.md`、`SKILL.md` 与 `prompts/*.md` 中引用的 `core.cli` 子命令/参数与 `build_parser()` 一致、`.csr/config.json` 示例与 `core/config.py` 默认值一致，并将 3 个 Prompt 中的 JSON 示例送入核心解析器做真实反序列化校验。
+- **文档与 Prompt 契约测试（`tests/test_cli_e2e.py`）**：校验 `README.md`、`SKILL.md` 与 `references/*.md` 中引用的 `core.cli` 子命令/参数与 `build_parser()` 一致、`.csr/config.json` 示例与 `core/config.py` 默认值一致，并将 3 个 Prompt 参考文档中的 JSON 示例送入核心解析器做真实反序列化校验。
 
 ## 3. 本地双钩子纪律
 

@@ -51,17 +51,17 @@ EVERGREEN_DOCS: tuple[tuple[str, str, str], ...] = (
     ),
     (
         "Swarm Review Skill 契约",
-        "../../skills/swarm-review/SKILL.md",
+        "../../skills/csr-swarm-review/SKILL.md",
         "两阶段强收敛 PR 审查执行流水线与硬禁止条款",
     ),
     (
         "Review Feedback Sync Skill 契约",
-        "../../skills/review-feedback-sync/SKILL.md",
+        "../../skills/csr-review-feedback-sync/SKILL.md",
         "每日合并 PR 反馈采集、分类与噪声记忆更新契约",
     ),
     (
         "PR Comment Resolver Skill 契约",
-        "../../skills/pr-comment-resolver/SKILL.md",
+        "../../skills/csr-pr-comment-resolver/SKILL.md",
         "PR 检视意见半自动分诊、点赞/点踩、定向修复与标记已解决契约",
     ),
 )

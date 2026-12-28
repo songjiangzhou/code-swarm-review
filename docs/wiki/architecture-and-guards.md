@@ -57,4 +57,4 @@ summary: 方案选型、L0–L4 五层单向 DAG、基线安全边界、可插�
 - **`ARCH-005` 禁止跨模块私有导入**：拦截 `from core.xxx import _private`。
 - **`ARCH-006` 类型注解与裸容器守卫**：`core/` 全量函数强制参数与返回类型注解，禁止新增未参数化 `dict`/`list`。
 - **`ARCH-007` 存量棘轮基线**：锁定大文件行数上限（默认单文件上限 500 行，超限存量文件只减不增）与逃生舱（`# noqa` / `# type: ignore`）上限；任何放宽必须先征得人工同意。
-- **`ARCH-008` Skills 契约守卫**：校验 `skills/*/SKILL.md` 的 YAML frontmatter 与必需字段契约。
+- **`ARCH-008` Skills 契约守卫**：校验 `skills/*/SKILL.md` 的目录名与 `name` 一致性（仅允许 1–64 位 `a-z`/`0-9`/单连字符 `-`）、YAML frontmatter、`references/` 标准子目录与必需字段契约。

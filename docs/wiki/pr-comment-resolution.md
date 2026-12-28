@@ -8,7 +8,7 @@ summary: Skill 3（pr-comment-resolver）半自动分诊流、SCM 写回契约�
 
 ## 1. 定位与半自动分诊原则
 
-`pr-comment-resolver`（Skill 3，契约见 [`skills/pr-comment-resolver/SKILL.md`](../../skills/pr-comment-resolver/SKILL.md)）补齐 PR 作者侧闭环：针对给定 PR ID 或 PR 链接，完成「拉取未解决检视意见 → AI 读码评估并待人工确认 → 回写 👍/👎 → 仅修复 👍 项并验证 → 标记已修复线程为已解决」。
+`pr-comment-resolver`（Skill 3，契约见 [`skills/csr-pr-comment-resolver/SKILL.md`](../../skills/csr-pr-comment-resolver/SKILL.md)）补齐 PR 作者侧闭环：针对给定 PR ID 或 PR 链接，完成「拉取未解决检视意见 → AI 读码评估并待人工确认 → 回写 👍/👎 → 仅修复 👍 项并验证 → 标记已修复线程为已解决」。
 
 - **半自动分诊（人工确认门禁）**：AI 必须先结合源码上下文给出逐条「建议 👍 修改 / 建议 👎 不改」及评估理由，等待用户确认或微调后再执行任何远程表态或源码修改，避免误点踩真实缺陷或误改架构代码。
 - **默认不擅自推送**：修改并完成受影响测试验证后，向用户汇报 `git diff` 摘要与验证证据，经确认后再执行提交或推送。
