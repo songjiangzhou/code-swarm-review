@@ -1,6 +1,6 @@
 # 反馈意图分类契约
 
-将 `.csr/feedback/<YYYY-MM-DD>-<safe_branch>.json` 中采集到的每一条审查发现，分类并转换为可供 `python3 -m core.cli memory-update` 消费的 `FeedbackRecord` JSON 文件。
+将 `.csr/feedback/<YYYY-MM-DD>-<safe_branch>.json` 中采集到的每一条审查发现，分类并转换为可供 `code-swarm-review memory-update` 消费的 `FeedbackRecord` JSON 文件。
 
 ## 语言要求
 
@@ -9,7 +9,7 @@
 
 ## 输入说明
 
-- 由 `python3 -m core.cli sync-fetch` 写出的采集文件：
+- 由 `code-swarm-review sync-fetch` 写出的采集文件：
   - `pr_count`：日期窗口内已合并 PR 总数（整数）
   - `findings`：采集条目数组，包含 `pr_id`、`finding_id`、`fp`、`severity`、`category`、`diff_scope`、`round`、`reviewed_commit`、`diff_fallback`、`file`、`start_line`、`end_line`、`is_resolved`、`is_outdated`、`comment_body`、`thumbs_up`、`thumbs_down`、`replies`、`dismiss_commands` 以及 `adoption_evidence`（`touched_lines_changed`、`hunk_excerpt`）
 - `out_path`：目标 `classified.json` 文件路径

@@ -5,7 +5,7 @@ description: Use when 需要审查 Pull Request 或 Merge Request、在作者修
 
 # Swarm Review（图增强两阶段强收敛 PR 审查）
 
-基于 `python3 -m core.cli` 与 `codebase-memory-mcp` 编排的图增强、两阶段、强收敛代码审查工作流。
+基于 `code-swarm-review` CLI 与 `codebase-memory-mcp` 编排的图增强、两阶段、强收敛代码审查工作流。
 
 **违反规则字面要求即等同于违反规则精神。**
 
@@ -16,20 +16,20 @@ description: Use when 需要审查 Pull Request 或 Merge Request、在作者修
 
 ## 核心架构约束
 
-- **SCM 平台解耦**：一切 Git 托管平台操作必须通过 `python3 -m core.cli`（`SCMAdapter`）完成。严禁硬编码 `gh` 命令或私自执行临时 `git fetch` / `git worktree` 命令。
-- **确定性切片硬边界**：`python3 -m core.cli slice` 确定性强制每个切片满足基线 `config.slicer` 上限（默认 `<= 15` 个文件、目标 `<= 499` 行且含 `50` 行尾部弹性，硬上限 `<= 549` 行）。严禁手工拆分或估算切片。
+- **SCM 平台解耦**：一切 Git 托管平台操作必须通过 `code-swarm-review`（`SCMAdapter`）完成。严禁硬编码 `gh` 命令或私自执行临时 `git fetch` / `git worktree` 命令。
+- **确定性切片硬边界**：`code-swarm-review slice` 确定性强制每个切片满足基线 `config.slicer` 上限（默认 `<= 15` 个文件、目标 `<= 499` 行且含 `50` 行尾部弹性，硬上限 `<= 549` 行）。严禁手工拆分或估算切片。
 - **两阶段严格隔离**：Pass 1 专注高召回并输出 JSON 文件；Pass 2 **严格仅做过滤与对抗证伪**，绝不发明新发现。
 - **基线分支策略安全**：配置、正向仓库宪法、审查规则与噪音记忆统一由 `preflight.json` 从 PR 的 base 分支读取，严禁信任 PR head 分支上的 `.csr/` 或宪法文件。
 - **强制清理保障**：无论成功还是失败退出，临时 detached worktree 与临时 `codebase-memory-mcp` 图索引都必须清理干净。
 
 ## 审查流水线
 
-从 `code-swarm-review` 仓库外部调用 `python3 -m core.cli` 时，将 `CSR_HOME` 设为本仓库路径，并传入 `PYTHONPATH="$CSR_HOME"`。
+默认直接执行 `code-swarm-review <subcommand> ...`；若环境中未找到 `code-swarm-review`，可通过 `uv tool install git+https://github.com/we-happy-do/code-swarm-review.git` 安装（仓内开发或未安装全局 CLI 时，可回退使用 `PYTHONPATH="$CSR_HOME" python3 -m core.cli <subcommand>`）。
 
 ### Step 0：Preflight、工作区检出与状态同步
 
 ```bash
-PYTHONPATH="$CSR_HOME" python3 -m core.cli preflight \
+code-swarm-review preflight \
   --pr <pr-ref> \
   --repo-root <repo-root>
 ```
@@ -51,7 +51,7 @@ PYTHONPATH="$CSR_HOME" python3 -m core.cli preflight \
 
 1. 使用 `index_status` / `check_index_coverage` 检查 `checkout.graph_project_name` 的索引状态。
 2. 若索引缺失或过期，在 `checkout.checkout_path` 上以项目名 `checkout.graph_project_name` 运行 `index_repository`（当 `checkout.is_temporary` 为 `true` 时显式传入 `index_worktree: true`；若异步运行则等待或检查 `index_status`）。
-3. 若 `codebase-memory-mcp` 不可用，立即执行 Step 4 清理并用中文向用户报错停止。仅当用户明确同意降级为目录邻近度切片时，才允许向 `core.cli slice` 传入 `--allow-no-graph`（这会在 `slices.json` 与 PR 总结中写入可见告警）。
+3. 若 `codebase-memory-mcp` 不可用，立即执行 Step 4 清理并用中文向用户报错停止。仅当用户明确同意降级为目录邻近度切片时，才允许向 `code-swarm-review slice` 传入 `--allow-no-graph`（这会在 `slices.json` 与 PR 总结中写入可见告警）。
 4. 调用 `detect_changes` 分析影响面与耦合边（先以默认 `scope: "impact"` 配合 `via: true` 获取生产影响与耦合，再**额外**以 `scope: "tests"` 配合 `via: true` 捕获受影响测试边 `relation: "TESTS"`——两者为互斥枚举值），并结合 `trace_path` 与 `query_graph` 评估变更风险等级（`LOW`、`MEDIUM`、`HIGH` 或 `CRITICAL`）。涉及大规模重构或符号删除/改名时，若已分别索引 `base_project` 与 `target_project` 快照，可选调用 `compare_graphs` 检查遗漏调用方。对任意变更行数 `>= 500` 的文件，额外调用 `get_file_outline`。
 5. 导出图耦合元数据与大文件大纲：
    - `<run_dir>/graph_edges.json`：对象数组（或 `{"edges": [...]}`），示例如下：
@@ -73,10 +73,10 @@ PYTHONPATH="$CSR_HOME" python3 -m core.cli preflight \
        "src/billing/engine.py": [{"start_line": 120}, {"start_line": 310}]
      }
      ```
-6. 执行确定性切片（必须传入 `--base-sha <pr_info.base_sha>`，确保 `ignore_patterns` 来自基线分支；`core.cli slice` 默认融合 `--base-sha` 历史 Git Co-Change 与 2-hop 共享邻居阻尼聚类/大连通分量社区切分，如需关闭共变融合可传入可选 `--no-co-change`）：
+6. 执行确定性切片（必须传入 `--base-sha <pr_info.base_sha>`，确保 `ignore_patterns` 来自基线分支；`code-swarm-review slice` 默认融合 `--base-sha` 历史 Git Co-Change 与 2-hop 共享邻居阻尼聚类/大连通分量社区切分，如需关闭共变融合可传入可选 `--no-co-change`）：
 
 ```bash
-PYTHONPATH="$CSR_HOME" python3 -m core.cli slice \
+code-swarm-review slice \
   --diff-file <preflight.diff_path> \
   --out <run_dir>/slices.json \
   --graph-edges <run_dir>/graph_edges.json \
@@ -85,7 +85,7 @@ PYTHONPATH="$CSR_HOME" python3 -m core.cli slice \
   --base-sha <pr_info.base_sha>
 ```
 
-确认 `<run_dir>/slices.json` 与紧凑单切片目录 `<run_dir>/slices/<slice_id>.json` 已生成，并**直接从标准输出**读取 `slice_count`、`total_diff_lines` 与 `slices` 路径索引。切片器会自动按 `production`/`test`/`docs` 分轨并结合高危隔离与亲和度装箱（高密度核心生产分量启用 `<= 5` 软文件上限，同轨微尾自动吸收），每切片满足基线 `slicer` 硬上限（默认 `1 <= len(files) <= 15` 且 `1 <= diff_lines <= 549`）。协调者**不要**读取整份 `slices.json` 正文。若省略 `--graph-edges` 且未显式传入 `--allow-no-graph`，`core.cli slice` 会非零退出。
+确认 `<run_dir>/slices.json` 与紧凑单切片目录 `<run_dir>/slices/<slice_id>.json` 已生成，并**直接从标准输出**读取 `slice_count`、`total_diff_lines` 与 `slices` 路径索引。切片器会自动按 `production`/`test`/`docs` 分轨并结合高危隔离与亲和度装箱（高密度核心生产分量启用 `<= 5` 软文件上限，同轨微尾自动吸收），每切片满足基线 `slicer` 硬上限（默认 `1 <= len(files) <= 15` 且 `1 <= diff_lines <= 549`）。协调者**不要**读取整份 `slices.json` 正文。若省略 `--graph-edges` 且未显式传入 `--allow-no-graph`，`code-swarm-review slice` 会非零退出。
 
 ### Step 2：Pass 1 — 并行子代理高召回
 
@@ -95,7 +95,7 @@ PYTHONPATH="$CSR_HOME" python3 -m core.cli slice \
 mkdir -p <run_dir>/pass1
 ```
 
-2. 若 `core.cli slice` 标准输出中 `"slice_count": 0`（如仅修改忽略/二进制文件或增量 diff 为空），跳过 Pass 1 分发并带着空的 `<run_dir>/pass1/` 直接进入 Step 3，以便 Pass 2 复核 `prior_updates`。
+2. 若 `code-swarm-review slice` 标准输出中 `"slice_count": 0`（如仅修改忽略/二进制文件或增量 diff 为空），跳过 Pass 1 分发并带着空的 `<run_dir>/pass1/` 直接进入 Step 3，以便 Pass 2 复核 `prior_updates`。
 3. 否则，按 stdout `slices` 索引为每个切片各派发一个子代理（并发上限 `config.max_concurrency`，默认 `4`），使用 `references/pass1-slice-reviewer.md`。
 4. 仅向每个子代理提供：
    - `slice_path`：stdout 索引中的单切片文件路径（`<run_dir>/slices/<slice_id>.json`，含 `track`，由子代理自行读取，严禁内联复写 `slices.json`）
@@ -110,7 +110,7 @@ mkdir -p <run_dir>/pass1
 1. 在派发 Pass 2 之前，先执行跨切片确定性预聚类，按 `(file, line_overlap)` 归并不同切片对同一位置产生的重复候选：
 
 ```bash
-PYTHONPATH="$CSR_HOME" python3 -m core.cli prepare-pass2 \
+code-swarm-review prepare-pass2 \
   --pass1-dir <run_dir>/pass1 \
   --out <run_dir>/pass2/clustered_pass1.json
 ```
@@ -129,7 +129,7 @@ PYTHONPATH="$CSR_HOME" python3 -m core.cli prepare-pass2 \
 1. 校验 Pass 2 裁决、自动展开预聚类别名、应用确定性护栏、合并兄弟位置与修复建议修正、计算 `1–5` 评分并评估自动批准条件：
 
 ```bash
-PYTHONPATH="$CSR_HOME" python3 -m core.cli validate-pass2 \
+code-swarm-review validate-pass2 \
   --preflight <run_dir>/preflight.json \
   --pass1-dir <run_dir>/pass1 \
   --verdicts <run_dir>/pass2/verdicts.json \
@@ -158,7 +158,7 @@ PYTHONPATH="$CSR_HOME" python3 -m core.cli validate-pass2 \
 3. 渲染结构化精简中文 Markdown 审查输出（含 `<!-- csr:state ... -->`、按 `strictness` 规则生成的 `in_diff` 行内评论与主评论单行 `### 问题清单` `[▶](url)` 链接、以及独立的 `<!-- csr:outside-diff version=1 -->` 评论），经 `SCMAdapter` 发布并执行实时 SHA 的 `approve_pr` 门禁：
 
 ```bash
-PYTHONPATH="$CSR_HOME" python3 -m core.cli publish \
+code-swarm-review publish \
   --preflight <run_dir>/preflight.json \
   --final <run_dir>/final.json \
   --summary-text <run_dir>/summary.txt \
@@ -170,7 +170,7 @@ PYTHONPATH="$CSR_HOME" python3 -m core.cli publish \
 4. **必须始终执行清理**（即使 Step 1–3 或 `publish` 失败也不例外）：
 
 ```bash
-PYTHONPATH="$CSR_HOME" python3 -m core.cli cleanup \
+code-swarm-review cleanup \
   --preflight <run_dir>/preflight.json
 ```
 
@@ -180,17 +180,17 @@ PYTHONPATH="$CSR_HOME" python3 -m core.cli cleanup \
 
 | 步骤 | 命令 / 工具 | 产物 |
 | --- | --- | --- |
-| 0. Preflight | `python3 -m core.cli preflight --pr <ref> --repo-root <root>` | `<run_dir>/preflight.json`、`full.diff`、可选 `incremental.diff` |
+| 0. Preflight | `code-swarm-review preflight --pr <ref> --repo-root <root>` | `<run_dir>/preflight.json`、`full.diff`、可选 `incremental.diff` |
 | 1a. 图分析 | `codebase-memory-mcp`：`index_status`、`check_index_coverage`、`index_repository`（临时 worktree 传 `index_worktree: true`）、`detect_changes`（默认 `scope: "impact"` + `via: true` 查生产影响，再额外 `scope: "tests"` + `via: true` 查 `TESTS` 边）、`trace_path`、`query_graph`、`compare_graphs`（可选，需同时索引 `base_project` 与 `target_project` 快照）、`get_file_outline` | `<run_dir>/graph_edges.json`、`<run_dir>/outlines.json` |
-| 1b. 切片 | `python3 -m core.cli slice --diff-file ... --out ... --graph-edges ... [--allow-no-graph] [--no-co-change] --outlines ... --repo-root ... --base-sha ...` | `<run_dir>/slices.json` + `<run_dir>/slices/<slice_id>.json`（默认 `<= 15` 文件、`<= 549` 硬上限行；融合 `--base-sha` Co-Change、2-hop 聚类与分轨风险隔离） |
+| 1b. 切片 | `code-swarm-review slice --diff-file ... --out ... --graph-edges ... [--allow-no-graph] [--no-co-change] --outlines ... --repo-root ... --base-sha ...` | `<run_dir>/slices.json` + `<run_dir>/slices/<slice_id>.json`（默认 `<= 15` 文件、`<= 549` 硬上限行；融合 `--base-sha` Co-Change、2-hop 聚类与分轨风险隔离） |
 | 2. Pass 1 | 并行子代理（`references/pass1-slice-reviewer.md`） | `<run_dir>/pass1/<slice_id>.json` |
-| 3a. 预聚类 | `python3 -m core.cli prepare-pass2 --pass1-dir ... --out ...` | `<run_dir>/pass2/clustered_pass1.json` |
+| 3a. 预聚类 | `code-swarm-review prepare-pass2 --pass1-dir ... --out ...` | `<run_dir>/pass2/clustered_pass1.json` |
 | 3b. Pass 2 | 仅过滤验证代理（`references/pass2-adversarial.md`） | `<run_dir>/pass2/verdicts.json` |
-| 4a. 校验 | `python3 -m core.cli validate-pass2 --preflight ... --pass1-dir ... --verdicts ... --clusters ... --risk-level ... --out ...` | `<run_dir>/final.json` |
-| 4b. 发布 | `python3 -m core.cli publish --preflight ... --final ... --summary-text ... [--mermaid-file ...] --out ...` | `<run_dir>/publish.json` |
-| 4c. 清理 | `python3 -m core.cli cleanup --preflight ...` + `delete_project(checkout.graph_project_name)` | 移除临时 worktree 与临时图索引 |
+| 4a. 校验 | `code-swarm-review validate-pass2 --preflight ... --pass1-dir ... --verdicts ... --clusters ... --risk-level ... --out ...` | `<run_dir>/final.json` |
+| 4b. 发布 | `code-swarm-review publish --preflight ... --final ... --summary-text ... [--mermaid-file ...] --out ...` | `<run_dir>/publish.json` |
+| 4c. 清理 | `code-swarm-review cleanup --preflight ...` + `delete_project(checkout.graph_project_name)` | 移除临时 worktree 与临时图索引 |
 
-运行 `python3 -m core.cli <subcommand> --help` 查看完整参数说明。
+运行 `code-swarm-review <subcommand> --help` 查看完整参数说明。
 
 ## 收敛机制、分级异议权限与评分
 
@@ -204,22 +204,22 @@ PYTHONPATH="$CSR_HOME" python3 -m core.cli cleanup \
 
 ## 硬性禁令
 
-- **严禁**直接执行 `gh pr view`、`gh pr diff`、`gh pr review`、`gh api` 或裸 `git fetch origin pull/...`——一律通过 `python3 -m core.cli`。
+- **严禁**直接执行 `gh pr view`、`gh pr diff`、`gh pr review`、`gh api` 或裸 `git fetch origin pull/...`——一律通过 `code-swarm-review`。
 - **严禁**在 `.csr/worktrees/` 之外私自创建临时 worktree 或直接审查脏本地工作区——一律使用 `preflight.json` 给出的 `checkout.checkout_path`。
-- **严禁**跳过 `core.cli slice`、手工切片、把整份 `slices.json` 复写给子代理，或超基线 `slicer` 硬上限。
+- **严禁**跳过 `code-swarm-review slice`、手工切片、把整份 `slices.json` 复写给子代理，或超基线 `slicer` 硬上限。
 - **严禁**跳过 `<run_dir>/pass1/<slice_id>.json`、合并 Pass 1/Pass 2 或增加第 3+ 轮润色。
 - **严禁**让 Pass 2 发明新发现或绕过 `validate-pass2`。
 - **严禁**从 PR head 或 worktree 读 `.csr/` 或宪法文件——一律用 `preflight.json` 与 `--base-sha`。
 - **严禁**在 `INCREMENTAL` 模式对未改动文件留 `P1`/`P2` 评论（含 `[nit]` / “可选后续优化”；仅经证实的 `P0` 及本轮增量契约破损且标明 `trigger_source_symbol` 的 `P1` `outside_diff` 例外）。
-- **严禁**绕过 `core.cli publish` 发 `Request Changes` / `Approve`，或跳过 `core.cli cleanup` 与 `delete_project`。
+- **严禁**绕过 `code-swarm-review publish` 发 `Request Changes` / `Approve`，或跳过 `code-swarm-review cleanup` 与 `delete_project`。
 
 ## 必须拒绝的常见借口
 
 | 借口 | 事实 |
 | --- | --- |
-| “直接跑 `gh pr diff` 比走 `core.cli` 更快。” | 会破坏内网 `SCMAdapter` 解耦、基线安全策略加载与评论指纹状态同步。 |
+| “直接跑 `gh pr diff` 比走 `code-swarm-review` 更快。” | 会破坏内网 `SCMAdapter` 解耦、基线安全策略加载与评论指纹状态同步。 |
 | “我先在 `../review-pr-N` 建个临时目录，待会儿删。” | 会在 `.csr/worktrees/` 之外残留脏 worktree 并泄漏 `codebase-memory-mcp` 索引。应由 `preflight` + `cleanup` + `delete_project` 统一管理生命周期。 |
-| “按 Auth/Billing/API/Migrations 分组比 `core.cli slice` 更清楚。” | 手工分组会突破基线 `slicer` 上限并丢失图耦合边与风险隔离。 |
+| “按 Auth/Billing/API/Migrations 分组比 `code-swarm-review slice` 更清楚。” | 手工分组会突破基线 `slicer` 上限并丢失图耦合边与风险隔离。 |
 | “再加第 3 轮润色可以多找几个 Bug。” | 违背两阶段隔离架构；未经对抗证伪的额外轮次会重新引入噪音并破坏收敛性。 |
 | “Pass 2 发现了个 Pass 1 漏掉的真 Bug，顺手加上吧。” | 违背仅过滤证伪契约，`validate-pass2` 会将其以 `invented_by_pass2` 直接拦截。 |
 | “我在未改动文件上只留个 `[nit / 可选后续优化]`。” | 会破坏第 2 轮及以上的强收敛保证。除经证实的 `P0` 与本轮增量契约破损的 `P1` `outside_diff`（带 `trigger_source_symbol`）外，未改动文件上的候选必须以 `out_of_incremental_scope`、`trivial_nit` 或 `speculative_or_intent` 拒绝。 |
@@ -234,4 +234,4 @@ PYTHONPATH="$CSR_HOME" python3 -m core.cli cleanup \
 - 写出 `temp_id` 不存在于 `pass1/*.json` 的 Pass 2 裁决
 - 在第 2 轮及以上对未改动代码用“可选后续优化”或“非阻塞建议”打擦边球
 - 将作者对 `P0` 的 `👎` 或回复当成 `dismissed`
-- 结束审查时忘记执行 `core.cli cleanup` 与 `delete_project`
+- 结束审查时忘记执行 `code-swarm-review cleanup` 与 `delete_project`

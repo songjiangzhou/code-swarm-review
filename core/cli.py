@@ -12,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from core import __version__
 from core.config import CSRConfig, SCMConfig, load_base_constitution, load_config, read_base_file
 from core.fingerprints import (
     is_csr_metadata_comment,
@@ -1079,9 +1080,10 @@ def _cmd_memory_update(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="python3 -m core.cli",
+        prog="code-swarm-review",
         description="Deterministic core CLI for code-swarm-review.",
     )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     p_preflight = subparsers.add_parser("preflight", help="Prepare PR review checkout and state.")

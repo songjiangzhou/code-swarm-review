@@ -46,7 +46,7 @@
 
 ## 输出文件契约
 
-向 `out_path` 写入严格合法的 JSON，并完全匹配以下 Schema（供 `python3 -m core.cli validate-pass2` 消费）：
+向 `out_path` 写入严格合法的 JSON，并完全匹配以下 Schema（供 `code-swarm-review validate-pass2` 消费）：
 
 - 顶层对象键：
   - `"slice_id"`：字符串，与 `slice.slice_id` 一致

@@ -1,3 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "code-swarm-review"
+version = "0.1.0"
+description = "Graph-enhanced, two-pass AI code review core CLI and pluggable SCM adapters."
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+dependencies = []
+
+[project.scripts]
+code-swarm-review = "core.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["core*"]
+
 [tool.ruff]
 target-version = "py310"
 line-length = 100

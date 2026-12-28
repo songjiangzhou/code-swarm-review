@@ -94,7 +94,7 @@ while read -r local_ref local_sha remote_ref remote_sha; do
       ;;
     refs/heads/main)
       echo "==> [pre-push main] 严格零残留文档门禁"
-      env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_PREFIX \
+      env -u PYTHONPATH -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_PREFIX \
         python3 scripts/check_pr_docs.py --head "$local_sha"
       check_verify_stamp "$local_sha" "$remote_ref" "$remote_sha"
       ;;
@@ -103,11 +103,11 @@ while read -r local_ref local_sha remote_ref remote_sha; do
         echo "⚠️  警告：已通过 SKIP_COMMIT_GUARD=1 跳过 PR Commit 卫生检查。" >&2
       else
         echo "==> [pre-push branch] PR Commit 卫生检查"
-        env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_PREFIX \
+        env -u PYTHONPATH -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_PREFIX \
           python3 scripts/check_pr_commits.py --head "$local_sha"
       fi
       echo "==> [pre-push branch] 文档门禁（允许纯方案 Draft RFC）"
-      env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_PREFIX \
+      env -u PYTHONPATH -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_PREFIX \
         python3 scripts/check_pr_docs.py --head "$local_sha" --allow-draft-rfc
       check_verify_stamp "$local_sha" "$remote_ref" "$remote_sha"
       ;;

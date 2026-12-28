@@ -4128,13 +4128,28 @@ class TestCLIEndToEnd(unittest.TestCase):
         for subcmd in sub_flags:
             self.assertIn(subcmd, combined_docs, f"Subcommand {subcmd!r} missing from docs/skills")
 
-        # Validate every `python3 -m core.cli <subcmd> ...` command line or multi-line bash block.
-        cmd_re = re.compile(r"python3\s+-m\s+core\.cli\s+([a-z0-9-]+)([^\n`]*)")
+        # Validate every `code-swarm-review <subcmd> ...` or `python3 -m core.cli <subcmd> ...`
+        # command line or multi-line bash block.
+        cmd_re = re.compile(
+            r"(?:(?:^|[`;&|])[ \t]*code-swarm-review|python3\s+-m\s+core\.cli)\s+([a-z][a-z0-9-]*)([^\n`]*)",
+            re.MULTILINE,
+        )
+        top_flag_re = re.compile(
+            r"(?:^|[`;&|])[ \t]*code-swarm-review\s+(--[a-z][a-z0-9-]*)",
+            re.MULTILINE,
+        )
         flag_re = re.compile(r"(--[a-z][a-z0-9-]*)")
-        all_known_flags = set().union(*sub_flags.values()) | {"--help"}
+        all_known_flags = set().union(*sub_flags.values()) | {"--help", "--version"}
         for doc_path in doc_files:
             text = doc_path.read_text(encoding="utf-8")
             normalized = text.replace("\\\n", " ")
+            for top_match in top_flag_re.finditer(normalized):
+                top_flg = top_match.group(1)
+                self.assertIn(
+                    top_flg,
+                    {"--help", "--version"},
+                    f"Unknown top-level flag {top_flg!r} referenced in {doc_path.relative_to(root)}",
+                )
             for match in cmd_re.finditer(normalized):
                 subcmd = match.group(1)
                 if subcmd == "<subcommand>":
@@ -4161,14 +4176,20 @@ class TestCLIEndToEnd(unittest.TestCase):
                         f"Unknown inline flag {inline_flag!r} in {doc_path.relative_to(root)}",
                     )
 
-        # Verify every bash code block in SKILL.md files has zero `gh` CLI calls and includes required flags.
+        # Verify every bash code block in SKILL.md files has zero `gh` CLI calls,
+        # uses `code-swarm-review` (not PYTHONPATH fallback), and includes required flags.
         bash_block_re = re.compile(r"```bash\n(.*?)```", re.DOTALL)
+        primary_cli_re = re.compile(
+            r"(?:^|[;&|])[ \t]*code-swarm-review\s+([a-z][a-z0-9-]*)",
+            re.MULTILINE,
+        )
         for skill_doc in [
             root / "skills" / "csr-swarm-review" / "SKILL.md",
             root / "skills" / "csr-review-feedback-sync" / "SKILL.md",
             root / "skills" / "csr-pr-comment-resolver" / "SKILL.md",
         ]:
             text = skill_doc.read_text(encoding="utf-8")
+            primary_invocations = 0
             for block_match in bash_block_re.finditer(text):
                 block = block_match.group(1)
                 self.assertNotRegex(
@@ -4176,7 +4197,13 @@ class TestCLIEndToEnd(unittest.TestCase):
                     r"(?:^|\s)gh\s+",
                     f"Unexpected gh CLI call in bash block of {skill_doc.relative_to(root)}",
                 )
+                self.assertNotIn(
+                    'PYTHONPATH="$CSR_HOME" python3 -m core.cli',
+                    block,
+                    f"Unexpected PYTHONPATH fallback in bash block of {skill_doc.relative_to(root)}",
+                )
                 normalized_block = block.replace("\\\n", " ")
+                primary_invocations += len(primary_cli_re.findall(normalized_block))
                 for cmd_match in cmd_re.finditer(normalized_block):
                     subcmd = cmd_match.group(1)
                     used_flags = set(flag_re.findall(cmd_match.group(2)))
@@ -4186,6 +4213,11 @@ class TestCLIEndToEnd(unittest.TestCase):
                         set(),
                         f"Missing required flags {missing} for {subcmd!r} in {skill_doc.relative_to(root)}",
                     )
+            self.assertGreater(
+                primary_invocations,
+                0,
+                f"Expected at least one `code-swarm-review <subcmd>` invocation in bash blocks of {skill_doc.relative_to(root)}",
+            )
 
 
     def test_preflight_without_default_branch_ref_fails_closed_on_scm_options(self) -> None:

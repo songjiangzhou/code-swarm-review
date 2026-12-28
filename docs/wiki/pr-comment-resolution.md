@@ -26,7 +26,7 @@ summary: Skill 3（pr-comment-resolver）半自动分诊流、SCM 写回契约�
   - `add_comment_reaction` 双轨路由：纯数字 REST 评论 ID 走 `pulls/comments/{id}/reactions` 或 `issues/comments/{id}/reactions`，GraphQL Node ID（如 `PRRC_...`）走 `addReaction` mutation，且所有写回均经 `_extract_pr_number` 校验防跨仓库 PR URL 误操作。
   - `reply_review_thread` 走 `addPullRequestReviewThreadReply` mutation；`resolve_review_thread` 走 `resolveReviewThread` mutation 并强校验返回 `isResolved is True`。
 - **L2 `core/review_comments.py`**：纯离线确定性引擎，负责 `normalize_vote`、`extract_review_items`、`validate_triage_decisions`（强制绑定权威 `thread_id`/`comment_id`，防止伪造 ID）与 `validate_resolution_targets`。
-- **L4 `core/resolve_ops.py`**：向 `core/cli.py` 注册 3 个子命令：
+- **L4 `core/resolve_ops.py`**：通过 `code-swarm-review`（`core/cli.py`，本地开发兼容 `python3 -m core.cli`）注册 3 个子命令：
   1. `fetch-comments`：拉取未解决线程（及无线程对应的顶层折叠 CSR 发现），默认落盘 `.csr/runs/pr-<pr_key>/comments/comments.json`；支持 `--include-resolved`、`--csr-only`。
   2. `apply-reactions`：按确认后的 `triage.json` 回写 `+1`/`-1` 表情及可选 `reply_body`，产出 `reactions.json`。
   3. `resolve-comments`：对照 `comments.json`、`triage.json` 与 `resolutions.json` 标记已修复线程为已解决，产出 `resolve-result.json`。

@@ -16,6 +16,7 @@ SCRIPTS_DIR = REPO_ROOT / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+import check as check_script  # noqa: E402
 import check_pr_commits  # noqa: E402
 import check_pr_docs  # noqa: E402
 import install_hooks  # noqa: E402
@@ -409,6 +410,41 @@ class TestVerifyStampAndHooks(unittest.TestCase):
             self.assertEqual(after_cfg, before_cfg)
             self.assertNotIn("bare = true", after_cfg)
             self.assertNotIn("[user]", after_cfg)
+
+    def test_hooks_and_gate_scripts_ignore_external_pythonpath(self) -> None:
+        from unittest import mock
+
+        for hook_name in ("pre-commit", "pre-push"):
+            hook_text = (SCRIPTS_DIR / "git-hooks" / hook_name).read_text(encoding="utf-8")
+            self.assertIn(
+                "-u PYTHONPATH",
+                hook_text,
+                f"{hook_name} must unset PYTHONPATH before invoking python3",
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            shadow_root = Path(tmp) / "shadow_repo"
+            (shadow_root / "tests").mkdir(parents=True)
+            (shadow_root / "tests" / "__init__.py").write_text("", encoding="utf-8")
+            (shadow_root / "tests" / "test_cli_e2e.py").write_text(
+                "# Shadow module without TestCLIEndToEnd\n",
+                encoding="utf-8",
+            )
+
+            polluted_env = {**_clean_git_env(), "PYTHONPATH": str(shadow_root)}
+            probe_cmd = [
+                sys.executable,
+                "-c",
+                (
+                    "import os, sys, tests.test_cli_e2e as m; "
+                    "sys.exit(0 if 'PYTHONPATH' not in os.environ and hasattr(m, 'TestCLIEndToEnd') else 1)"
+                ),
+            ]
+            with mock.patch.dict(os.environ, polluted_env, clear=True):
+                rc_check = check_script._run_step("check-no-pythonpath", probe_cmd)
+                rc_verify, _ = verify_script._run_step("verify-no-pythonpath", probe_cmd)
+            self.assertEqual(rc_check, 0, "check._run_step leaked external PYTHONPATH to child process")
+            self.assertEqual(rc_verify, 0, "verify._run_step leaked external PYTHONPATH to child process")
 
 
 if __name__ == "__main__":

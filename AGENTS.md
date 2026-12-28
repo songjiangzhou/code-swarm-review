@@ -27,6 +27,7 @@
 
 ## 唯一标准命令入口
 
+- **核心 CLI 入口**：`code-swarm-review <subcommand>`（通过 `pyproject.toml` 暴露 `core.cli:main`，支持 `--version`；本地开发亦兼容 `python3 -m core.cli <subcommand>`）
 - **秒级内循环**：`python3 scripts/check.py`（支持 `--guards-only` / `--tests-only`；执行 `py_compile`、架构与 CLI/Skills 契约守卫、`test_scripts_gates`、`--wiki-only` 与全量 `unittest`）
 - **全量验收与印章**：`python3 scripts/verify.py`（支持 `--json-out <path>`；校验工作区干净与 `HEAD^{tree}` 不变、以 `LC_ALL=C LANG=C python3 -W error` 跑全量含属性测试与文档零残留检查，并写入 `verify-pass-tree` 印章）
 - **单文件测试速查**：`python3 -W error -m unittest tests.<module> -v`

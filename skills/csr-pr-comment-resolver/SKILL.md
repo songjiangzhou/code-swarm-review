@@ -5,7 +5,7 @@ description: Use when 需要针对给定 PR ID 或 PR 链接处理代码检视�
 
 # PR Comment Resolver（PR 检视意见分诊、表态与定向修复）
 
-基于 `python3 -m core.cli`（`fetch-comments`、`apply-reactions`、`resolve-comments`）编排的 PR 检视意见处理工作流：拉取未解决检视意见 → AI 读码评估并呈报分诊清单待用户确认 → 统一回写 👍/👎 → 仅针对 👍 修改代码并验证 → 确认提交/推送后仅将已修复的 👍 线程标记为已解决。
+基于 `code-swarm-review` CLI（`fetch-comments`、`apply-reactions`、`resolve-comments`）编排的 PR 检视意见处理工作流：拉取未解决检视意见 → AI 读码评估并呈报分诊清单待用户确认 → 统一回写 👍/👎 → 仅针对 👍 修改代码并验证 → 确认提交/推送后仅将已修复的 👍 线程标记为已解决。
 
 **违反规则字面要求即等同于违反规则精神。**
 
@@ -16,7 +16,7 @@ description: Use when 需要针对给定 PR ID 或 PR 链接处理代码检视�
 
 ## 核心架构约束
 
-- **SCM 平台解耦**：一切拉取检视意见、添加 👍/👎 表情反应、回复线程与标记线程已解决操作，**必须**通过 `python3 -m core.cli`（`SCMAdapter`）完成。严禁直接执行 `gh pr view`、`gh pr checkout`、`gh api` 或手写 GraphQL mutation。
+- **SCM 平台解耦**：一切拉取检视意见、添加 👍/👎 表情反应、回复线程与标记线程已解决操作，**必须**通过 `code-swarm-review`（`SCMAdapter`）完成。严禁直接执行 `gh pr view`、`gh pr checkout`、`gh api` 或手写 GraphQL mutation。
 - **半自动分诊门禁（先确认、后表态与改码）**：AI 先阅读源码上下文并输出逐条分诊建议（建议 `👍 修改` 或 `👎 不改` 及一句话理由），**必须等待用户明确确认或调整清单后**，才能执行 `apply-reactions`、修改代码或执行 `resolve-comments`。即使用户催促“时间紧直接全干完”，在未给出最终确认的逐条裁决前也不得跳过分诊确认步骤（除非用户已明确逐条指定每条意见的赞/踩结论）。
 - **严格区分 👍 与 👎**：仅对最终确认为 `vote: "up"` 的检视意见修改代码；所有 `vote: "down"` 的意见严禁修改代码，也严禁标记为已解决。`resolve-comments` 在核心层强制执行 fail-closed 护栏——一旦 `--resolutions` 中混入 `down`、未表态或未知 `item_id`，命令将在任何远程写操作前直接报错中止。
 - **先验证后解决、默认不擅自推送**：必须先完成代码修改并通过受影响测试/检查验证；在提交或推送到 PR 分支前须向用户展示改动与验证结果并征得确认（默认绝不静默执行 `git push`），随后才对已实际修复并验证通过的 👍 线程执行 `resolve-comments`。
@@ -24,14 +24,14 @@ description: Use when 需要针对给定 PR ID 或 PR 链接处理代码检视�
 
 ## 四步处理流水线
 
-从 `code-swarm-review` 仓库外部调用 `python3 -m core.cli` 时，将 `CSR_HOME` 设为本仓库路径，并传入 `PYTHONPATH="$CSR_HOME"`。
+默认直接执行 `code-swarm-review <subcommand> ...`；若环境中未找到 `code-swarm-review`，可通过 `uv tool install git+https://github.com/we-happy-do/code-swarm-review.git` 安装（仓内开发或未安装全局 CLI 时，可回退使用 `PYTHONPATH="$CSR_HOME" python3 -m core.cli <subcommand>`）。
 
 ### Step 1：拉取 PR 检视意见（`fetch-comments`）
 
 支持直接传入 PR 编号/ID 或完整 PR 链接：
 
 ```bash
-PYTHONPATH="$CSR_HOME" python3 -m core.cli fetch-comments \
+code-swarm-review fetch-comments \
   --pr <pr-ref> \
   --repo-root <repo-root>
 ```
@@ -78,7 +78,7 @@ PYTHONPATH="$CSR_HOME" python3 -m core.cli fetch-comments \
 ### Step 3：回写点赞与点踩（`apply-reactions`）
 
 ```bash
-PYTHONPATH="$CSR_HOME" python3 -m core.cli apply-reactions \
+code-swarm-review apply-reactions \
   --comments <run_dir>/comments.json \
   --decisions <run_dir>/triage.json \
   --repo-root <repo-root>
@@ -109,7 +109,7 @@ PYTHONPATH="$CSR_HOME" python3 -m core.cli apply-reactions \
 5. **执行标记已解决**：
 
 ```bash
-PYTHONPATH="$CSR_HOME" python3 -m core.cli resolve-comments \
+code-swarm-review resolve-comments \
   --comments <run_dir>/comments.json \
   --decisions <run_dir>/triage.json \
   --resolutions <run_dir>/resolutions.json \
@@ -122,17 +122,17 @@ PYTHONPATH="$CSR_HOME" python3 -m core.cli resolve-comments \
 
 | 步骤 | 命令 / 动作 | 产物 / 结果 |
 | --- | --- | --- |
-| 1. 拉取意见 | `python3 -m core.cli fetch-comments --pr <ref> --repo-root <root>` | `<run_dir>/comments.json` |
+| 1. 拉取意见 | `code-swarm-review fetch-comments --pr <ref> --repo-root <root>` | `<run_dir>/comments.json` |
 | 2. 分诊确认 | 读码评估 → 展示中文分诊表 → 等待用户确认 | `<run_dir>/triage.json` |
-| 3. 回写赞/踩 | `python3 -m core.cli apply-reactions --comments ... --decisions ... --repo-root <root>` | `<run_dir>/reactions.json`（支持内网降级） |
+| 3. 回写赞/踩 | `code-swarm-review apply-reactions --comments ... --decisions ... --repo-root <root>` | `<run_dir>/reactions.json`（支持内网降级） |
 | 4a. 修复验证 | 仅修改 `vote == "up"` 代码 → 运行测试验证 → 确认提交/推送 | 本地代码修复与验证证据 |
-| 4b. 标记解决 | `python3 -m core.cli resolve-comments --comments ... --decisions ... --resolutions ... --repo-root <root>` | `<run_dir>/resolve-result.json`（fail-closed 护栏） |
+| 4b. 标记解决 | `code-swarm-review resolve-comments --comments ... --decisions ... --resolutions ... --repo-root <root>` | `<run_dir>/resolve-result.json`（fail-closed 护栏） |
 
-运行 `python3 -m core.cli <subcommand> --help` 查看完整参数说明。
+运行 `code-swarm-review <subcommand> --help` 查看完整参数说明。
 
 ## 硬性禁令
 
-- **严禁**直接执行 `gh pr view`、`gh pr checkout`、`gh api` 或手写 GraphQL mutation——一律通过 `python3 -m core.cli`。
+- **严禁**直接执行 `gh pr view`、`gh pr checkout`、`gh api` 或手写 GraphQL mutation——一律通过 `code-swarm-review`。
 - **严禁**跳过 Step 2 人工确认分诊清单就直接回写 👍/👎、改代码或 resolve（即使用户催促发版时间紧，也必须先给出分诊表获确认）。
 - **严禁**修改任何 `vote == "down"` 意见对应的代码，或试图将 `vote == "down"` / 未表态条目写入 `resolutions.json`。
 - **严禁**在代码修复尚未通过测试验证前执行 `resolve-comments`。
@@ -143,7 +143,7 @@ PYTHONPATH="$CSR_HOME" python3 -m core.cli resolve-comments \
 
 | 借口 | 事实 |
 | --- | --- |
-| “直接跑 `gh api` / `gh pr checkout` 比走 `core.cli` 更快。” | 会破坏内网 `SCMAdapter` 解耦、跨仓库 URL 校验、能力降级以及 fail-closed 护栏，且违反 `ARCH-004`。 |
+| “直接跑 `gh api` / `gh pr checkout` 比走 `code-swarm-review` 更快。” | 会破坏内网 `SCMAdapter` 解耦、跨仓库 URL 校验、能力降级以及 fail-closed 护栏，且违反 `ARCH-004`。 |
 | “用户说马上发版别停下来问，我直接全自动分诊改完 push 吧。” | 误点踩真实缺陷或误改架构代码的返工成本远高于一次确认；半自动分诊门禁要求先展示清单获确认，且默认禁止擅自 `git push`。 |
 | “这条意见虽然点踩了，为了赶紧合并顺手一起改了/一起 resolve 了吧。” | 点踩即明确拒绝采纳：既不能自相矛盾地修改代码，也不能擅自关闭审阅者未决分歧。`resolve-comments` 也会以 `not_upvoted` 硬拦截。 |
 | “测试跑太慢了，代码改完先 resolve 全部线程再慢慢跑测试。” | 未经验证的修复可能存在回归或编译错误；提前 resolve 会造成状态失真并触发误合并。必须先验证通过再 resolve。 |
