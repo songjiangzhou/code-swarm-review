@@ -38,11 +38,12 @@ summary: check.py / verify.py 验证体系、verify-pass-tree 印章、确定性
   - 拦截敏感、缓存与临时文件：`.env*`（放行 `.example`/`.sample`）、`.config.json`、`CLAUDE.md`、`__pycache__/`、`*.pyc`、`.csr/{worktrees,runs,feedback,reports}/`、`*.pem`/`*.key`。
   - 按暂存改动路径增量触发：`core/`、`skills/`、`README.md`、`tests/arch/` → `py_compile` + 架构与 CLI/Skills 契约守卫；`scripts/`、`.github/workflows/` → `test_scripts_gates.py`；`docs/` → `check_pr_docs.py --wiki-only`。
 - **`pre-push`（PR 准入防线）**：
-  - 校验 PR Commit 卫生（`scripts/check_pr_commits.py`：拦截 `wip`/`tmp`/`fixup!`/merge commit/本 PR 自修提交，默认 `maxCommits=5`、`maxNonIndependentCommits=2`；紧急逃生 `SKIP_COMMIT_GUARD=1`）。
-  - 校验文档零残留（特性分支允许 `--allow-draft-rfc`，推送 `main` 严禁放行）。
+  - 校验文档零残留（`scripts/check_pr_docs.py`：特性分支允许 `--allow-draft-rfc`，推送 `main` 严禁放行）。
   - 触及高风险路径（`core/**`、`scripts/**`、`tests/arch/**`、`tests/test_scripts_gates.py`、`.github/workflows/**`、`skills/*/SKILL.md`）时强校验 `verify-pass-tree == local_sha^{tree}`（紧急逃生仅允许 `SKIP_VERIFY_GUARD=1`）。
+  - 注：原分支粒度 Commit 卫生检查已由 GitHub Squash-only merge（`PR_TITLE` + `PR_BODY`）与独立 PR 标题工作流取代，`pre-push` 仅保留上述 `check_pr_docs.py` 与 `verify-pass-tree` 高风险印章守卫。
 
 ## 4. CI 工程约束与 LLM Wiki 零残留门禁
 
-- **确定性 CI（`.github/workflows/ci.yml`）**：全部 Job 显式锁定 `runs-on: ubuntu-24.04` 与 **`timeout-minutes: 3`**，拆分为 `architecture-and-skill-guards`（`ruff check` + `tests/arch`）、`docs-and-wiki`、`pr-commits`、`core-tests`（运行 `scripts/verify.py --json-out` 并上传验收 JSON artifact）与 `python-310-compat`。
+- **确定性 CI（`.github/workflows/ci.yml`）**：全部 Job 显式锁定 `runs-on: ubuntu-24.04` 与 **`timeout-minutes: 3`**，拆分为 4 个 Job：`architecture-and-skill-guards`（`ruff check` + `tests/arch`）、`docs-and-wiki`、`core-tests`（运行 `scripts/verify.py --json-out` 并上传验收 JSON artifact）与 `python-310-compat`；`pull_request` 不监听 `edited` 事件，避免修改 PR 标题/描述时取消或重跑全量 CI。
+- **轻量 PR 标题门禁（`.github/workflows/pr-title.yml`）**：对应 `Protect main` Ruleset 必检状态名 **`PR Title Conventional Check`**，监听 `pull_request` 的 `opened`、`edited`、`reopened`、`synchronize`，锁定 `runs-on: ubuntu-24.04` 与 **`timeout-minutes: 3`**，零 checkout、零第三方 Action，通过 `env.PR_TITLE` 使用 Python 标准库正则校验约定式提交格式。
 - **LLM Wiki 范式**：`docs/wiki/` 必须保持扁平单层、仅允许 `title`/`category`/`summary` 三键 frontmatter、禁建 `log.md`、禁写 `## 变更日志` / `## Changelog`；`docs/wiki/index.md` 仅由 `scripts/wiki_index.py --write` 自动生成并通过 `--check` 校验。合入主干前，`docs/superpowers/` 与 `docs/research/` 中的临时设计/计划稿必须完成 `ingest` 编译并清空删除。

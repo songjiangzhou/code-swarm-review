@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 
@@ -17,7 +18,6 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import check as check_script  # noqa: E402
-import check_pr_commits  # noqa: E402
 import check_pr_docs  # noqa: E402
 import install_hooks  # noqa: E402
 import verify as verify_script  # noqa: E402
@@ -177,38 +177,6 @@ class TestWikiIndexAndPrDocs(unittest.TestCase):
         self.assertFalse(rfc_with_code.ok)
 
 
-class TestPrCommitsHygiene(unittest.TestCase):
-    def test_clean_independent_commits_pass(self) -> None:
-        commits = [
-            check_pr_commits.PrCommit("a" * 40, "feat(core): add git ops", 1, ("core/git_ops.py",)),
-            check_pr_commits.PrCommit("b" * 40, "docs(wiki): add wiki pages", 1, ("docs/wiki/a.md",)),
-        ]
-        res = check_pr_commits.analyze_pr_commits(commits)
-        self.assertTrue(res.ok, res.violations)
-
-    def test_detects_process_merge_self_fix_and_overflow(self) -> None:
-        commits = [
-            check_pr_commits.PrCommit("1" * 40, "wip: draft", 1, ("core/a.py",)),
-            check_pr_commits.PrCommit("2" * 40, "Merge branch 'main'", 2, ("core/b.py",)),
-            check_pr_commits.PrCommit("3" * 40, "fix(core): patch typo", 1, ("core/a.py",)),
-            check_pr_commits.PrCommit("4" * 40, "feat(core): tweak a", 1, ("core/a.py",)),
-            check_pr_commits.PrCommit("5" * 40, "feat(core): tweak c", 1, ("core/c.py",)),
-            check_pr_commits.PrCommit("6" * 40, "chore(ci): update", 1, (".github/workflows/ci.yml",)),
-        ]
-        res = check_pr_commits.analyze_pr_commits(commits)
-        self.assertFalse(res.ok)
-        codes = {v.code for v in res.violations}
-        self.assertTrue(
-            {
-                "process_prefix",
-                "merge_commit",
-                "self_fix_commit",
-                "non_independent_commits",
-                "too_many_commits",
-            }.issubset(codes)
-        )
-
-
 class TestVerifyStampAndHooks(unittest.TestCase):
     def test_verify_stamp_only_writes_on_clean_matching_tree(self) -> None:
         from unittest import mock
@@ -289,21 +257,120 @@ class TestVerifyStampAndHooks(unittest.TestCase):
         self.assertNotIn("astral-sh/setup-ruff", ci_text)
         self.assertIn("pip install --disable-pip-version-check ruff", ci_text)
         self.assertIn("include-hidden-files: true", ci_text)
-        self.assertIn("github.event.pull_request.head.sha", ci_text)
         runs_on = re.findall(r"runs-on:\s*(\S+)", ci_text)
         timeouts = re.findall(r"timeout-minutes:\s*(\d+)", ci_text)
-        self.assertEqual(len(runs_on), 5)
+        self.assertEqual(len(runs_on), 4)
         self.assertTrue(all(r == "ubuntu-24.04" for r in runs_on), runs_on)
-        self.assertEqual(len(timeouts), 5)
+        self.assertEqual(len(timeouts), 4)
         self.assertTrue(all(int(t) <= 3 for t in timeouts), timeouts)
         for job in (
             "architecture-and-skill-guards:",
             "docs-and-wiki:",
-            "pr-commits:",
             "core-tests:",
             "python-310-compat:",
         ):
             self.assertIn(job, ci_text)
+
+        self.assertFalse((SCRIPTS_DIR / "check_pr_commits.py").exists())
+        self.assertNotIn("pr-commits:", ci_text)
+        self.assertNotIn("check_pr_commits.py", ci_text)
+        self.assertNotIn("PR Commit Hygiene", ci_text)
+        self.assertNotIn("- edited", ci_text)
+
+        pre_push_text = (SCRIPTS_DIR / "git-hooks" / "pre-push").read_text(encoding="utf-8")
+        self.assertNotIn("check_pr_commits.py", pre_push_text)
+        self.assertNotIn("SKIP_COMMIT_GUARD", pre_push_text)
+        self.assertIn("check_pr_docs.py", pre_push_text)
+        self.assertIn("check_verify_stamp", pre_push_text)
+
+    def test_pr_title_workflow_contract_and_regex_validation(self) -> None:
+        pr_title_path = REPO_ROOT / ".github" / "workflows" / "pr-title.yml"
+        self.assertTrue(pr_title_path.is_file(), f"Missing {pr_title_path}")
+
+        wf_text = pr_title_path.read_text(encoding="utf-8")
+        self.assertIn("name: PR Title Check", wf_text)
+        self.assertIn("pull_request:", wf_text)
+        for event_type in ("opened", "edited", "reopened", "synchronize"):
+            self.assertRegex(wf_text, rf"(?m)^\s*-\s*{event_type}\s*$|\b{event_type}\b")
+        self.assertIn("permissions:", wf_text)
+        self.assertIn("contents: read", wf_text)
+        self.assertIn("concurrency:", wf_text)
+        self.assertIn("cancel-in-progress: true", wf_text)
+        self.assertIn("pr-title:", wf_text)
+        self.assertIn("name: PR Title Conventional Check", wf_text)
+        self.assertIn("runs-on: ubuntu-24.04", wf_text)
+        self.assertIn("timeout-minutes: 3", wf_text)
+        self.assertNotIn("ubuntu-latest", wf_text)
+        self.assertNotIn("uses:", wf_text)
+
+        title_expr = "${{ github.event.pull_request.title }}"
+        self.assertEqual(
+            wf_text.count(title_expr),
+            1,
+            "PR title expression must appear exactly once (only in env:)",
+        )
+        self.assertRegex(
+            wf_text,
+            r"(?m)^\s*env:\s*\n\s*PR_TITLE:\s*\$\{\{\s*github\.event\.pull_request\.title\s*\}\}\s*$",
+        )
+
+        match = re.search(
+            r"python3\s+-\s+<<'PY'\n(.*?)\n[ \t]*PY(?:\n|$)",
+            wf_text,
+            flags=re.DOTALL,
+        )
+        self.assertIsNotNone(match, "Expected single-quoted python3 - <<'PY' heredoc")
+        assert match is not None
+        script_body = textwrap.dedent(match.group(1))
+
+        valid_titles = [
+            "feat(core): add lightweight pr title check",
+            "chore(ci)!: replace commit guard",
+            "fix: handle edge case",
+            "refactor(a/b_c.d-1): clean up",
+            'feat(ci): safe $(echo pwned) `id` "quoted"',
+        ]
+        for title in valid_titles:
+            proc = subprocess.run(
+                [sys.executable, "-c", script_body],
+                env={**os.environ, "PR_TITLE": title},
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"Expected valid PR title {title!r} to pass, stderr={proc.stderr!r}",
+            )
+            combined_out = proc.stdout + proc.stderr
+            self.assertNotIn("pwned", combined_out)
+            self.assertNotIn("uid=", combined_out)
+
+        invalid_titles = [
+            "",
+            "wip: draft",
+            "Merge branch 'main'",
+            "feat(UPPER): bad scope",
+            "feat(): empty scope",
+            "feat(ci):   ",
+            "feat(ci): line1\nline2",
+        ]
+        for title in invalid_titles:
+            proc = subprocess.run(
+                [sys.executable, "-c", script_body],
+                env={**os.environ, "PR_TITLE": title},
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertNotEqual(
+                proc.returncode,
+                0,
+                f"Expected invalid PR title {title!r} to fail, stdout={proc.stdout!r}",
+            )
 
     def test_pr_docs_numbered_history_query_dir_links_and_missing_base_fail_closed(self) -> None:
         page_content = (
