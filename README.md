@@ -8,7 +8,7 @@
 
 - **`swarm-review`（Skill 1）**：在隔离的临时 `git worktree` 检出目录中审查 PR/MR（当本地 `HEAD != pr.head_sha` 或工作区不干净时自动隔离），结合 `codebase-memory-mcp` 图耦合边执行确定性切片（默认每片 `<= 15` 个文件、目标 `<= 499` 行且含 `50` 行尾部弹性，硬上限 `<= 549` 行；同步落盘紧凑单切片文件 `<run_dir>/slices/<slice_id>.json`），并行运行 Pass 1 高召回子代理输出 JSON 文件，再由 Pass 2 执行严格仅过滤的对抗证伪，计算确定性 `1–5` 置信度评分，发布带隐藏 HTML 收敛指纹的结构化 Markdown 审查评论，并在 `5/5` 且满足全部安全护栏时调用 `approve_pr`。
 - **`review-feedback-sync`（Skill 2）**：每日反馈同步与自学习 Skill，面向目标分支采集已合并 PR 的历史审查发现、开发者回复、表情反应以及防 squash/rebase 污染的采纳证据，幂等更新 `.csr/noise-memory.json` 与 `.csr/rules.md` 中的自动维护区块（永不抑制 `P0`），并生成每日反馈摘要与可直接用于提交的 `.commit-msg.txt`。
-- **`pr-comment-resolver`（Skill 3）**：面向 PR 作者侧的检视意见处理 Skill，接受 PR ID 或 PR 链接，拉取未解决检视意见并由 AI 结合源码给出分诊建议，经人工确认后统一回写 👍/👎、仅针对 👍 意见修改代码并验证，最后将已修复的 👍 线程标记为已解决（核心层 fail-closed 严禁误解决 👎 意见）。
+- **`pr-comment-resolver`（Skill 3）**：面向 PR 作者侧的检视意见处理 Skill，接受 PR ID 或 PR 链接，拉取未解决检视意见并由 AI 结合源码给出分诊建议：交互模式默认采用半自动人工确认门禁，无头编排器亦可通过显式阶段契约 `autonomous_triage=true` 启用全自主分诊并保留全部 fail-closed 安全红线；确认或审计后统一回写 👍/👎、仅针对 👍 意见修改代码并验证，最后将已修复的 👍 线程标记为已解决（核心层 fail-closed 严禁误解决 👎 意见）。
 - **可插拔 SCM 适配层（`core/scm/`）**：内置 `GitHubAdapter`（基于 `gh` CLI），同时提供清晰的 `SCMAdapter` 抽象基类、平台能力降级矩阵以及可复用的内网 Git 平台契约测试套件。
 
 ## 系统架构
@@ -260,7 +260,9 @@ Crontab 配置示例（每日 UTC 02:00 运行）：
 3. `code-swarm-review apply-reactions --comments <run_dir>/comments.json --decisions <run_dir>/triage.json --repo-root <repo-root>` 回写 👍/👎（平台不支持表情时自动降级为回复）
 4. 仅针对 `vote == "up"` 的意见修改代码并运行测试验证，向用户确认提交/推送后，调用 `code-swarm-review resolve-comments --comments <run_dir>/comments.json --decisions <run_dir>/triage.json --resolutions <run_dir>/resolutions.json --repo-root <repo-root>` 将已修复的 👍 线程标记为已解决
 
-完整的执行契约、半自动分诊门禁与 fail-closed 护栏详见 [`skills/csr-pr-comment-resolver/SKILL.md`](skills/csr-pr-comment-resolver/SKILL.md)。
+若由上游无头编排器在阶段契约中显式声明 `autonomous_triage=true`，Skill 3 可切换为无头全自主模式：跳过 Step 2 人工确认暂停，先产出中文审计报告 `triage-report-r<N>.md`（或编排器指定路径）与 `triage.json`，再自动执行表态、仅修复 `vote == "up"` 项、运行验证并写出 `resolutions.json`；无头模式下严禁执行 `git commit` / `git push`，支持编排器在推送后统一调用 `resolve-comments`（如 `csr_post_push_resolve` 移交），且仍严格守住安全红线——遇到无法自证消解的 `P0` 误报争议或真实需求歧义时立即停手并升级返回 `needs_human`。
+
+完整的执行契约、双模式分诊门禁与 fail-closed 护栏详见 [`skills/csr-pr-comment-resolver/SKILL.md`](skills/csr-pr-comment-resolver/SKILL.md)。
 
 ## 运行测试
 

@@ -1,16 +1,17 @@
 ---
 title: PR 检视意见分诊、表态与定向修复
 category: 审查管线
-summary: Skill 3（pr-comment-resolver）半自动分诊流、SCM 写回契约、fail-closed 护栏与内网能力降级
+summary: Skill 3（pr-comment-resolver）半自动分诊与无头全自主模式（autonomous_triage=true）、SCM 写回契约、fail-closed 护栏与内网能力降级
 ---
 
 # PR 检视意见分诊、表态与定向修复
 
-## 1. 定位与半自动分诊原则
+## 1. 定位与双模式分诊原则
 
-`pr-comment-resolver`（Skill 3，契约见 [`skills/csr-pr-comment-resolver/SKILL.md`](../../skills/csr-pr-comment-resolver/SKILL.md)）补齐 PR 作者侧闭环：针对给定 PR ID 或 PR 链接，完成「拉取未解决检视意见 → AI 读码评估并待人工确认 → 回写 👍/👎 → 仅修复 👍 项并验证 → 标记已修复线程为已解决」。
+`pr-comment-resolver`（Skill 3，契约见 [`skills/csr-pr-comment-resolver/SKILL.md`](../../skills/csr-pr-comment-resolver/SKILL.md)）补齐 PR 作者侧闭环：针对给定 PR ID 或 PR 链接，完成「拉取未解决检视意见 → AI 读码评估（默认人工确认 / 无头 `autonomous_triage=true` 全自主审计）→ 回写 👍/👎 → 仅修复 👍 项并验证 → 标记已修复线程为已解决」。
 
-- **半自动分诊（人工确认门禁）**：AI 必须先结合源码上下文给出逐条「建议 👍 修改 / 建议 👎 不改」及评估理由，等待用户确认或微调后再执行任何远程表态或源码修改，避免误点踩真实缺陷或误改架构代码。
+- **半自动分诊（默认交互模式，人工确认门禁）**：AI 必须先结合源码上下文给出逐条「建议 👍 修改 / 建议 👎 不改」及评估理由，等待用户确认或微调后再执行任何远程表态或源码修改，避免误点踩真实缺陷或误改架构代码；交互式口头催促不得跳过该门禁。
+- **无头全自主模式（`autonomous_triage=true`）**：仅当上游无头编排器（如 `software-factory`）在阶段契约中显式声明 `autonomous_triage=true` 时触发（交互模式仍保持半自动）。激活后跳过 Step 2 人工交互暂停，先输出中文审计报告（`triage-report-r<N>.md` 或编排器指定路径）与 `triage.json`，再依次执行 `apply-reactions`、仅修改 `vote == "up"` 项并通过验证后写出 `resolutions.json`；无头模式下严禁执行 `git commit` / `git push`，若编排器启用推送后统一解决（如 `csr_post_push_resolve`），则移交产物路径供其推送后调用 `resolve-comments`。全过程严格保留全部安全红线：`P0` 不可由 PR 作者自消、`vote == "down"` 严禁改码或写入 `resolutions.json`，遇到真实需求歧义或无法自证消解的 `P0` 误报争议时立即停手并升级返回 `needs_human`。
 - **默认不擅自推送**：修改并完成受影响测试验证后，向用户汇报 `git diff` 摘要与验证证据，经确认后再执行提交或推送。
 - **与 `swarm-review` / `review-feedback-sync` 协同**：对 `swarm-review` 产生的 `P1` 意见点踩时可附带 `reply_body`（或 `dismiss <ID>: <reason>`），确保后续复审与每日反馈同步准确识别；`P0` 意见仍受服务端分级异议规则约束，作者不可自消。
 
