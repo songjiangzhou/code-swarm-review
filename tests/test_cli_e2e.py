@@ -4219,6 +4219,26 @@ class TestCLIEndToEnd(unittest.TestCase):
                 f"Expected at least one `code-swarm-review <subcmd>` invocation in bash blocks of {skill_doc.relative_to(root)}",
             )
 
+    def test_pr_comment_resolver_autonomous_triage_contract(self) -> None:
+        skill_path = Path(REPO_PROJECT_ROOT) / "skills" / "csr-pr-comment-resolver" / "SKILL.md"
+        text = skill_path.read_text(encoding="utf-8")
+
+        # 1. Explicit headless autonomous trigger & default interactive semi-automatic gate
+        self.assertIn("autonomous_triage=true", text)
+        self.assertIn("半自动分诊门禁", text)
+        self.assertIn("无头全自主模式", text)
+
+        # 2. Audit report & orchestrator handoff requirements
+        self.assertIn("triage-report-r<N>.md", text)
+        self.assertIn("csr_post_push_resolve", text)
+
+        # 3. Safety redlines preserved in autonomous mode
+        self.assertIn("needs_human", text)
+        self.assertIn("P0", text)
+        self.assertIn('vote == "down"', text)
+        self.assertIn("git commit", text)
+        self.assertIn("git push", text)
+
 
     def test_preflight_without_default_branch_ref_fails_closed_on_scm_options(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -8,7 +8,7 @@
 
 ## 审查管线
 
-- [PR 检视意见分诊、表态与定向修复](./pr-comment-resolution.md)：Skill 3（pr-comment-resolver）半自动分诊流、SCM 写回契约、fail-closed 护栏与内网能力降级
+- [PR 检视意见分诊、表态与定向修复](./pr-comment-resolution.md)：Skill 3（pr-comment-resolver）半自动分诊与无头全自主模式（autonomous_triage=true）、SCM 写回契约、fail-closed 护栏与内网能力降级
 - [审查管线、Worktree 与图耦合切片](./review-pipeline-and-slicing.md)：Skill 1 四阶段管线、临时 Git Worktree 隔离、图耦合切片硬边界与 Pass 1/2 职责隔离
 
 ## 收敛与门禁
