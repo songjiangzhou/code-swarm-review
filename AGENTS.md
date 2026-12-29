@@ -43,7 +43,7 @@
 - **基线安全与 P0 红线**：审查时 `.csr/config.json`、`.csr/rules.md`、`.csr/noise-memory.json` 必须从 PR `base_sha` 读取，严禁信任 PR head；`P0` 缺陷永不抑制，且 PR 作者不可自消 `P0` 触发 `auto_approve`。
 - **棘轮基线红线**：放宽 `tests/arch/ratchet-baseline.json`、架构守卫阈值或新增 `# noqa`/`# type: ignore` 逃生舱前，**必须先征得人工同意**；优先重构修复根因。
 - **敏感与临时文件禁交**：严禁提交 `.env*`（放行 `.example`/`.sample`）、`.config.json`、`CLAUDE.md`、`*.pem`/`*.key`、`.csr/{worktrees,runs,feedback,reports}/`。
-- **约定式提交**：type/scope 英文、摘要简洁清晰，每次提交保持单一逻辑变更；严禁提交 `wip`/`tmp`/`fixup!` 或过程自修提交。
+- **约定式提交**：`main` 分支采用 GitHub Squash-only merge（使用 `PR_TITLE` + `PR_BODY`），因此 PR 标题必须遵循约定式提交格式（`type(scope): summary`，type/scope 英文、摘要简洁清晰），由 `.github/workflows/pr-title.yml`（`PR Title Conventional Check`）强制校验；本地提交亦建议保持单一逻辑变更。
 
 ## 关键文档索引
 

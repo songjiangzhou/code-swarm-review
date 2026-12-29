@@ -1,0 +1,47 @@
+name: PR Title Check
+
+on:
+  pull_request:
+    types:
+      - opened
+      - edited
+      - reopened
+      - synchronize
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-title-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  pr-title:
+    name: PR Title Conventional Check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Validate PR title follows Conventional Commits
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import sys
+
+          PATTERN = (
+              r"(feat|fix|chore|docs|refactor|test|perf|ci|build|style|revert)"
+              r"(\([a-z0-9._/-]+\))?!?: .+"
+          )
+          title = os.environ.get("PR_TITLE", "")
+          if not re.fullmatch(PATTERN, title) or not title.split(": ", 1)[1].strip():
+              print(
+                  f"Invalid PR title: {title!r}\n"
+                  f"Expected Conventional Commits format matching: {PATTERN}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          print("PR title follows Conventional Commits format.")
+          PY

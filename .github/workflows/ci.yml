@@ -75,30 +75,6 @@ jobs:
             python3 scripts/check_pr_docs.py --head HEAD
           fi
 
-  pr-commits:
-    name: PR Commit Hygiene
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 3
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Setup Python 3.12
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Check PR Commit Hygiene
-        env:
-          BASE_REF: ${{ github.base_ref }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null || git fetch --no-tags origin "$HEAD_SHA"
-          python3 scripts/check_pr_commits.py --base "origin/$BASE_REF" --head "$HEAD_SHA"
-
   core-tests:
     name: Full Verify & Evidence Artifact (Python 3.12)
     runs-on: ubuntu-24.04
