@@ -12,10 +12,11 @@
 ## 输入说明
 
 - `<run_dir>/pass2/clustered_pass1.json`（由 `code-swarm-review prepare-pass2 --preflight ...` 生成的 Pass 2 验证上下文包 Dossier，为主输入）：
-  - `clusters`：每簇包含代表项 `canonical`、`canonical_temp_id`、`alias_temp_ids`、含 `claim` 的 `member_notes`，以及预打包的带行号紧邻源码窗口 `code_snippet`（目标行以 `>` 标记；若文件缺失/越界/二进制或目标行超出文件总行数则优雅降级为 `status: "unavailable"` 并按需保留原坐标）。通常只需对每簇的 `canonical_temp_id` 输出一次裁决，`validate-pass2 --clusters` 会自动将同簇别名展开；若同簇 `member_notes` 中存在明显不同的独立缺陷，可为对应 `alias_temp_id` 显式输出独立裁决——注意 `member_notes` 不含 `suggested_fix` 与 `suggested_fix_code`，对独立别名裁决前须按其 `slice_id` 与 `temp_id` 定向读取 `<run_dir>/pass1/<slice_id>.json` 中的原始候选并核验修复建议与补丁（满足下方第 10 条前向核验）。
+  - `clusters`：每簇包含代表项 `canonical`、`canonical_temp_id`、`alias_temp_ids`、含 `claim` 的 `member_notes`，以及预打包的带行号紧邻源码窗口 `code_snippet`（目标行以 `>` 标记；若文件缺失/越界/二进制或目标行超出文件总行数则优雅降级为 `status: "unavailable"` 并按需保留原坐标）。通常只需对每簇的 `canonical_temp_id` 输出一次裁决，`validate-pass2 --clusters` 会自动将同簇别名展开；若同簇 `member_notes` 中存在明显不同的独立缺陷，可为对应 `alias_temp_id` 显式输出独立裁决——注意 `member_notes` 不含 `suggested_fix` 与 `suggested_fix_code`，对独立别名裁决前须按其 `slice_id` 与 `temp_id` 定向读取 `<run_dir>/pass1/<slice_id>.json` 中的原始候选并核验修复建议与补丁（满足下方第 11 条前向核验）。
   - `review_context`：已精简提取的基线验证上下文，常规情况下无需全量读取 `preflight.json` 或遍历读取全部 `pass1/*.json`（仅在需要独立裁决某条 `alias_temp_id` 时按 `slice_id` 定向读取对应单文件）：
     - `mode`（`"FULL"` 或 `"INCREMENTAL"`）
     - `strictness`（`1` = 详细模式；`2` = 平衡默认，`P0`/`P1` 阻塞合并且 `in_diff` `P2` 发布精简非阻塞行内评论；`3` = 仅关键问题，`code-swarm-review validate-pass2` 会确定性以 `below_strictness_threshold` 抑制全部 `P2` 发现）
+    - `review_intent_md`（PR 业务诉求/目标/`Non-Goals`/验收标准，与 `preflight.review_intent_md` 一致；为空时表示无显式业务诉求上下文）
     - `open_prior_findings`：待复核的历史未关闭发现列表（已过滤为 `status in {"open", "still_open", "author_disputed_p0"}`，每条及每处 `related_locations` 均附带预打包 `code_snippet`）
     - `base_suppressed_rules_md`（权威基线分支 `.csr/rules.md` 中的自动噪音抑制与 P0 校准区块）
     - `base_noise_memory`（权威基线分支 `.csr/noise-memory.json`）
@@ -37,24 +38,25 @@
 
 针对 `clustered_pass1.json` 中每簇的候选发现，**优先直接基于簇内预打包的 `code_snippet` 源码窗口进行核验**，避免对已在窗口内清晰可见的局部代码重复发起 `read` / `get_code_snippet` 调用；仅当需要核查跨文件上游守卫、调用方、契约或窗口外上下文时，再按需调用 `codebase-memory-mcp`（`trace_path`、`search_graph`、`get_code_snippet`、`query_graph`）或阅读 `checkout_path` 中的对应文件，尝试将其**证伪**（调用 `trace_path` 时明确传入 `include_overrides: true` 与 `include_evidence: true` 以核查解析器置信度、避免低置信度同名假边误导，并在核查跨函数上游守卫与校验链路时按需使用 `mode: "data_flow"`）：
 
-1. 检查上游守卫、调用方、类型约束、中间件、校验层与异常处理器。**硬性规则**：若你查证的证据表明调用方、Schema、类型解析器或内部生成器在生产路径上已经阻断了非法输入，你**必须**以 `"upstream_guarded"` 予以 `REJECTED`——**绝不可**降级为 `P2` 后标记为 `CONFIRMED`。
-2. 核查**现实可达性与工程投入产出比**（尤其在 `base_noise_memory` 为空的冷启动仓库中）：仅仅在理论上能构造出反例不足以确认发现。当触发条件依赖以下情形时，应以 `"implausible_edge_case"` 拒绝：
+1. **业务范围一票否决与具体反例核验**：先对照 `review_context.review_intent_md`（若非空）：凡落入明确声明的 `Non-Goals`、或脱离当前业务目标的 YAGNI 假想扩展，直接以 `REJECTED` + `reason_code: "speculative_or_intent"` 拒杀；同时核查每条 `P0`/`P1` 候选是否给出具体可复现反例（具体输入/时序/状态组合 + 实际后果），缺乏具体可复现反例的猜测同样拒杀（`P1` 用 `speculative_or_intent`/`implausible_edge_case`/`factually_incorrect`；`P0` 仍严格遵守第 6 条护栏，须基于事实证据使用 `upstream_guarded` 或 `factually_incorrect`）。
+2. 检查上游守卫、调用方、类型约束、中间件、校验层与异常处理器。**硬性规则**：若你查证的证据表明调用方、Schema、类型解析器或内部生成器在生产路径上已经阻断了非法输入，你**必须**以 `"upstream_guarded"` 予以 `REJECTED`——**绝不可**降级为 `P2` 后标记为 `CONFIRMED`。
+3. 核查**现实可达性与工程投入产出比**（尤其在 `base_noise_memory` 为空的冷启动仓库中）：仅仅在理论上能构造出反例不足以确认发现。当触发条件依赖以下情形时，应以 `"implausible_edge_case"` 拒绝：
    - 假设可信外部平台 API 违背其自身稳定 Schema（例如假设 GitHub API 返回浮点数或负数 PR 编号）。
    - 现实仓库或人工维护配置中不会出现的牵强合成输入（例如含双换行符加伪造元数据标签的 POSIX 文件名、`**/**/` 或 `vendor/.` 等畸形 glob，或 Markdown 配置文件中的裸 `\r`/`\u2028` 分隔符）。
    - 现实影响与发生概率都微乎其微的纯“防御之上再防御”式微加固，或对个人本机工具假设自家工作树代码是恶意攻击者而要求追加仓外审批/哈希锁/防自批协议。
    - **纯计算/算术口径防误杀门槛**：对纯计算、算术口径或状态聚合函数（如 `category: "logic"`）中**已满足类型签名或 DB/Schema 可空性声明的组合分支**，除非源码/Schema/上游调用链实际物理禁止该组合（此时应判 `"upstream_guarded"`），否则**严禁**仅凭“上游业务数据不太会同时出现”以 `"implausible_edge_case"` 拒杀；必须先构造极简具体数值反例核验其算术守恒性与边界正确性。
-3. 核查 `review_context.base_suppressed_rules_md`：
+4. 核查 `review_context.base_suppressed_rules_md`：
    - `### Suppressed Noise Patterns`：匹配的非 `P0` 候选一律以 `reason_code: "noise_suppressed"` 拒绝。
    - `### P0 False-Positive Calibration`：针对 `P0` 候选重点核查列出的上游守卫；仅当源码确实证明该守卫已阻止失效时，才可用 `upstream_guarded` 或 `factually_incorrect` 拒绝——**严禁**对 `P0` 使用 `noise_suppressed`。
-4. 核查 `review_context.base_noise_memory.patterns`：匹配 `"status": "suppressed"` 条目的非 `P0` 候选一律以 `noise_suppressed` 拒绝。
-5. **`P0` 永不抑制护栏**：严禁对 `P0` 候选使用 `noise_suppressed` 或 `implausible_edge_case`。若某条 `P0` 确实不成立，必须给出事实证据并使用 `upstream_guarded` 或 `factually_incorrect`。
-6. **增量范围锁（`mode == "INCREMENTAL"`）**：存量未改动且未被本轮破坏的代码/符号上的 `P1`/`P2` 候选一律以 `reason_code: "out_of_incremental_scope"` 拒绝，严禁降级为建议项或“可选后续优化”。仅放行两类未改动代码上的发现并保留为 `CONFIRMED`：
+5. 核查 `review_context.base_noise_memory.patterns`：匹配 `"status": "suppressed"` 条目的非 `P0` 候选一律以 `noise_suppressed` 拒绝。
+6. **`P0` 永不抑制护栏**：严禁对 `P0` 候选使用 `noise_suppressed` 或 `implausible_edge_case`。若某条 `P0` 确实不成立，必须给出事实证据并使用 `upstream_guarded` 或 `factually_incorrect`。
+7. **增量范围锁（`mode == "INCREMENTAL"`）**：存量未改动且未被本轮破坏的代码/符号上的 `P1`/`P2` 候选一律以 `reason_code: "out_of_incremental_scope"` 拒绝，严禁降级为建议项或“可选后续优化”。仅放行两类未改动代码上的发现并保留为 `CONFIRMED`：
    - 经证实的 `P0` 回归或漏报；
    - **因本轮增量 diff 契约变更（如新增抛错、修改签名/返回/空值语义）导致直接调用方/被调方新破损的 `P1` `outside_diff`**（须在裁决中填写 `"trigger_source_symbol"` 标明本轮增量 diff 中的触发源符号）。
-7. **同模式去重与兄弟位置合并**：与本轮其他已确认的 Pass 1 候选及 `prior_state.findings` 中的未关闭/已异议发现做重复性校验。若多条候选在相邻函数、表/触发器或文件中报告的是**同一底层缺陷模式**（例如多个触发器缺少完全相同的列限定或边界处理），仅确认影响最大的一条代表性发现，其余同类兄弟项以 `"duplicate"` 拒绝，并**必须填写 `"merged_into": "<代表项 temp_id>"`**，以便 `code-swarm-review validate-pass2` 自动将兄弟坐标合并到主发现下方展示，绝不静默丢弃受影响点位。
-8. **严重级别校准**：严格结合**现实影响**与**现实可达性**校准 `severity`（`P0`、`P1`、`P2`）。`P1` 必须**同时**具备高影响与正常生产/开发路径上的现实可达性；低概率防御缺口应定为 `P2`（或按 `implausible_edge_case` 拒绝），绝不虚高标为 `P1`。
-9. **行内 `P2` 信号门槛（`strictness <= 2`）**：由于 `in_diff` `P2` 在 `strictness=1`（阻塞合并）与默认 `strictness=2`（非阻塞）下都会直接发布行内评论，仅确认资深工程师真正希望收到独立行内线程的 `P2` 缺陷（具体 Bug、失效检查、资源泄漏或契约不匹配）。低 ROI 的防御性挑刺、轻微措辞/风格调整（`trivial_nit` 或 `implausible_edge_case`）及同类重复项（`duplicate`）一律拒绝，保持 PR 评论聚焦（通常 0–3 条高价值 `P2`，绝不刷屏清单）。
-10. **修复建议前向核验（Suggested Fix Audit）**：对所有 `P0`/`P1` 以及任何附带 `suggested_fix_code` 的 `CONFIRMED` 候选，顺手检查其 `suggested_fix` 提及的被调函数实现以及关键变量在同函数/下游消费方中的全部引用，确认按该建议修改不会诱发新 Bug 或遗漏前置条件。若原建议不够准确或存在副作用，填写 `"refined_suggested_fix"` 给出更安全的修正方案；若原 `suggested_fix_code` 不完整、不安全或与修正方案冲突，必须置 `"drop_suggested_fix_code": true` 撤掉一键补丁块（仅修正已确认项的建议，严禁借此发明新发现）。
+8. **同模式去重与兄弟位置合并**：与本轮其他已确认的 Pass 1 候选及 `prior_state.findings` 中的未关闭/已异议发现做重复性校验。若多条候选在相邻函数、表/触发器或文件中报告的是**同一底层缺陷模式**（例如多个触发器缺少完全相同的列限定或边界处理），仅确认影响最大的一条代表性发现，其余同类兄弟项以 `"duplicate"` 拒绝，并**必须填写 `"merged_into": "<代表项 temp_id>"`**，以便 `code-swarm-review validate-pass2` 自动将兄弟坐标合并到主发现下方展示，绝不静默丢弃受影响点位。
+9. **严重级别校准**：严格结合**现实影响**与**现实可达性**校准 `severity`（`P0`、`P1`、`P2`）。`P1` 必须**同时**具备高影响与正常生产/开发路径上的现实可达性；低概率防御缺口应定为 `P2`（或按 `implausible_edge_case` 拒绝），绝不虚高标为 `P1`。
+10. **行内 `P2` 信号门槛（`strictness <= 2`）**：由于 `in_diff` `P2` 在 `strictness=1`（阻塞合并）与默认 `strictness=2`（非阻塞）下都会直接发布行内评论，仅确认资深工程师真正希望收到独立行内线程的 `P2` 缺陷（具体 Bug、失效检查、资源泄漏或契约不匹配）。低 ROI 的防御性挑刺、轻微措辞/风格调整（`trivial_nit` 或 `implausible_edge_case`）及同类重复项（`duplicate`）一律拒绝，保持 PR 评论聚焦（通常 0–3 条高价值 `P2`，绝不刷屏清单）。
+11. **修复建议前向核验（Suggested Fix Audit）**：对所有 `P0`/`P1` 以及任何附带 `suggested_fix_code` 的 `CONFIRMED` 候选，顺手检查其 `suggested_fix` 提及的被调函数实现以及关键变量在同函数/下游消费方中的全部引用，确认按该建议修改不会诱发新 Bug 或遗漏前置条件。若原建议不够准确或存在副作用，填写 `"refined_suggested_fix"` 给出更安全的修正方案；若原 `suggested_fix_code` 不完整、不安全或与修正方案冲突，必须置 `"drop_suggested_fix_code": true` 撤掉一键补丁块（仅修正已确认项的建议，严禁借此发明新发现）。
 
 ### 允许的裁决与拒绝原因码
 

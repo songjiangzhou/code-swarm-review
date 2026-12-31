@@ -6111,6 +6111,158 @@ class TestCLIEndToEnd(unittest.TestCase):
                 self.assertLessEqual(len(slc["files"]), 2)
                 self.assertLessEqual(slc["diff_lines"], 20)
 
+    def test_preflight_intent_file_fallback_truncation_and_missing_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = tmp_path / "repo"
+            state_file = tmp_path / "scm-state.json"
+            base_sha = _init_repo_with_config(repo, state_file)
+
+            _git(repo, "checkout", "-b", "feat/intent")
+            (repo / "src" / "app.py").write_text("def process(user):\n    return user\n", encoding="utf-8")
+            _git(repo, "add", "src/app.py")
+            _git(repo, "commit", "-m", "update app")
+            head_sha = _git(repo, "rev-parse", "HEAD")
+            full_diff = _git(repo, "diff", f"{base_sha}..{head_sha}")
+            _git(repo, "checkout", "main")
+
+            adapter = FileBackedSCMAdapter(str(repo), {"state_file": str(state_file)})
+            pr = PRInfo(
+                id="PR_901",
+                number=901,
+                title="Add intent injection",
+                body="Goals: inject intent.\nNon-Goals: no scoring change.",
+                url="https://example.test/pr/901",
+                state="OPEN",
+                is_draft=False,
+                author_login="alice",
+                base_branch="main",
+                head_branch="feat/intent",
+                base_sha=base_sha,
+                head_sha=head_sha,
+            )
+            adapter.seed_pr(pr, full_diff=full_diff, range_diffs={})
+
+            # 1. Explicit --intent-file with multi-byte UTF-8 content exceeding 6000 bytes
+            intent_path = tmp_path / "design.md"
+            long_intent = "# 业务诉求\n" + ("仅修复核心路径，Non-Goals：禁止改动评分公式。\n" * 200)
+            self.assertGreater(len(long_intent.encode("utf-8")), 6000)
+            intent_path.write_text(long_intent, encoding="utf-8")
+
+            pf1 = tmp_path / "pf1.json"
+            proc1 = _run_cli(
+                "preflight",
+                "--pr",
+                "901",
+                "--repo-root",
+                str(repo),
+                "--intent-file",
+                str(intent_path),
+                "--out",
+                str(pf1),
+            )
+            self.assertEqual(proc1.returncode, 0, proc1.stderr)
+            data1 = json.loads(pf1.read_text(encoding="utf-8"))
+            self.assertEqual(data1["review_intent_source"], "intent_file")
+            self.assertTrue(data1["review_intent_md"].startswith("# 业务诉求"))
+            self.assertTrue(data1["review_intent_md"].endswith("\n...[truncated]"))
+            self.assertLessEqual(len(data1["review_intent_md"].encode("utf-8")), 6000)
+            _run_cli("cleanup", "--preflight", str(pf1))
+
+            # 2. Missing --intent-file fails closed
+            missing_path = tmp_path / "missing-intent.md"
+            pf_missing = tmp_path / "pf-missing.json"
+            proc_missing = _run_cli(
+                "preflight",
+                "--pr",
+                "901",
+                "--repo-root",
+                str(repo),
+                "--intent-file",
+                str(missing_path),
+                "--out",
+                str(pf_missing),
+            )
+            self.assertNotEqual(proc_missing.returncode, 0)
+            self.assertFalse(pf_missing.exists())
+
+            # 3. Whitespace-only --intent-file falls back smoothly to PR title + body
+            blank_intent = tmp_path / "blank.md"
+            blank_intent.write_text("   \n\t\n  ", encoding="utf-8")
+            pf2 = tmp_path / "pf2.json"
+            proc2 = _run_cli(
+                "preflight",
+                "--pr",
+                "901",
+                "--repo-root",
+                str(repo),
+                "--intent-file",
+                str(blank_intent),
+                "--out",
+                str(pf2),
+            )
+            self.assertEqual(proc2.returncode, 0, proc2.stderr)
+            data2 = json.loads(pf2.read_text(encoding="utf-8"))
+            self.assertEqual(data2["review_intent_source"], "pr_body")
+            self.assertIn("Add intent injection", data2["review_intent_md"])
+            self.assertIn("Non-Goals: no scoring change.", data2["review_intent_md"])
+            _run_cli("cleanup", "--preflight", str(pf2))
+
+            # 4. Omitting --intent-file with empty PR title and body yields none
+            pr_empty = PRInfo(
+                id="PR_902",
+                number=902,
+                title="   ",
+                body="  \n ",
+                url="https://example.test/pr/902",
+                state="OPEN",
+                is_draft=False,
+                author_login="alice",
+                base_branch="main",
+                head_branch="feat/intent",
+                base_sha=base_sha,
+                head_sha=head_sha,
+            )
+            adapter.seed_pr(pr_empty, full_diff=full_diff, range_diffs={})
+            pf3 = tmp_path / "pf3.json"
+            proc3 = _run_cli(
+                "preflight",
+                "--pr",
+                "902",
+                "--repo-root",
+                str(repo),
+                "--out",
+                str(pf3),
+            )
+            self.assertEqual(proc3.returncode, 0, proc3.stderr)
+            data3 = json.loads(pf3.read_text(encoding="utf-8"))
+            self.assertEqual(data3["review_intent_source"], "none")
+            self.assertEqual(data3["review_intent_md"], "")
+            _run_cli("cleanup", "--preflight", str(pf3))
+
+    def test_intent_injection_and_anti_overcook_skill_contracts(self) -> None:
+        root = Path(REPO_PROJECT_ROOT)
+        swarm_skill = (root / "skills" / "csr-swarm-review" / "SKILL.md").read_text(encoding="utf-8")
+        pass1_ref = (root / "skills" / "csr-swarm-review" / "references" / "pass1-slice-reviewer.md").read_text(
+            encoding="utf-8"
+        )
+        pass2_ref = (root / "skills" / "csr-swarm-review" / "references" / "pass2-adversarial.md").read_text(
+            encoding="utf-8"
+        )
+        resolver_skill = (root / "skills" / "csr-pr-comment-resolver" / "SKILL.md").read_text(encoding="utf-8")
+
+        for token in ("--intent-file", "review_intent_md", "review_intent_source"):
+            self.assertIn(token, swarm_skill)
+
+        for token in ("review_intent_md", "Non-Goals", "具体反例"):
+            self.assertIn(token, pass1_ref)
+
+        for token in ("review_intent_md", "Non-Goals", "speculative_or_intent", "具体可复现反例"):
+            self.assertIn(token, pass2_ref)
+
+        self.assertIn("Non-Goals", resolver_skill)
+        self.assertIn("非阻塞 `P2`", resolver_skill)
+
 
 if __name__ == "__main__":
     unittest.main()

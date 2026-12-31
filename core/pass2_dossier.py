@@ -227,6 +227,7 @@ def build_pass2_dossier(
         "review_context": {
             "mode": str(preflight.get("mode", "FULL")).upper(),
             "strictness": strictness,
+            "review_intent_md": str(preflight.get("review_intent_md", "")),
             "open_prior_findings": enriched_priors,
             "base_suppressed_rules_md": str(preflight.get("base_suppressed_rules_md", "")),
             "base_noise_memory": preflight.get("base_noise_memory", {}),
