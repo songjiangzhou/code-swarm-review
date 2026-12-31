@@ -105,23 +105,27 @@ mkdir -p <run_dir>/pass1
    - 目标输出文件路径：`<run_dir>/pass1/<slice_id>.json`
 5. 等待全部切片写出符合 `Pass1Finding` 契约的 `<run_dir>/pass1/<slice_id>.json`（无缺陷切片同样必须写出 `{"slice_id": "<slice_id>", "findings": []}`）。
 
-### Step 3：Pass 2 — 确定性预聚类与仅过滤对抗证伪
+### Step 3：Pass 2 — 确定性预聚类、上下文预打包与仅过滤对抗证伪
 
-1. 在派发 Pass 2 之前，先执行跨切片确定性预聚类，按 `(file, line_overlap)` 归并不同切片对同一位置产生的重复候选：
+1. 在派发 Pass 2 之前，先执行跨切片确定性预聚类与上下文预打包（Dossier），按 `(file, line_overlap)` 归并重复候选、为每簇代表项与历史未关闭发现（含 `related_locations`）预打包带行号紧邻源码窗口，并计算零候选短路信号：
 
 ```bash
 code-swarm-review prepare-pass2 \
   --pass1-dir <run_dir>/pass1 \
+  --preflight <run_dir>/preflight.json \
+  --verdicts-out <run_dir>/pass2/verdicts.json \
   --out <run_dir>/pass2/clustered_pass1.json
 ```
 
-2. 派发单个 Pass 2 验证子代理（当 `config.pass2_model` 已配置且宿主运行时支持时使用对应模型），提示词使用 `references/pass2-adversarial.md`。
+   可选参数：`--context-lines <N>`（默认 `25`，控制每处预打包源码窗口的上下扩展行数）。
+2. **零候选确定性短路**：读取 `prepare-pass2` 标准输出中的 `can_skip_pass2`：
+   - 若 `"can_skip_pass2": true`（严格仅当 `cluster_count == 0` 且无历史未关闭发现时成立；`--verdicts-out` 已自动落盘合法空裁决 `{"verdicts": [], "prior_updates": {}}`），**直接跳过派发 Pass 2 子代理**，带着 `<run_dir>/pass2/verdicts.json` 进入 Step 4 `validate-pass2`。
+   - 否则（存在任一待审簇或历史未关闭项，含 `strictness == 3` 下的 `P2` 候选，确保 Pass 2 保留升级严重级别的能力），派发单个 Pass 2 验证子代理（当 `config.pass2_model` 已配置且宿主运行时支持时使用对应模型），提示词使用 `references/pass2-adversarial.md`。
 3. 向 Pass 2 提供：
-   - `<run_dir>/pass2/clustered_pass1.json`（推荐主输入，每簇含 `canonical_temp_id` 与成员摘要）及 `<run_dir>/pass1/*.json`
-   - `preflight.json`（含 `mode`、`prior_state`、`base_positive_rules_md`、`base_suppressed_rules_md`、`base_rules_md`、`base_noise_memory`、`checkout`）
-   - `checkout.checkout_path` 与 `checkout.graph_project_name`
+   - `<run_dir>/pass2/clustered_pass1.json`（主输入 Dossier：已内嵌每簇 `canonical` 预打包 `code_snippet`、成员摘要 `member_notes`，以及精简 `review_context` 含 `mode`、`strictness`、`open_prior_findings` 及其源码窗口、`base_suppressed_rules_md`、`base_noise_memory`、`checkout`；避免再吞入冗余的整份 `preflight.json` 与全部 `pass1/*.json`）
+   - `checkout.checkout_path` 与 `checkout.graph_project_name`（仅在预打包窗口不足以证伪、需跨文件追踪调用链/上游守卫时按需调用 `codebase-memory-mcp` 或读盘）
    - 目标输出文件路径：`<run_dir>/pass2/verdicts.json`
-4. Pass 2 **只能**针对 `<run_dir>/pass1/*.json` 中存在的 `temp_id`（通常为 `clustered_pass1.json` 中的代表项 `canonical_temp_id`）输出 `CONFIRMED` / `REJECTED` 裁决，并对 `prior_state.findings` 中的未关闭项输出 `prior_updates`（`"addressed"` 或 `"still_open"`）。同模式兄弟点位拒为 `duplicate` 时填写 `merged_into`，并对高危及带代码建议的 `CONFIRMED` 项执行修复建议前向核验（可选填写 `refined_suggested_fix` / `drop_suggested_fix_code`）。Pass 2 **严禁**新增任何发现。
+4. Pass 2 **只能**针对 `<run_dir>/pass1/*.json` 中存在的 `temp_id`（通常为 `clustered_pass1.json` 中的代表项 `canonical_temp_id`）输出 `CONFIRMED` / `REJECTED` 裁决，并对 `review_context.open_prior_findings` 中的未关闭项输出 `prior_updates`（`"addressed"` 或 `"still_open"`）。同模式兄弟点位拒为 `duplicate` 时填写 `merged_into`，并对高危及带代码建议的 `CONFIRMED` 项执行修复建议前向核验（可选填写 `refined_suggested_fix` / `drop_suggested_fix_code`）。Pass 2 **严禁**新增任何发现。
 5. 等待 `<run_dir>/pass2/verdicts.json` 写出完成。
 
 ### Step 4：确定性校验、发布与强制清理
@@ -184,7 +188,7 @@ code-swarm-review cleanup \
 | 1a. 图分析 | `codebase-memory-mcp`：`index_status`、`check_index_coverage`、`index_repository`（临时 worktree 传 `index_worktree: true`）、`detect_changes`（默认 `scope: "impact"` + `via: true` 查生产影响，再额外 `scope: "tests"` + `via: true` 查 `TESTS` 边）、`trace_path`、`query_graph`、`compare_graphs`（可选，需同时索引 `base_project` 与 `target_project` 快照）、`get_file_outline` | `<run_dir>/graph_edges.json`、`<run_dir>/outlines.json` |
 | 1b. 切片 | `code-swarm-review slice --diff-file ... --out ... --graph-edges ... [--allow-no-graph] [--no-co-change] --outlines ... --repo-root ... --base-sha ...` | `<run_dir>/slices.json` + `<run_dir>/slices/<slice_id>.json`（默认 `<= 15` 文件、`<= 549` 硬上限行；融合 `--base-sha` Co-Change、2-hop 聚类与分轨风险隔离） |
 | 2. Pass 1 | 并行子代理（`references/pass1-slice-reviewer.md`） | `<run_dir>/pass1/<slice_id>.json` |
-| 3a. 预聚类 | `code-swarm-review prepare-pass2 --pass1-dir ... --out ...` | `<run_dir>/pass2/clustered_pass1.json` |
+| 3a. 预聚类与打包 | `code-swarm-review prepare-pass2 --pass1-dir ... --preflight ... --verdicts-out ... [--context-lines <N>] --out ...` | `<run_dir>/pass2/clustered_pass1.json`（含 Dossier 源码窗口与 `can_skip_pass2`；可短路时自动写出空 `verdicts.json`） |
 | 3b. Pass 2 | 仅过滤验证代理（`references/pass2-adversarial.md`） | `<run_dir>/pass2/verdicts.json` |
 | 4a. 校验 | `code-swarm-review validate-pass2 --preflight ... --pass1-dir ... --verdicts ... --clusters ... --risk-level ... --out ...` | `<run_dir>/final.json` |
 | 4b. 发布 | `code-swarm-review publish --preflight ... --final ... --summary-text ... [--mermaid-file ...] --out ...` | `<run_dir>/publish.json` |

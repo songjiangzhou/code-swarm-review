@@ -54,13 +54,13 @@ from core.models import (
     normalize_enum_fields,
     to_dict,
 )
-from core.pass2_ops import cluster_pass1_findings
 from core.publish_ops import (
     clamp_inline_comments_to_diff,
     extract_right_side_hunk_ranges,
     hydrate_inline_comment_urls,
     load_cluster_aliases,
     resolve_addressed_threads,
+    run_prepare_pass2,
     safe_get_viewer_login,
     validate_bootstrap_plugin,
 )
@@ -475,10 +475,7 @@ def _load_verdicts(verdicts_path: Path) -> tuple[list[Pass2Verdict], dict[str, s
 
 
 def _cmd_prepare_pass2(args: argparse.Namespace) -> int:
-    clustered = cluster_pass1_findings(_load_pass1_findings(Path(args.pass1_dir)))
-    out_path = Path(args.out).resolve()
-    _write_json(out_path, clustered)
-    _emit_json({"out_path": str(out_path), "raw_count": clustered["raw_count"], "cluster_count": clustered["cluster_count"], "deduped_count": clustered["deduped_count"]})
+    _emit_json(run_prepare_pass2(_load_pass1_findings(Path(args.pass1_dir)), Path(args.out), preflight_path=Path(args.preflight) if args.preflight else None, context_lines=args.context_lines, verdicts_out=Path(args.verdicts_out) if args.verdicts_out else None))
     return 0
 
 
@@ -1110,6 +1107,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_prep = subparsers.add_parser("prepare-pass2", help="Deterministically cluster cross-slice Pass 1 findings before Pass 2.")
     p_prep.add_argument("--pass1-dir", required=True, help="Directory of Pass 1 slice JSON files.")
     p_prep.add_argument("--out", required=True, help="Output path for clustered_pass1.json.")
+    p_prep.add_argument("--preflight", default=None, help="Optional preflight.json to pre-pack source snippets and short-circuit check.")
+    p_prep.add_argument("--context-lines", type=int, default=25, help="Context lines around each target range in pre-packed snippets.")
+    p_prep.add_argument("--verdicts-out", default=None, help="Optional verdicts.json path to write automatically when can_skip_pass2 is true.")
     p_prep.set_defaults(func=_cmd_prepare_pass2)
 
     p_validate = subparsers.add_parser("validate-pass2", help="Apply Pass 2 filter-only verdicts and compute score.")

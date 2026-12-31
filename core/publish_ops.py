@@ -6,12 +6,25 @@ import re
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 from core.config import CSRConfig, load_config
 from core.fingerprints import parse_finding_tags
 from core.git_ops import resolve_default_branch_sha
-from core.io_ops import read_json_file
-from core.models import InlineComment, TrackedFinding
+from core.io_ops import (
+    DEFAULT_CONTEXT_LINES,
+    read_json_file,
+    read_source_windows,
+    write_json_file,
+)
+from core.models import InlineComment, Pass1Finding, TrackedFinding
+from core.pass2_dossier import (
+    build_empty_verdicts_payload,
+    build_pass2_dossier,
+    collect_dossier_locations,
+    extract_open_prior_findings,
+)
+from core.pass2_ops import cluster_pass1_findings
 from core.scm import SCMAdapter, SCMError
 from core.slicer import parse_unified_diff
 from core.state import OPEN_STATUSES
@@ -272,3 +285,69 @@ def load_cluster_aliases(clusters_path: Path | None) -> dict[str, str] | None:
             raise ValueError(f"Expected string mapping in 'alias_to_canonical' of {clusters_path}")
         aliases[k] = v
     return aliases
+
+
+def run_prepare_pass2(
+    findings: list[Pass1Finding],
+    out_path: Path,
+    *,
+    preflight_path: Path | None = None,
+    context_lines: int = DEFAULT_CONTEXT_LINES,
+    verdicts_out: Path | None = None,
+) -> dict[str, Any]:
+    """Execute Pass 2 pre-clustering with optional Dossier pre-packing and short-circuit."""
+    if context_lines < 0:
+        raise ValueError("--context-lines must be >= 0")
+    if verdicts_out is not None and preflight_path is None:
+        raise ValueError("--verdicts-out requires --preflight")
+
+    clustered = cluster_pass1_findings(findings)
+    resolved_out = out_path.resolve()
+
+    if preflight_path is None:
+        write_json_file(resolved_out, clustered)
+        return {
+            "out_path": str(resolved_out),
+            "raw_count": clustered["raw_count"],
+            "cluster_count": clustered["cluster_count"],
+            "deduped_count": clustered["deduped_count"],
+        }
+
+    raw_preflight = read_json_file(preflight_path)
+    if not isinstance(raw_preflight, dict):
+        raise ValueError(f"Expected JSON object in preflight file: {preflight_path}")
+
+    open_prior = extract_open_prior_findings(raw_preflight)
+    locations = collect_dossier_locations(clustered, open_prior)
+    checkout_raw = raw_preflight.get("checkout")
+    checkout_path = (
+        str(checkout_raw.get("checkout_path", "")).strip()
+        if isinstance(checkout_raw, dict)
+        else ""
+    )
+    windows_by_loc = (
+        read_source_windows(checkout_path, locations, context_lines=context_lines)
+        if checkout_path and locations
+        else {}
+    )
+    dossier = build_pass2_dossier(clustered, raw_preflight, windows_by_loc)
+    write_json_file(resolved_out, dossier)
+
+    skipped_verdicts_written = False
+    verdicts_out_str: str | None = None
+    if dossier["can_skip_pass2"] and verdicts_out is not None:
+        resolved_verdicts = verdicts_out.resolve()
+        write_json_file(resolved_verdicts, build_empty_verdicts_payload())
+        skipped_verdicts_written = True
+        verdicts_out_str = str(resolved_verdicts)
+
+    return {
+        "out_path": str(resolved_out),
+        "raw_count": dossier["raw_count"],
+        "cluster_count": dossier["cluster_count"],
+        "deduped_count": dossier["deduped_count"],
+        "open_prior_count": len(open_prior),
+        "can_skip_pass2": dossier["can_skip_pass2"],
+        "skipped_verdicts_written": skipped_verdicts_written,
+        "verdicts_out": verdicts_out_str,
+    }
