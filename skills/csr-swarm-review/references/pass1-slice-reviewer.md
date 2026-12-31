@@ -13,6 +13,7 @@
 - `checkout_path`：当前审查的检出目录（可能是 detached 临时 worktree）。
 - `graph_project_name`：为 `checkout_path` 建立的 `codebase-memory-mcp` 图项目名称。
 - `mode`：`"FULL"` 或 `"INCREMENTAL"`。
+- `round`：当前审查轮次整数（来自 `preflight.round`，首轮为 `1`，增量复审通常 `>= 2`）。
 - `review_intent_md`：PR 业务诉求上下文（`Intent` / `Goals` / `Non-Goals` / `Acceptance` 或 PR 标题与正文，来自 `preflight.review_intent_md`，非空时提供）。
 - `base_positive_rules_md`：从 PR 基线分支读取的正向仓库宪法与领域红线（例如 `AGENTS.md`、`.csr/rules.md` 人工规则；不含历史噪音抑制区块）。
 - `out_path`：目标 JSON 文件路径（例如 `<run_dir>/pass1/slice-01.json`）。
@@ -34,6 +35,9 @@
    - 存在 `P0` 级致命缺陷；或
    - **被本轮增量 diff 中的契约变更直接破坏的 `P1` `outside_diff`**（此时必须在输出中填写 `"trigger_source_symbol"`，标明本轮增量 diff 中引发破损的源符号）。
    - 严禁报告未改动代码上未被本轮破坏的存量 `P1`/`P2` 旧问题。
+6. **高轮次启发式边界校准（`mode == "INCREMENTAL"` 且 `round >= 2`）**：针对正则、文本脱敏、白名单/黑名单等启发式规则，当核心安全/功能契约已满足、仅靠极端人工自然语言对抗组合触发边角时，**不得**反复构造新的 `P1` 阻塞，应按 `P2` 处理并在 `suggested_fix` 中建议确定性替代方案（如解析器、结构化边界或明确契约）；若需保留 `P1`，必须在 `claim`/`trigger_scenario` 中明确写清**可达输入**、**受损契约**与**实际影响**。真实泄露、主路径功能回归与 `P0` 风险照常定级，**严禁**仅凭“中文紧贴路径”或轮次升高机械降级（默认严格度 `strictness=2` 下 `P2` 非阻塞，`strictness=1` 下沿用 `in_diff` `P2` 阻塞规则）。
+   - **照常定级示例（真实泄露）**：日志或异常消息直接把真实 API Token、密码或绝对密钥路径明文输出，或因“中文紧贴路径”导致真实敏感路径（如 `读取/home/alice/.ssh/id_rsa失败`）未被脱敏 → 属于真实泄露，照常定为 `P0`/`P1`。
+   - **按 `P2` 处理示例（极端人工对抗组合）**：核心脱敏契约已满足，仅在构造“中文说明紧贴伪路径 + 多重特殊标点/嵌套引号”等极端人工对抗串时触发正则启发式漏匹配或轻微过脱敏 → 标为 `P2` 并建议采用确定性替代方案，而非反复以 `P1` 逼迫微调正则白名单。
 
 ## 缺陷分类口径
 

@@ -744,6 +744,168 @@ class TestPreparePass2CLI(unittest.TestCase):
                 "# Intent\nNon-Goals: no refactor",
             )
 
+    def test_prepare_pass2_populates_round_and_prior_addressed_buckets(self) -> None:
+        from core.pass2_dossier import build_pass2_dossier
+        from core.pass2_ops import cluster_pass1_findings
+
+        preflight: dict[str, Any] = {
+            "round": 3,
+            "mode": "INCREMENTAL",
+            "config": {"strictness": 2},
+            "prior_state": {
+                "round": 2,
+                "findings": [
+                    {
+                        "id": "F-004",
+                        "fp": "fp004",
+                        "file": "./src\\redact.py",
+                        "start_line": 20,
+                        "end_line": 24,
+                        "severity": "P1",
+                        "category": "Secret_Leak",
+                        "title": "Second regex issue",
+                        "claim": "Still leaks",
+                        "diff_scope": "in_diff",
+                        "status": "addressed",
+                        "round_introduced": 2,
+                        "related_locations": [],
+                    },
+                    {
+                        "id": "F-001",
+                        "fp": "fp001",
+                        "file": "src/redact.py",
+                        "start_line": 10,
+                        "end_line": 12,
+                        "severity": "P1",
+                        "category": "secret-leak",
+                        "title": "First regex issue",
+                        "claim": "Leaks token",
+                        "diff_scope": "in_diff",
+                        "status": "addressed",
+                        "round_introduced": 1,
+                        "related_locations": [],
+                    },
+                    {
+                        "id": "F-002",
+                        "fp": "fp002",
+                        "file": "src/redact.py",
+                        "start_line": 15,
+                        "end_line": 16,
+                        "severity": "P2",
+                        "category": "secret-leak",
+                        "title": "Non-blocking P2 under strictness=2",
+                        "claim": "Minor",
+                        "diff_scope": "in_diff",
+                        "status": "addressed",
+                        "round_introduced": 1,
+                        "related_locations": [],
+                    },
+                    {
+                        "id": "F-003",
+                        "fp": "fp003",
+                        "file": "src/redact.py",
+                        "start_line": 30,
+                        "end_line": 32,
+                        "severity": "P1",
+                        "category": "secret-leak",
+                        "title": "Open from round 2",
+                        "claim": "Being fixed now",
+                        "diff_scope": "in_diff",
+                        "status": "open",
+                        "round_introduced": 2,
+                        "related_locations": [],
+                    },
+                    {
+                        "id": "F-005",
+                        "fp": "fp005",
+                        "file": "src/other.py",
+                        "start_line": 5,
+                        "end_line": 5,
+                        "severity": "P1",
+                        "category": "logic",
+                        "title": "Dismissed item",
+                        "claim": "Not a bug",
+                        "diff_scope": "in_diff",
+                        "status": "dismissed",
+                        "round_introduced": 1,
+                        "related_locations": [],
+                    },
+                ],
+            },
+            "base_suppressed_rules_md": "",
+            "base_noise_memory": {"version": 1, "patterns": []},
+            "checkout": {"checkout_path": "/tmp/demo", "graph_project_name": "demo"},
+        }
+
+        empty_clustered = cluster_pass1_findings([])
+        dossier_s2 = build_pass2_dossier(empty_clustered, preflight, {})
+        ctx_s2 = dossier_s2["review_context"]
+        self.assertEqual(ctx_s2["round"], 3)
+        self.assertEqual(
+            ctx_s2["prior_addressed_buckets"],
+            [
+                {
+                    "file": "src/redact.py",
+                    "category": "secret-leak",
+                    "addressed_count": 2,
+                    "items": [
+                        {"id": "F-001", "round_introduced": 1},
+                        {"id": "F-004", "round_introduced": 2},
+                    ],
+                }
+            ],
+        )
+        # Open prior finding F-003 stays in open_prior_findings so Pass 2 sees items fixed in this round.
+        self.assertEqual([f["id"] for f in ctx_s2["open_prior_findings"]], ["F-003"])
+
+        # Under strictness=1, addressed in_diff P2 (F-002) IS blocking and included; outside_diff P2 is not.
+        preflight_s1 = json.loads(json.dumps(preflight))
+        preflight_s1["config"]["strictness"] = 1
+        preflight_s1["prior_state"]["findings"].append(
+            {
+                "id": "F-006",
+                "fp": "fp006",
+                "file": "src/redact.py",
+                "start_line": 40,
+                "end_line": 41,
+                "severity": "P2",
+                "category": "secret-leak",
+                "title": "Outside diff P2",
+                "claim": "Advisory",
+                "diff_scope": "outside_diff",
+                "status": "addressed",
+                "round_introduced": 1,
+                "related_locations": [],
+            }
+        )
+        dossier_s1 = build_pass2_dossier(empty_clustered, preflight_s1, {})
+        self.assertEqual(
+            dossier_s1["review_context"]["prior_addressed_buckets"],
+            [
+                {
+                    "file": "src/redact.py",
+                    "category": "secret-leak",
+                    "addressed_count": 3,
+                    "items": [
+                        {"id": "F-001", "round_introduced": 1},
+                        {"id": "F-002", "round_introduced": 1},
+                        {"id": "F-004", "round_introduced": 2},
+                    ],
+                }
+            ],
+        )
+
+        # Fallback when preflight omits top-level "round" and zero open priors -> can_skip_pass2 stays True.
+        preflight_no_open = json.loads(json.dumps(preflight))
+        del preflight_no_open["round"]
+        preflight_no_open["prior_state"]["findings"] = [
+            f for f in preflight_no_open["prior_state"]["findings"] if f["status"] == "addressed"
+        ]
+        dossier_skip = build_pass2_dossier(empty_clustered, preflight_no_open, {})
+        self.assertEqual(dossier_skip["review_context"]["round"], 3)
+        self.assertTrue(dossier_skip["can_skip_pass2"])
+        self.assertEqual(len(dossier_skip["review_context"]["prior_addressed_buckets"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

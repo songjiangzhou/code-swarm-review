@@ -6263,6 +6263,254 @@ class TestCLIEndToEnd(unittest.TestCase):
         self.assertIn("Non-Goals", resolver_skill)
         self.assertIn("非阻塞 `P2`", resolver_skill)
 
+    def test_high_round_adversarial_boundary_skill_contracts(self) -> None:
+        root = Path(REPO_PROJECT_ROOT)
+        swarm_skill = (root / "skills" / "csr-swarm-review" / "SKILL.md").read_text(encoding="utf-8")
+        pass1_ref = (root / "skills" / "csr-swarm-review" / "references" / "pass1-slice-reviewer.md").read_text(
+            encoding="utf-8"
+        )
+        pass2_ref = (root / "skills" / "csr-swarm-review" / "references" / "pass2-adversarial.md").read_text(
+            encoding="utf-8"
+        )
+
+        for token in ("`round`", "`prior_addressed_buckets`", "局部震荡"):
+            self.assertIn(token, swarm_skill)
+
+        for token in ("`round`", "确定性替代方案", "可达输入", "受损契约", "实际影响", "中文紧贴路径", "strictness=1"):
+            self.assertIn(token, pass1_ref)
+
+        for token in (
+            "`round`",
+            "`prior_addressed_buckets`",
+            "确定性替代方案",
+            "可达输入",
+            "受损契约",
+            "实际影响",
+            "中文紧贴路径",
+            "strictness=1",
+        ):
+            self.assertIn(token, pass2_ref)
+
+    def test_publish_appends_local_oscillation_warning_without_altering_score_or_final_json(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = tmp_path / "repo"
+            repo.mkdir()
+            _git(repo, "init", "-b", "main")
+            _git(repo, "config", "user.email", "dev@example.com")
+            _git(repo, "config", "user.name", "Dev")
+
+            state_file = tmp_path / "scm_state.json"
+            (repo / ".csr").mkdir()
+            (repo / ".csr" / "config.json").write_text(
+                json.dumps(
+                    {
+                        "strictness": 2,
+                        "scm": {
+                            "provider": "file_backed",
+                            "plugin_module": "tests.test_cli_e2e:FileBackedSCMAdapter",
+                            "options": {"state_file": str(state_file)},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (repo / "src").mkdir()
+            (repo / "src" / "redact.py").write_text("def redact(s):\n    return s\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "base")
+            base_sha = _git(repo, "rev-parse", "HEAD")
+
+            (repo / "src" / "redact.py").write_text(
+                "def redact(s):\n    return s.replace('secret', '***')\n", encoding="utf-8"
+            )
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "round 2 fix")
+            head_sha = _git(repo, "rev-parse", "HEAD")
+            full_diff = _git(repo, "diff", f"{base_sha}..{head_sha}")
+
+            adapter = FileBackedSCMAdapter(str(repo), {"state_file": str(state_file)})
+            pr = PRInfo(
+                id="PR_950",
+                number=950,
+                title="Refine redact regex",
+                body="Fix round 1 issue",
+                url="https://example.test/pr/950",
+                state="OPEN",
+                is_draft=False,
+                author_login="alice",
+                base_branch="main",
+                head_branch="feat/redact",
+                base_sha=base_sha,
+                head_sha=head_sha,
+            )
+            adapter.seed_pr(pr, full_diff=full_diff, range_diffs={})
+
+            run_dir = tmp_path / "round2"
+            run_dir.mkdir()
+            diff_path = run_dir / "full.diff"
+            diff_path.write_text(full_diff, encoding="utf-8")
+
+            preflight_path = run_dir / "preflight.json"
+            preflight_payload = {
+                "pr_key": "950",
+                "round": 2,
+                "mode": "INCREMENTAL",
+                "incremental_source": "range",
+                "pr_info": to_dict(pr),
+                "checkout": {
+                    "repo_root": str(repo),
+                    "checkout_path": str(repo),
+                    "head_sha": head_sha,
+                    "is_temporary": False,
+                    "graph_project_name": "demo-repo",
+                    "keep_worktree": False,
+                    "temp_ref": None,
+                },
+                "config": {
+                    "strictness": 2,
+                    "scm": {
+                        "provider": "file_backed",
+                        "plugin_module": "tests.test_cli_e2e:FileBackedSCMAdapter",
+                        "options": {"state_file": str(state_file)},
+                    },
+                },
+                "capabilities": to_dict(SCMCapabilities()),
+                "prior_state": {
+                    "round": 1,
+                    "last_reviewed_commit": base_sha,
+                    "summary_comment_id": None,
+                    "outside_diff_comment_id": None,
+                    "findings": [
+                        {
+                            "id": "F-001",
+                            "fp": "1111aaaa2222",
+                            "file": "src/redact.py",
+                            "start_line": 2,
+                            "end_line": 2,
+                            "severity": "P1",
+                            "category": "security",
+                            "title": "旧正则漏脱敏",
+                            "claim": "旧正则漏匹配边界",
+                            "diff_scope": "in_diff",
+                            "status": "open",
+                            "round_introduced": 1,
+                            "suggested_fix": "补齐匹配边界",
+                        }
+                    ],
+                },
+                "diff_path": str(diff_path),
+                "full_diff_path": str(diff_path),
+                "base_rules_md": "",
+                "base_positive_rules_md": "",
+                "base_suppressed_rules_md": "",
+                "constitution_sources": [],
+                "base_noise_memory": {"version": 1, "patterns": []},
+                "warnings": ["Existing preflight warning"],
+            }
+            preflight_path.write_text(json.dumps(preflight_payload, indent=2), encoding="utf-8")
+
+            pass1_dir = run_dir / "pass1"
+            pass1_dir.mkdir()
+            (pass1_dir / "slice-01.json").write_text(
+                json.dumps(
+                    {
+                        "slice_id": "slice-01",
+                        "findings": [
+                            {
+                                "temp_id": "S01-01",
+                                "slice_id": "slice-01",
+                                "file": "src/redact.py",
+                                "start_line": 2,
+                                "end_line": 2,
+                                "severity": "P1",
+                                "category": "security",
+                                "title": "新正则边角误漏",
+                                "claim": "修改后出现新的正则边角",
+                                "trigger_scenario": "构造新边界输入",
+                                "evidence_symbols": ["redact"],
+                                "suggested_fix": "改为确定性解析器",
+                                "diff_scope": "in_diff",
+                            }
+                        ],
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            verdicts_path = run_dir / "verdicts.json"
+            verdicts_path.write_text(
+                json.dumps(
+                    {
+                        "verdicts": [
+                            {
+                                "temp_id": "S01-01",
+                                "verdict": "CONFIRMED",
+                                "severity": "P1",
+                                "reason_code": None,
+                                "rationale": "核验成立",
+                                "fp": "3333bbbb4444",
+                            }
+                        ],
+                        "prior_updates": {"F-001": "addressed"},
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+
+            final_path = run_dir / "final.json"
+            val_proc = _run_cli(
+                "validate-pass2",
+                "--preflight",
+                str(preflight_path),
+                "--pass1-dir",
+                str(pass1_dir),
+                "--verdicts",
+                str(verdicts_path),
+                "--risk-level",
+                "LOW",
+                "--out",
+                str(final_path),
+            )
+            self.assertEqual(val_proc.returncode, 0, val_proc.stderr)
+            final_data = json.loads(final_path.read_text(encoding="utf-8"))
+            self.assertEqual(final_data["score_result"]["score"], 3)
+            self.assertEqual(final_data["score_result"]["blocking_counts"], {"P0": 0, "P1": 1, "P2": 0})
+            self.assertNotIn("warnings", final_data)
+
+            summary_txt = run_dir / "summary.txt"
+            summary_txt.write_text("更新脱敏逻辑。\n- 调整匹配规则\n", encoding="utf-8")
+            publish_out = run_dir / "publish.json"
+            pub_proc = _run_cli(
+                "publish",
+                "--preflight",
+                str(preflight_path),
+                "--final",
+                str(final_path),
+                "--summary-text",
+                str(summary_txt),
+                "--out",
+                str(publish_out),
+            )
+            self.assertEqual(pub_proc.returncode, 0, pub_proc.stderr)
+            pub_data = json.loads(publish_out.read_text(encoding="utf-8"))
+            self.assertEqual(pub_data["score"], 3)
+            self.assertFalse(pub_data["approved"])
+
+            state_after = json.loads(state_file.read_text(encoding="utf-8"))
+            summary_comments = state_after["pr_comments"]["PR_950"]
+            self.assertEqual(len(summary_comments), 1)
+            body = summary_comments[0]["body"]
+            self.assertIn("Existing preflight warning", body)
+            self.assertIn("第 2 轮", body)
+            self.assertIn("src/redact.py", body)
+            self.assertIn("security", body)
+            self.assertIn("F-001 → F-002", body)
+            self.assertIn("疑似局部正则/启发式震荡，请人工裁定边界，停止微调白名单", body)
+
 
 if __name__ == "__main__":
     unittest.main()
