@@ -11,23 +11,23 @@
 
 ## 输入说明
 
-- `<run_dir>/pass2/clustered_pass1.json`（由 `code-swarm-review prepare-pass2` 生成的跨切片预聚类结果，每簇包含代表项 `canonical`、`canonical_temp_id`、`alias_temp_ids` 与含 `claim` 的 `member_notes`；通常只需对每簇的 `canonical_temp_id` 输出一次裁决，`validate-pass2 --clusters` 会自动将同簇别名展开；若同簇 `member_notes` 中存在明显不同的独立缺陷，可为对应 `alias_temp_id` 显式输出独立裁决）以及 `<run_dir>/pass1/*.json` 原始候选文件
-- `preflight.json`：
-  - `mode`（`"FULL"` 或 `"INCREMENTAL"`）
-  - `config.strictness`（`1` = 详细模式；`2` = 平衡默认，`P0`/`P1` 阻塞合并且 `in_diff` `P2` 发布精简非阻塞行内评论；`3` = 仅关键问题，`code-swarm-review validate-pass2` 会确定性以 `below_strictness_threshold` 抑制全部 `P2` 发现）
-  - `prior_state.findings`（历史发现列表，含 `id`、`fp`、`file`、`start_line`、`end_line`、`related_locations`、`severity`、`category`、`title`、`status`）
-  - `base_positive_rules_md`（基线分支正向仓库宪法与 `.csr/rules.md` 人工规则）
-  - `base_suppressed_rules_md` / `base_rules_md`（权威的基线分支 `.csr/rules.md`，含 `<!-- csr:auto-rules:start/end -->` 自动抑制与 P0 校准区块）
-  - `base_noise_memory`（权威的基线分支 `.csr/noise-memory.json`）
-  - `checkout`（`checkout_path`、`graph_project_name`）
+- `<run_dir>/pass2/clustered_pass1.json`（由 `code-swarm-review prepare-pass2 --preflight ...` 生成的 Pass 2 验证上下文包 Dossier，为主输入）：
+  - `clusters`：每簇包含代表项 `canonical`、`canonical_temp_id`、`alias_temp_ids`、含 `claim` 的 `member_notes`，以及预打包的带行号紧邻源码窗口 `code_snippet`（目标行以 `>` 标记；若文件缺失/越界/二进制则优雅降级为 `status: "unavailable"`）。通常只需对每簇的 `canonical_temp_id` 输出一次裁决，`validate-pass2 --clusters` 会自动将同簇别名展开；若同簇 `member_notes` 中存在明显不同的独立缺陷，可为对应 `alias_temp_id` 显式输出独立裁决。
+  - `review_context`：已精简提取的基线验证上下文，无需再全量读取 `preflight.json` 或逐个读取 `pass1/*.json`：
+    - `mode`（`"FULL"` 或 `"INCREMENTAL"`）
+    - `strictness`（`1` = 详细模式；`2` = 平衡默认，`P0`/`P1` 阻塞合并且 `in_diff` `P2` 发布精简非阻塞行内评论；`3` = 仅关键问题，`code-swarm-review validate-pass2` 会确定性以 `below_strictness_threshold` 抑制全部 `P2` 发现）
+    - `open_prior_findings`：待复核的历史未关闭发现列表（已过滤为 `status in {"open", "still_open", "author_disputed_p0"}`，每条及每处 `related_locations` 均附带预打包 `code_snippet`）
+    - `base_suppressed_rules_md`（权威基线分支 `.csr/rules.md` 中的自动噪音抑制与 P0 校准区块）
+    - `base_noise_memory`（权威基线分支 `.csr/noise-memory.json`）
+    - `checkout`（`checkout_path`、`graph_project_name`）
 - `out_path`：目标 JSON 路径（例如 `<run_dir>/pass2/verdicts.json`）
 
 ## 验证流程
 
 ### 1. 复核历史未关闭发现（`prior_updates`）
 
-针对 `prior_state.findings` 中 `status` 属于 `{"open", "still_open", "author_disputed_p0"}` 的每一条发现：
-1. 在 `checkout_path` 中（并结合 `codebase-memory-mcp`）检查 `file:start_line..end_line` **以及 `related_locations` 中的全部同类受影响位置**的最新代码与上下游调用链。
+针对 `review_context.open_prior_findings` 中 `status` 属于 `{"open", "still_open", "author_disputed_p0"}` 的每一条发现：
+1. **优先直接基于预打包的 `code_snippet`** 检查主位置 `file:start_line..end_line` **以及 `related_locations` 中全部同类受影响位置**的最新代码；仅当预打包窗口缺失或需要追踪跨文件上下游调用链时，再按需查阅 `checkout_path` 或调用 `codebase-memory-mcp`。
 2. 在 `prior_updates` 中记录：
    - `"addressed"`：主位置及全部 `related_locations` 均已真正修复该缺陷。
    - `"still_open"`：主位置或任一 `related_locations` 尚未修复（注：传入 `"still_open"` 时，`code-swarm-review validate-pass2` 会自动保留原 `"author_disputed_p0"` 状态）。
@@ -35,7 +35,7 @@
 
 ### 2. 对每条 Pass 1 候选执行对抗证伪（`verdicts`）
 
-针对 `<run_dir>/pass1/*.json` 中的每一条候选发现，使用 `codebase-memory-mcp`（`trace_path`、`search_graph`、`get_code_snippet`、`query_graph`）并直接阅读 `checkout_path` 内的源码，尝试将其**证伪**（调用 `trace_path` 时明确传入 `include_overrides: true` 与 `include_evidence: true` 以核查解析器置信度、避免低置信度同名假边误导，并在核查跨函数上游守卫与校验链路时按需使用 `mode: "data_flow"`）：
+针对 `clustered_pass1.json` 中每簇的候选发现，**优先直接基于簇内预打包的 `code_snippet` 源码窗口进行核验**，避免对已在窗口内清晰可见的局部代码重复发起 `read` / `get_code_snippet` 调用；仅当需要核查跨文件上游守卫、调用方、契约或窗口外上下文时，再按需调用 `codebase-memory-mcp`（`trace_path`、`search_graph`、`get_code_snippet`、`query_graph`）或阅读 `checkout_path` 中的对应文件，尝试将其**证伪**（调用 `trace_path` 时明确传入 `include_overrides: true` 与 `include_evidence: true` 以核查解析器置信度、避免低置信度同名假边误导，并在核查跨函数上游守卫与校验链路时按需使用 `mode: "data_flow"`）：
 
 1. 检查上游守卫、调用方、类型约束、中间件、校验层与异常处理器。**硬性规则**：若你查证的证据表明调用方、Schema、类型解析器或内部生成器在生产路径上已经阻断了非法输入，你**必须**以 `"upstream_guarded"` 予以 `REJECTED`——**绝不可**降级为 `P2` 后标记为 `CONFIRMED`。
 2. 核查**现实可达性与工程投入产出比**（尤其在 `base_noise_memory` 为空的冷启动仓库中）：仅仅在理论上能构造出反例不足以确认发现。当触发条件依赖以下情形时，应以 `"implausible_edge_case"` 拒绝：
@@ -43,10 +43,10 @@
    - 现实仓库或人工维护配置中不会出现的牵强合成输入（例如含双换行符加伪造元数据标签的 POSIX 文件名、`**/**/` 或 `vendor/.` 等畸形 glob，或 Markdown 配置文件中的裸 `\r`/`\u2028` 分隔符）。
    - 现实影响与发生概率都微乎其微的纯“防御之上再防御”式微加固，或对个人本机工具假设自家工作树代码是恶意攻击者而要求追加仓外审批/哈希锁/防自批协议。
    - **纯计算/算术口径防误杀门槛**：对纯计算、算术口径或状态聚合函数（如 `category: "logic"`）中**已满足类型签名或 DB/Schema 可空性声明的组合分支**，除非源码/Schema/上游调用链实际物理禁止该组合（此时应判 `"upstream_guarded"`），否则**严禁**仅凭“上游业务数据不太会同时出现”以 `"implausible_edge_case"` 拒杀；必须先构造极简具体数值反例核验其算术守恒性与边界正确性。
-3. 核查 `base_rules_md`：
+3. 核查 `review_context.base_suppressed_rules_md`：
    - `### Suppressed Noise Patterns`：匹配的非 `P0` 候选一律以 `reason_code: "noise_suppressed"` 拒绝。
    - `### P0 False-Positive Calibration`：针对 `P0` 候选重点核查列出的上游守卫；仅当源码确实证明该守卫已阻止失效时，才可用 `upstream_guarded` 或 `factually_incorrect` 拒绝——**严禁**对 `P0` 使用 `noise_suppressed`。
-4. 核查 `base_noise_memory.patterns`：匹配 `"status": "suppressed"` 条目的非 `P0` 候选一律以 `noise_suppressed` 拒绝。
+4. 核查 `review_context.base_noise_memory.patterns`：匹配 `"status": "suppressed"` 条目的非 `P0` 候选一律以 `noise_suppressed` 拒绝。
 5. **`P0` 永不抑制护栏**：严禁对 `P0` 候选使用 `noise_suppressed` 或 `implausible_edge_case`。若某条 `P0` 确实不成立，必须给出事实证据并使用 `upstream_guarded` 或 `factually_incorrect`。
 6. **增量范围锁（`mode == "INCREMENTAL"`）**：存量未改动且未被本轮破坏的代码/符号上的 `P1`/`P2` 候选一律以 `reason_code: "out_of_incremental_scope"` 拒绝，严禁降级为建议项或“可选后续优化”。仅放行两类未改动代码上的发现并保留为 `CONFIRMED`：
    - 经证实的 `P0` 回归或漏报；

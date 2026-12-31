@@ -6,8 +6,12 @@ import json
 import os
 import stat
 import tempfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
+
+DEFAULT_CONTEXT_LINES = 25
+DEFAULT_MAX_LINE_CHARS = 300
+DEFAULT_MAX_FILE_BYTES = 2 * 1024 * 1024
 
 
 def read_text_file(path: str | Path, *, preserve_newlines: bool = False) -> str:
@@ -141,3 +145,166 @@ def write_slice_files(
             }
         )
     return slice_dir, slice_index
+
+
+def _load_safe_file_lines(
+    root: Path,
+    rel_file: str,
+    *,
+    max_file_bytes: int,
+) -> tuple[list[str] | None, str | None]:
+    cleaned = rel_file.strip().replace("\\", "/")
+    if (
+        not cleaned
+        or cleaned.startswith("/")
+        or PurePosixPath(cleaned).is_absolute()
+        or Path(cleaned).is_absolute()
+        or (len(cleaned) >= 2 and cleaned[1] == ":" and cleaned[0].isalpha())
+    ):
+        return None, "path_outside_checkout"
+    try:
+        candidate = (root / cleaned).resolve()
+    except OSError:
+        return None, "path_outside_checkout"
+    if candidate == root or not candidate.is_relative_to(root):
+        return None, "path_outside_checkout"
+    if not candidate.is_file():
+        return None, "file_not_found"
+    try:
+        if candidate.stat().st_size > max_file_bytes:
+            return None, "file_too_large"
+        raw_bytes = candidate.read_bytes()
+    except OSError:
+        return None, "read_error"
+    if b"\x00" in raw_bytes[:8192]:
+        return None, "binary_file"
+    return raw_bytes.decode("utf-8", errors="replace").splitlines(), None
+
+
+def _slice_window_from_lines(
+    rel_file: str,
+    all_lines: list[str],
+    start_line: int,
+    end_line: int,
+    *,
+    context_lines: int,
+    max_line_chars: int,
+) -> dict[str, Any]:
+    total_lines = len(all_lines)
+    if total_lines == 0:
+        return {
+            "status": "ok",
+            "file": rel_file,
+            "window_start": 0,
+            "window_end": 0,
+            "target_start": 0,
+            "target_end": 0,
+            "total_lines": 0,
+            "lines": [],
+            "truncated_lines": 0,
+        }
+
+    s_line = start_line
+    e_line = end_line
+    if s_line > 0 and e_line > 0 and e_line < s_line:
+        s_line, e_line = e_line, s_line
+    if s_line <= 0:
+        s_line = 1
+    if e_line <= 0:
+        e_line = s_line
+
+    t_start = max(1, min(s_line, total_lines))
+    t_end = max(t_start, min(e_line, total_lines))
+    ctx = max(0, int(context_lines))
+    w_start = max(1, t_start - ctx)
+    w_end = min(total_lines, t_end + ctx)
+
+    extracted: list[str] = []
+    truncated_lines = 0
+    for line in all_lines[w_start - 1 : w_end]:
+        if max_line_chars > 0 and len(line) > max_line_chars:
+            extracted.append(f"{line[:max_line_chars]} ...[truncated]")
+            truncated_lines += 1
+        else:
+            extracted.append(line)
+
+    return {
+        "status": "ok",
+        "file": rel_file,
+        "window_start": w_start,
+        "window_end": w_end,
+        "target_start": t_start,
+        "target_end": t_end,
+        "total_lines": total_lines,
+        "lines": extracted,
+        "truncated_lines": truncated_lines,
+    }
+
+
+def read_source_window(
+    checkout_path: str | Path,
+    rel_file: str,
+    start_line: int,
+    end_line: int,
+    *,
+    context_lines: int = DEFAULT_CONTEXT_LINES,
+    max_line_chars: int = DEFAULT_MAX_LINE_CHARS,
+    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+) -> dict[str, Any]:
+    """Safely read a bounded window of source lines inside ``checkout_path``."""
+    root = Path(checkout_path).resolve()
+    all_lines, err_reason = _load_safe_file_lines(root, rel_file, max_file_bytes=max_file_bytes)
+    if err_reason is not None or all_lines is None:
+        return {
+            "status": "unavailable",
+            "reason": err_reason or "unavailable",
+            "file": rel_file,
+        }
+    return _slice_window_from_lines(
+        rel_file,
+        all_lines,
+        start_line,
+        end_line,
+        context_lines=context_lines,
+        max_line_chars=max_line_chars,
+    )
+
+
+def read_source_windows(
+    checkout_path: str | Path,
+    locations: list[tuple[str, int, int]],
+    *,
+    context_lines: int = DEFAULT_CONTEXT_LINES,
+    max_line_chars: int = DEFAULT_MAX_LINE_CHARS,
+    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+) -> dict[tuple[str, int, int], dict[str, Any]]:
+    """Batch-read deduplicated source windows with per-file caching inside ``checkout_path``."""
+    root = Path(checkout_path).resolve()
+    file_cache: dict[str, tuple[list[str] | None, str | None]] = {}
+    windows: dict[tuple[str, int, int], dict[str, Any]] = {}
+
+    for loc in locations:
+        if loc in windows:
+            continue
+        rel_file, start_line, end_line = loc
+        if rel_file not in file_cache:
+            file_cache[rel_file] = _load_safe_file_lines(
+                root, rel_file, max_file_bytes=max_file_bytes
+            )
+        all_lines, err_reason = file_cache[rel_file]
+        if err_reason is not None or all_lines is None:
+            windows[loc] = {
+                "status": "unavailable",
+                "reason": err_reason or "unavailable",
+                "file": rel_file,
+            }
+        else:
+            windows[loc] = _slice_window_from_lines(
+                rel_file,
+                all_lines,
+                start_line,
+                end_line,
+                context_lines=context_lines,
+                max_line_chars=max_line_chars,
+            )
+    return windows
