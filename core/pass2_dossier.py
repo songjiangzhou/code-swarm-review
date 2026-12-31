@@ -24,12 +24,16 @@ def format_code_snippet(window: dict[str, Any] | None) -> dict[str, Any]:
             "text": "",
         }
     if window.get("status") != "ok":
-        return {
+        unavailable: dict[str, Any] = {
             "status": "unavailable",
             "file": str(window.get("file", "")),
             "reason": str(window.get("reason", "unavailable")),
             "text": "",
         }
+        for coord_key in ("target_start", "target_end", "total_lines"):
+            if coord_key in window:
+                unavailable[coord_key] = _safe_int(window.get(coord_key), 0)
+        return unavailable
 
     window_start = _safe_int(window.get("window_start"), 0)
     window_end = _safe_int(window.get("window_end"), 0)

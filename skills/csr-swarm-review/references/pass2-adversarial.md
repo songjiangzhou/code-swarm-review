@@ -12,8 +12,8 @@
 ## 输入说明
 
 - `<run_dir>/pass2/clustered_pass1.json`（由 `code-swarm-review prepare-pass2 --preflight ...` 生成的 Pass 2 验证上下文包 Dossier，为主输入）：
-  - `clusters`：每簇包含代表项 `canonical`、`canonical_temp_id`、`alias_temp_ids`、含 `claim` 的 `member_notes`，以及预打包的带行号紧邻源码窗口 `code_snippet`（目标行以 `>` 标记；若文件缺失/越界/二进制则优雅降级为 `status: "unavailable"`）。通常只需对每簇的 `canonical_temp_id` 输出一次裁决，`validate-pass2 --clusters` 会自动将同簇别名展开；若同簇 `member_notes` 中存在明显不同的独立缺陷，可为对应 `alias_temp_id` 显式输出独立裁决。
-  - `review_context`：已精简提取的基线验证上下文，无需再全量读取 `preflight.json` 或逐个读取 `pass1/*.json`：
+  - `clusters`：每簇包含代表项 `canonical`、`canonical_temp_id`、`alias_temp_ids`、含 `claim` 的 `member_notes`，以及预打包的带行号紧邻源码窗口 `code_snippet`（目标行以 `>` 标记；若文件缺失/越界/二进制或目标行超出文件总行数则优雅降级为 `status: "unavailable"` 并按需保留原坐标）。通常只需对每簇的 `canonical_temp_id` 输出一次裁决，`validate-pass2 --clusters` 会自动将同簇别名展开；若同簇 `member_notes` 中存在明显不同的独立缺陷，可为对应 `alias_temp_id` 显式输出独立裁决——注意 `member_notes` 不含 `suggested_fix` 与 `suggested_fix_code`，对独立别名裁决前须按其 `slice_id` 与 `temp_id` 定向读取 `<run_dir>/pass1/<slice_id>.json` 中的原始候选并核验修复建议与补丁（满足下方第 10 条前向核验）。
+  - `review_context`：已精简提取的基线验证上下文，常规情况下无需全量读取 `preflight.json` 或遍历读取全部 `pass1/*.json`（仅在需要独立裁决某条 `alias_temp_id` 时按 `slice_id` 定向读取对应单文件）：
     - `mode`（`"FULL"` 或 `"INCREMENTAL"`）
     - `strictness`（`1` = 详细模式；`2` = 平衡默认，`P0`/`P1` 阻塞合并且 `in_diff` `P2` 发布精简非阻塞行内评论；`3` = 仅关键问题，`code-swarm-review validate-pass2` 会确定性以 `below_strictness_threshold` 抑制全部 `P2` 发现）
     - `open_prior_findings`：待复核的历史未关闭发现列表（已过滤为 `status in {"open", "still_open", "author_disputed_p0"}`，每条及每处 `related_locations` 均附带预打包 `code_snippet`）
@@ -27,10 +27,10 @@
 ### 1. 复核历史未关闭发现（`prior_updates`）
 
 针对 `review_context.open_prior_findings` 中 `status` 属于 `{"open", "still_open", "author_disputed_p0"}` 的每一条发现：
-1. **优先直接基于预打包的 `code_snippet`** 检查主位置 `file:start_line..end_line` **以及 `related_locations` 中全部同类受影响位置**的最新代码；仅当预打包窗口缺失或需要追踪跨文件上下游调用链时，再按需查阅 `checkout_path` 或调用 `codebase-memory-mcp`。
+1. **优先基于预打包的 `code_snippet`** 检查主位置 `file:start_line..end_line` **以及 `related_locations` 中全部同类受影响位置**的最新代码；当预打包窗口缺失或越界（`status: "unavailable"`）、存在行截断（`truncated_lines > 0`）、行号因代码增删发生漂移、窗口内无法确认原目标符号/缺陷位置，或需要追踪跨文件上下游调用链时，**必须**按符号及缺陷描述回查 `checkout_path` 当前源码或调用 `codebase-memory-mcp`。
 2. 在 `prior_updates` 中记录：
-   - `"addressed"`：主位置及全部 `related_locations` 均已真正修复该缺陷。
-   - `"still_open"`：主位置或任一 `related_locations` 尚未修复（注：传入 `"still_open"` 时，`code-swarm-review validate-pass2` 会自动保留原 `"author_disputed_p0"` 状态）。
+   - `"addressed"`：仅当主位置及全部 `related_locations` 均有明确修复证据时才标记。
+   - `"still_open"`：主位置或任一 `related_locations` 尚未修复，或缺乏充分修复证据时保守保留（注：传入 `"still_open"` 时，`code-swarm-review validate-pass2` 会自动保留原 `"author_disputed_p0"` 状态）。
 3. **不要**将已经是 `"addressed"` 或 `"dismissed"` 的历史发现写入 `prior_updates`。
 
 ### 2. 对每条 Pass 1 候选执行对抗证伪（`verdicts`）

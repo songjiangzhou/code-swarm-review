@@ -178,7 +178,12 @@ def _load_safe_file_lines(
         return None, "read_error"
     if b"\x00" in raw_bytes[:8192]:
         return None, "binary_file"
-    return raw_bytes.decode("utf-8", errors="replace").splitlines(), None
+    text = raw_bytes.decode("utf-8", errors="replace")
+    if not text:
+        return [], None
+    if text.endswith("\n"):
+        text = text[:-1]
+    return [line[:-1] if line.endswith("\r") else line for line in text.split("\n")], None
 
 
 def _slice_window_from_lines(
@@ -191,19 +196,6 @@ def _slice_window_from_lines(
     max_line_chars: int,
 ) -> dict[str, Any]:
     total_lines = len(all_lines)
-    if total_lines == 0:
-        return {
-            "status": "ok",
-            "file": rel_file,
-            "window_start": 0,
-            "window_end": 0,
-            "target_start": 0,
-            "target_end": 0,
-            "total_lines": 0,
-            "lines": [],
-            "truncated_lines": 0,
-        }
-
     s_line = start_line
     e_line = end_line
     if s_line > 0 and e_line > 0 and e_line < s_line:
@@ -213,8 +205,18 @@ def _slice_window_from_lines(
     if e_line <= 0:
         e_line = s_line
 
-    t_start = max(1, min(s_line, total_lines))
-    t_end = max(t_start, min(e_line, total_lines))
+    if total_lines == 0 or s_line > total_lines or e_line > total_lines:
+        return {
+            "status": "unavailable",
+            "reason": "line_out_of_range",
+            "file": rel_file,
+            "target_start": s_line,
+            "target_end": e_line,
+            "total_lines": total_lines,
+        }
+
+    t_start = s_line
+    t_end = e_line
     ctx = max(0, int(context_lines))
     w_start = max(1, t_start - ctx)
     w_end = min(total_lines, t_end + ctx)

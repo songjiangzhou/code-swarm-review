@@ -196,6 +196,53 @@ class TestSourceWindowReaderL1(unittest.TestCase):
             self.assertEqual(result[("a.py", 2, 2)]["status"], "ok")
             self.assertEqual(result[("missing.py", 1, 1)]["status"], "unavailable")
 
+    def test_splits_only_on_lf_preserving_form_feed_and_handling_crlf(self) -> None:
+        from core.io_ops import read_source_window
+
+        with tempfile.TemporaryDirectory() as tmp:
+            checkout = Path(tmp)
+            target = checkout / "ff.py"
+            target.write_bytes(b"line1\x0cstill_line1\r\nline2\nline3\r\n")
+
+            win = read_source_window(checkout, "ff.py", 2, 2, context_lines=1)
+            self.assertEqual(win["status"], "ok")
+            self.assertEqual(win["total_lines"], 3)
+            self.assertEqual(win["window_start"], 1)
+            self.assertEqual(win["window_end"], 3)
+            self.assertEqual(win["target_start"], 2)
+            self.assertEqual(win["target_end"], 2)
+            self.assertEqual(win["lines"], ["line1\x0cstill_line1", "line2", "line3"])
+
+    def test_out_of_range_lines_return_unavailable_with_original_coordinates(self) -> None:
+        from core.io_ops import read_source_window
+
+        with tempfile.TemporaryDirectory() as tmp:
+            checkout = Path(tmp)
+            (checkout / "short.py").write_text("a\nb\nc\n", encoding="utf-8")
+            (checkout / "empty.py").write_text("", encoding="utf-8")
+
+            fully_oob = read_source_window(checkout, "short.py", 10, 12, context_lines=2)
+            self.assertEqual(fully_oob["status"], "unavailable")
+            self.assertEqual(fully_oob["reason"], "line_out_of_range")
+            self.assertEqual(fully_oob["file"], "short.py")
+            self.assertEqual(fully_oob["target_start"], 10)
+            self.assertEqual(fully_oob["target_end"], 12)
+            self.assertEqual(fully_oob["total_lines"], 3)
+
+            partial_oob = read_source_window(checkout, "short.py", 2, 5, context_lines=2)
+            self.assertEqual(partial_oob["status"], "unavailable")
+            self.assertEqual(partial_oob["reason"], "line_out_of_range")
+            self.assertEqual(partial_oob["target_start"], 2)
+            self.assertEqual(partial_oob["target_end"], 5)
+            self.assertEqual(partial_oob["total_lines"], 3)
+
+            empty_oob = read_source_window(checkout, "empty.py", 1, 1, context_lines=2)
+            self.assertEqual(empty_oob["status"], "unavailable")
+            self.assertEqual(empty_oob["reason"], "line_out_of_range")
+            self.assertEqual(empty_oob["target_start"], 1)
+            self.assertEqual(empty_oob["target_end"], 1)
+            self.assertEqual(empty_oob["total_lines"], 0)
+
 
 class TestPass2DossierPureL2(unittest.TestCase):
     def test_format_code_snippet_highlights_target_lines(self) -> None:
@@ -219,6 +266,27 @@ class TestPass2DossierPureL2(unittest.TestCase):
             snippet["text"],
             "   9 | def f(x):\n> 10 |     return 1 / x\n  11 | ",
         )
+
+    def test_format_code_snippet_preserves_coordinates_for_out_of_range_unavailable(self) -> None:
+        from core.pass2_dossier import format_code_snippet
+
+        snippet = format_code_snippet(
+            {
+                "status": "unavailable",
+                "reason": "line_out_of_range",
+                "file": "src/short.py",
+                "target_start": 40,
+                "target_end": 45,
+                "total_lines": 12,
+            }
+        )
+        self.assertEqual(snippet["status"], "unavailable")
+        self.assertEqual(snippet["reason"], "line_out_of_range")
+        self.assertEqual(snippet["file"], "src/short.py")
+        self.assertEqual(snippet["target_start"], 40)
+        self.assertEqual(snippet["target_end"], 45)
+        self.assertEqual(snippet["total_lines"], 12)
+        self.assertEqual(snippet["text"], "")
 
     def test_build_pass2_dossier_skip_semantics_and_strictness3_no_p2_pruning(self) -> None:
         from core.models import Pass1Finding
