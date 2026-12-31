@@ -27,7 +27,13 @@ from core.git_ops import (
     resolve_default_branch_sha,
     validate_sha,
 )
-from core.io_ops import read_json_file, read_text_file, write_json_file, write_slice_files
+from core.io_ops import (
+    load_review_intent,
+    read_json_file,
+    read_text_file,
+    write_json_file,
+    write_slice_files,
+)
 from core.memory import (
     compute_adoption_evidence,
     render_daily_digest,
@@ -250,6 +256,7 @@ def _cmd_preflight(args: argparse.Namespace) -> int:
     )
     pr_info = adapter.get_pr(args.pr)
     pr_key = validate_pr_id(_pr_key(pr_info))
+    review_intent_md, review_intent_source = load_review_intent(args.intent_file, pr_title=pr_info.title, pr_body=pr_info.body)
 
     checkout: ReviewCheckout | None = None
     try:
@@ -335,6 +342,7 @@ def _cmd_preflight(args: argparse.Namespace) -> int:
             "diff_path": str(diff_path),
             "full_diff_path": str(full_diff_path),
             "base_rules_md": base_rules_md,
+            "review_intent_md": review_intent_md, "review_intent_source": review_intent_source,
             "base_positive_rules_md": pos_rules_md,
             "base_suppressed_rules_md": sup_rules_md,
             "constitution_sources": const_sources,
@@ -348,16 +356,10 @@ def _cmd_preflight(args: argparse.Namespace) -> int:
                 cleanup_checkout(replace(checkout, keep_worktree=False))
         raise
 
-    _emit_json(
-        {
-            "preflight_path": str(out_path),
-            "pr_key": pr_key,
-            "round": round_num,
-            "mode": mode,
-            "checkout_path": checkout.checkout_path,
-            "diff_path": str(diff_path),
-        }
-    )
+    _emit_json({
+        "preflight_path": str(out_path), "pr_key": pr_key, "round": round_num,
+        "mode": mode, "checkout_path": checkout.checkout_path, "diff_path": str(diff_path),
+    })
     return 0
 
 
@@ -1090,6 +1092,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_preflight.add_argument("--keep-worktree", action="store_true", help="Keep temporary worktree on cleanup.")
     p_preflight.add_argument("--provider", default=None, help="Override SCM provider name.")
     p_preflight.add_argument("--trust-working-tree-plugin", action="store_true", help="Allow executing working-tree scm.plugin_module before base_sha verification.")
+    p_preflight.add_argument("--intent-file", default=None, help="Optional UTF-8 file describing PR intent, goals, and non-goals.")
     p_preflight.add_argument("--out", default=None, help="Override preflight.json output path.")
     p_preflight.set_defaults(func=_cmd_preflight)
 

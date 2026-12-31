@@ -12,6 +12,55 @@ from typing import Any
 DEFAULT_CONTEXT_LINES = 25
 DEFAULT_MAX_LINE_CHARS = 300
 DEFAULT_MAX_FILE_BYTES = 2 * 1024 * 1024
+DEFAULT_MAX_INTENT_BYTES = 6000
+_INTENT_TRUNCATION_SUFFIX = "\n...[truncated]"
+
+
+def truncate_utf8_text(
+    text: str,
+    max_bytes: int = DEFAULT_MAX_INTENT_BYTES,
+    *,
+    suffix: str = _INTENT_TRUNCATION_SUFFIX,
+) -> str:
+    """Truncate UTF-8 text deterministically to at most ``max_bytes`` bytes."""
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    suffix_bytes = suffix.encode("utf-8")
+    if max_bytes <= len(suffix_bytes):
+        return suffix_bytes[: max(0, max_bytes)].decode("utf-8", errors="ignore")
+    budget = max_bytes - len(suffix_bytes)
+    prefix = raw[:budget].decode("utf-8", errors="ignore").rstrip()
+    return f"{prefix}{suffix}"
+
+
+def load_review_intent(
+    intent_file: str | Path | None,
+    *,
+    pr_title: str = "",
+    pr_body: str = "",
+    max_bytes: int = DEFAULT_MAX_INTENT_BYTES,
+) -> tuple[str, str]:
+    """Load bounded PR review intent markdown and its source label."""
+    if intent_file is not None:
+        target = Path(intent_file)
+        if not target.is_file():
+            raise FileNotFoundError(f"Intent file not found: {target}")
+        raw_intent = read_text_file(target).strip()
+        if raw_intent:
+            return truncate_utf8_text(raw_intent, max_bytes), "intent_file"
+
+    title = pr_title.strip()
+    body = pr_body.strip()
+    if title and body:
+        combined = f"# {title}\n\n{body}"
+    elif title:
+        combined = f"# {title}"
+    elif body:
+        combined = body
+    else:
+        return "", "none"
+    return truncate_utf8_text(combined, max_bytes), "pr_body"
 
 
 def read_text_file(path: str | Path, *, preserve_newlines: bool = False) -> str:

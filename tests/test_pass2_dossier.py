@@ -714,6 +714,36 @@ class TestPreparePass2CLI(unittest.TestCase):
             self.assertEqual(prep_out["open_prior_count"], 1)
             self.assertFalse(verdicts_path.exists())
 
+    def test_prepare_pass2_propagates_review_intent_md_into_review_context(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            checkout = root / "checkout"
+            (checkout / "src").mkdir(parents=True)
+            (checkout / "src" / "app.py").write_text("def calc(x):\n    return x\n", encoding="utf-8")
+            pass1_dir = root / "pass1"
+            _write_pass1_file(pass1_dir, "slice-01", [])
+            preflight_path = _make_preflight(root, checkout)
+            pf_data = json.loads(preflight_path.read_text(encoding="utf-8"))
+            pf_data["review_intent_md"] = "# Intent\nNon-Goals: no refactor"
+            preflight_path.write_text(json.dumps(pf_data, indent=2), encoding="utf-8")
+
+            clustered_out = root / "clustered.json"
+            prep = _run_cli(
+                "prepare-pass2",
+                "--pass1-dir",
+                str(pass1_dir),
+                "--out",
+                str(clustered_out),
+                "--preflight",
+                str(preflight_path),
+            )
+            self.assertEqual(prep.returncode, 0, prep.stderr)
+            dossier = json.loads(clustered_out.read_text(encoding="utf-8"))
+            self.assertEqual(
+                dossier["review_context"]["review_intent_md"],
+                "# Intent\nNon-Goals: no refactor",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
