@@ -101,7 +101,7 @@ mkdir -p <run_dir>/pass1
 4. 仅向每个子代理提供：
    - `slice_path`：stdout 索引中的单切片文件路径（`<run_dir>/slices/<slice_id>.json`，含 `track`，由子代理自行读取，严禁内联复写 `slices.json`）
    - `checkout.checkout_path` 与 `checkout.graph_project_name`
-   - `mode`（`FULL` 或 `INCREMENTAL`）
+   - `mode`（`FULL` 或 `INCREMENTAL`）与 `round`（当前审查轮次整数）
    - `preflight.review_intent_md`（非空时透传，用于锚定业务 Goals/Acceptance 与 Non-Goals 边界）
    - `preflight.base_positive_rules_md`（正向仓库宪法与领域红线；**严禁**传入 `base_suppressed_rules_md` 或 `base_noise_memory`）
    - 目标输出文件路径：`<run_dir>/pass1/<slice_id>.json`
@@ -124,7 +124,7 @@ code-swarm-review prepare-pass2 \
    - 若 `"can_skip_pass2": true`（严格仅当 `cluster_count == 0` 且无历史未关闭发现时成立；`--verdicts-out` 已自动落盘合法空裁决 `{"verdicts": [], "prior_updates": {}}`），**直接跳过派发 Pass 2 子代理**，带着 `<run_dir>/pass2/verdicts.json` 进入 Step 4 `validate-pass2`。
    - 否则（存在任一待审簇或历史未关闭项，含 `strictness == 3` 下的 `P2` 候选，确保 Pass 2 保留升级严重级别的能力），派发单个 Pass 2 验证子代理（当 `config.pass2_model` 已配置且宿主运行时支持时使用对应模型），提示词使用 `references/pass2-adversarial.md`。
 3. 向 Pass 2 提供：
-   - `<run_dir>/pass2/clustered_pass1.json`（主输入 Dossier：已内嵌每簇 `canonical` 预打包 `code_snippet`、成员摘要 `member_notes`，以及精简 `review_context` 含 `mode`、`strictness`、`review_intent_md`、`open_prior_findings` 及其源码窗口、`base_suppressed_rules_md`、`base_noise_memory`、`checkout`；避免再吞入冗余的整份 `preflight.json` 与全部 `pass1/*.json`）
+   - `<run_dir>/pass2/clustered_pass1.json`（主输入 Dossier：已内嵌每簇 `canonical` 预打包 `code_snippet`、成员摘要 `member_notes`，以及精简 `review_context` 含 `mode`、`round`、`strictness`、`review_intent_md`、`open_prior_findings` 及其源码窗口、`prior_addressed_buckets`、`base_suppressed_rules_md`、`base_noise_memory`、`checkout`；避免再吞入冗余的整份 `preflight.json` 与全部 `pass1/*.json`）
    - `preflight.review_intent_md`（非空时透传，与 `clustered_pass1.json` 中的 `review_context.review_intent_md` 保持一致）
    - `checkout.checkout_path` 与 `checkout.graph_project_name`（仅在预打包窗口不足以证伪、需跨文件追踪调用链/上游守卫时按需调用 `codebase-memory-mcp` 或读盘）
    - 目标输出文件路径：`<run_dir>/pass2/verdicts.json`
@@ -202,6 +202,7 @@ code-swarm-review cleanup \
 ## 收敛机制、分级异议权限与评分
 
 - **增量范围锁（第 2 轮及以上）**：`preflight` 默认基于 `last_reviewed_commit..head_sha` 进入 `mode: "INCREMENTAL"`（除非传入 `--full`）。存量未改动且未被本轮破坏的文件与符号对新的 `P1`/`P2` 上锁，一律以 `out_of_incremental_scope` 拒绝。严禁在未改动代码上留“可选后续优化”或 `[nit]` 评论。仅经证实的 `P0`，以及**因本轮增量契约变更导致直接调用方/被调方新破损且已标明 `trigger_source_symbol` 的 `P1` `outside_diff`** 可打破范围锁。
+- **高轮次启发式边界校准与局部震荡提醒**：在 `INCREMENTAL` 第 2 轮起，针对正则、文本脱敏、白名单等启发式规则，当核心契约已满足、仅靠极端人工自然语言对抗组合触发边角时按 `P2` 处理并建议确定性替代方案（默认 `strictness=2` 下 `P2` 非阻塞，`strictness=1` 下沿用 `in_diff` `P2` 阻塞规则）；真实泄露与主路径回归照常定级，不得仅凭中文紧贴路径或轮次升高降级。若 `publish` 检测到相邻轮次同文件同类别出现“旧阻塞 `A` 本轮转 `addressed` 且同桶冒出不同指纹的新非 `P0` 阻塞 `B`”，会在 PR 总结的 `warnings` 中追加局部震荡提醒交由人工裁决，不改动 `final.json`、评分或 `P0` 保护。
 - **分级线上异议权限**（由 `preflight` 强制执行）：
   - `P2`：作者或任意审阅者均可通过 `👎`、`dismiss <ID>: <reason>` 或静默 resolve 线程消解（普通回复如 `"Fixed in <sha>"` 不构成异议）。
   - `P1`：仅接受显式 `dismiss <ID>: <reason>`，或**同一操作者**的 `👎` 加非空拒绝理由回复。普通回复（如 `"Fixed in <sha>"`、`"Will fix"`）或静默 resolve 线程均保持 `P1` 打开，交由 Pass 2 复核代码是否真正修复。

@@ -12,6 +12,7 @@ from core.config_schema import AutoApproveConfig
 from core.models import (
     AutoApproveDecision,
     PRInfo,
+    ReviewState,
     SCMCapabilities,
     ScoreResult,
     TrackedFinding,
@@ -343,3 +344,85 @@ def evaluate_auto_approve(
         reasons.append(f"changed paths match exclude_paths: {', '.join(matched_paths)}")
 
     return AutoApproveDecision(should_approve=not reasons, reasons=reasons)
+
+
+def detect_local_oscillation_warnings(
+    prior_state: ReviewState,
+    current_findings: list[TrackedFinding],
+    *,
+    round_num: int,
+    mode: str,
+    strictness: int = 2,
+) -> list[str]:
+    """Detect adjacent-round fix-A-spawn-B oscillation in the same ``(file, category)`` bucket.
+
+    Returns human-readable Chinese warning strings for the PR summary without mutating
+    scores, blocking decisions, or P0 protection.
+    """
+    level = _validate_strictness(strictness)
+    if round_num < 2 or mode.strip().upper() != "INCREMENTAL":
+        return []
+
+    current_by_id = {f.id: f for f in current_findings}
+    newly_addressed: dict[tuple[str, str], list[TrackedFinding]] = {}
+    for prior_f in prior_state.findings:
+        if prior_f.status.strip().lower() not in OPEN_STATUSES:
+            continue
+        if not is_blocking_finding(prior_f, strictness=level):
+            continue
+        curr_f = current_by_id.get(prior_f.id)
+        if curr_f is None or curr_f.status.strip().lower() != "addressed":
+            continue
+        norm_file = _normalize_posix_path(prior_f.file)
+        norm_cat = _normalize_category(prior_f.category)
+        if not norm_file or not norm_cat:
+            continue
+        newly_addressed.setdefault((norm_file, norm_cat), []).append(prior_f)
+
+    if not newly_addressed:
+        return []
+
+    newly_opened: dict[tuple[str, str], list[TrackedFinding]] = {}
+    for curr_f in current_findings:
+        if curr_f.status.strip().lower() not in OPEN_STATUSES:
+            continue
+        if curr_f.round_introduced != round_num:
+            continue
+        if curr_f.severity.strip().upper() == "P0":
+            continue
+        if not is_blocking_finding(curr_f, strictness=level):
+            continue
+        norm_file = _normalize_posix_path(curr_f.file)
+        norm_cat = _normalize_category(curr_f.category)
+        if not norm_file or not norm_cat:
+            continue
+        newly_opened.setdefault((norm_file, norm_cat), []).append(curr_f)
+
+    warnings: list[str] = []
+    for key in sorted(newly_addressed.keys() & newly_opened.keys()):
+        norm_file, norm_cat = key
+        addr_items = newly_addressed[key]
+        new_items = newly_opened[key]
+        matched_a_ids = sorted(
+            {
+                a.id
+                for a in addr_items
+                if any(b.id != a.id and b.fp.strip() != a.fp.strip() for b in new_items)
+            }
+        )
+        matched_b_ids = sorted(
+            {
+                b.id
+                for b in new_items
+                if any(a.id != b.id and a.fp.strip() != b.fp.strip() for a in addr_items)
+            }
+        )
+        if not matched_a_ids or not matched_b_ids:
+            continue
+        a_label = ", ".join(matched_a_ids)
+        b_label = ", ".join(matched_b_ids)
+        warnings.append(
+            f"第 {round_num} 轮 `{norm_file}`（`{norm_cat}`）出现 {a_label} → {b_label}："
+            "疑似局部正则/启发式震荡，请人工裁定边界，停止微调白名单。"
+        )
+    return warnings

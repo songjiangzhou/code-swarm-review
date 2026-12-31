@@ -17,7 +17,7 @@ from core.io_ops import (
     read_source_windows,
     write_json_file,
 )
-from core.models import InlineComment, Pass1Finding, TrackedFinding
+from core.models import InlineComment, Pass1Finding, ReviewState, TrackedFinding
 from core.pass2_dossier import (
     build_empty_verdicts_payload,
     build_pass2_dossier,
@@ -26,6 +26,7 @@ from core.pass2_dossier import (
 )
 from core.pass2_ops import cluster_pass1_findings
 from core.scm import SCMAdapter, SCMError
+from core.scoring import detect_local_oscillation_warnings
 from core.slicer import parse_unified_diff
 from core.state import OPEN_STATUSES
 
@@ -351,3 +352,36 @@ def run_prepare_pass2(
         "skipped_verdicts_written": skipped_verdicts_written,
         "verdicts_out": verdicts_out_str,
     }
+
+
+def collect_publish_slices_and_warnings(
+    preflight_path: Path,
+    preflight: dict[str, Any],
+    final_data: dict[str, Any],
+    *,
+    prior_state: ReviewState,
+    findings: list[TrackedFinding],
+    round_num: int,
+    strictness: int,
+) -> tuple[list[str], list[str]]:
+    """Collect checked slice labels, existing warnings, and adjacent-round oscillation warnings."""
+    checked_slices: list[str] = []
+    warnings = [str(w) for w in (preflight.get("warnings") or [])]
+    slices_path = preflight_path.parent / "slices.json"
+    if slices_path.is_file():
+        slices_data = read_json_file(slices_path)
+        for sl in slices_data.get("slices", []):
+            files_preview = ", ".join(str(p) for p in sl.get("files", []))
+            checked_slices.append(f"{sl.get('slice_id', 'slice')}: {files_preview}")
+        warnings.extend(str(w) for w in slices_data.get("warnings", []))
+    mode = str(final_data.get("mode") or preflight.get("mode") or "FULL").upper()
+    warnings.extend(
+        detect_local_oscillation_warnings(
+            prior_state,
+            findings,
+            round_num=round_num,
+            mode=mode,
+            strictness=strictness,
+        )
+    )
+    return checked_slices, warnings

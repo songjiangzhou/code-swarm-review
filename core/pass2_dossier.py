@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import posixpath
+import re
 from typing import Any
 
 OPEN_PRIOR_STATUSES: frozenset[str] = frozenset({"open", "still_open", "author_disputed_p0"})
@@ -12,6 +14,73 @@ def _safe_int(value: Any, default: int = 0) -> int:
         return int(value)
     except (TypeError, ValueError):
         return default
+
+
+def _norm_file(path: str) -> str:
+    cleaned = path.strip().replace("\\", "/")
+    if not cleaned:
+        return ""
+    norm = posixpath.normpath(cleaned.lstrip("/"))
+    return "" if norm == "." else norm
+
+
+def _norm_category(category: str) -> str:
+    norm = re.sub(r"[\s_]+", "-", category.strip().lower())
+    return re.sub(r"-+", "-", norm).strip("-")
+
+
+def _is_blocking_prior(item: dict[str, Any], strictness: int) -> bool:
+    severity = str(item.get("severity", "")).strip().upper()
+    if severity in ("P0", "P1"):
+        return True
+    if severity == "P2":
+        return strictness == 1 and str(item.get("diff_scope", "in_diff")).strip().lower() == "in_diff"
+    return False
+
+
+def extract_prior_addressed_buckets(
+    preflight: dict[str, Any],
+    *,
+    strictness: int = 2,
+) -> list[dict[str, Any]]:
+    """Summarize historical addressed blocking findings grouped by normalized ``(file, category)``."""
+    prior_state = preflight.get("prior_state")
+    if not isinstance(prior_state, dict):
+        return []
+    raw_findings = prior_state.get("findings")
+    if not isinstance(raw_findings, list):
+        return []
+
+    grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for item in raw_findings:
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("status", "")).strip().lower() != "addressed":
+            continue
+        if not _is_blocking_prior(item, strictness):
+            continue
+        norm_file = _norm_file(str(item.get("file", "")))
+        norm_cat = _norm_category(str(item.get("category", "")))
+        if not norm_file or not norm_cat:
+            continue
+        fid = str(item.get("id", "")).strip()
+        round_intro = _safe_int(item.get("round_introduced"), 0)
+        grouped.setdefault((norm_file, norm_cat), []).append(
+            {"id": fid, "round_introduced": round_intro}
+        )
+
+    buckets: list[dict[str, Any]] = []
+    for (norm_file, norm_cat), items in sorted(grouped.items()):
+        sorted_items = sorted(items, key=lambda entry: (entry["round_introduced"], entry["id"]))
+        buckets.append(
+            {
+                "file": norm_file,
+                "category": norm_cat,
+                "addressed_count": len(sorted_items),
+                "items": sorted_items,
+            }
+        )
+    return buckets
 
 
 def format_code_snippet(window: dict[str, Any] | None) -> dict[str, Any]:
@@ -206,6 +275,11 @@ def build_pass2_dossier(
 
     raw_config = preflight.get("config")
     strictness = _safe_int(raw_config.get("strictness") if isinstance(raw_config, dict) else 2, 2)
+    prior_state_raw = preflight.get("prior_state")
+    prior_round = _safe_int(prior_state_raw.get("round") if isinstance(prior_state_raw, dict) else 0, 0)
+    raw_round = _safe_int(preflight.get("round"), 0)
+    round_num = raw_round if raw_round >= 1 else max(1, prior_round + 1)
+    prior_addressed_buckets = extract_prior_addressed_buckets(preflight, strictness=strictness)
     raw_checkout = preflight.get("checkout")
     checkout_ctx: dict[str, Any] = {}
     if isinstance(raw_checkout, dict):
@@ -226,9 +300,11 @@ def build_pass2_dossier(
         "can_skip_pass2": can_skip_pass2,
         "review_context": {
             "mode": str(preflight.get("mode", "FULL")).upper(),
+            "round": round_num,
             "strictness": strictness,
             "review_intent_md": str(preflight.get("review_intent_md", "")),
             "open_prior_findings": enriched_priors,
+            "prior_addressed_buckets": prior_addressed_buckets,
             "base_suppressed_rules_md": str(preflight.get("base_suppressed_rules_md", "")),
             "base_noise_memory": preflight.get("base_noise_memory", {}),
             "checkout": checkout_ctx,

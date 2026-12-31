@@ -2617,5 +2617,227 @@ class TestMultiRoundConvergenceE2E(unittest.TestCase):
         self.assertEqual(dispute_state.findings[0].status, "author_disputed_p0")
 
 
+class TestLocalOscillationGuard(unittest.TestCase):
+    @staticmethod
+    def _make_state(round_num: int, findings: list[TrackedFinding]) -> ReviewState:
+        return ReviewState(
+            round=round_num,
+            last_reviewed_commit="aaa111" if round_num > 0 else None,
+            summary_comment_id="c-sum" if round_num > 0 else None,
+            outside_diff_comment_id=None,
+            findings=findings,
+        )
+
+    def test_detects_adjacent_round_oscillation_with_normalized_file_and_category(self) -> None:
+        from core.scoring import detect_local_oscillation_warnings
+
+        prior_state = self._make_state(
+            1,
+            [
+                _make_finding(
+                    "F-001",
+                    fp="aaaa1111bbbb",
+                    file="./src\\redact.py",
+                    severity="P1",
+                    category="Secret_Leak",
+                    status="open",
+                    round_introduced=1,
+                )
+            ],
+        )
+        current_findings = [
+            _make_finding(
+                "F-001",
+                fp="aaaa1111bbbb",
+                file="./src\\redact.py",
+                severity="P1",
+                category="Secret_Leak",
+                status="addressed",
+                round_introduced=1,
+            ),
+            _make_finding(
+                "F-002",
+                fp="cccc2222dddd",
+                file="src/redact.py",
+                severity="P1",
+                category="secret-leak",
+                status="open",
+                round_introduced=2,
+            ),
+        ]
+
+        warnings = detect_local_oscillation_warnings(
+            prior_state=prior_state,
+            current_findings=current_findings,
+            round_num=2,
+            mode="INCREMENTAL",
+            strictness=2,
+        )
+        self.assertEqual(len(warnings), 1)
+        msg = warnings[0]
+        self.assertIn("第 2 轮", msg)
+        self.assertIn("src/redact.py", msg)
+        self.assertIn("secret-leak", msg)
+        self.assertIn("F-001 → F-002", msg)
+        self.assertIn("疑似局部正则/启发式震荡，请人工裁定边界，停止微调白名单", msg)
+
+    def test_no_false_positives_for_round1_full_stale_open_diff_bucket_same_fp_or_p0(self) -> None:
+        from core.scoring import detect_local_oscillation_warnings
+
+        a_open = _make_finding("F-001", fp="fp_a", file="src/redact.py", severity="P1", category="security", status="open", round_introduced=1)
+        a_addressed = _make_finding("F-001", fp="fp_a", file="src/redact.py", severity="P1", category="security", status="addressed", round_introduced=1)
+        b_new = _make_finding("F-002", fp="fp_b", file="src/redact.py", severity="P1", category="security", status="open", round_introduced=2)
+
+        # 1. Round 1 -> never warn
+        self.assertEqual(
+            detect_local_oscillation_warnings(
+                prior_state=self._make_state(0, []),
+                current_findings=[b_new],
+                round_num=1,
+                mode="INCREMENTAL",
+                strictness=2,
+            ),
+            [],
+        )
+
+        # 2. Non-incremental (FULL) -> never warn
+        self.assertEqual(
+            detect_local_oscillation_warnings(
+                prior_state=self._make_state(1, [a_open]),
+                current_findings=[a_addressed, b_new],
+                round_num=2,
+                mode="FULL",
+                strictness=2,
+            ),
+            [],
+        )
+
+        # 3. Stale fix from an earlier round (already addressed in prior_state) -> never warn
+        self.assertEqual(
+            detect_local_oscillation_warnings(
+                prior_state=self._make_state(2, [a_addressed]),
+                current_findings=[
+                    a_addressed,
+                    _make_finding("F-003", fp="fp_c", file="src/redact.py", severity="P1", category="security", status="open", round_introduced=3),
+                ],
+                round_num=3,
+                mode="INCREMENTAL",
+                strictness=2,
+            ),
+            [],
+        )
+
+        # 4. Original item still open -> never warn
+        a_still_open = _make_finding("F-001", fp="fp_a", file="src/redact.py", severity="P1", category="security", status="still_open", round_introduced=1)
+        self.assertEqual(
+            detect_local_oscillation_warnings(
+                prior_state=self._make_state(1, [a_open]),
+                current_findings=[a_still_open, b_new],
+                round_num=2,
+                mode="INCREMENTAL",
+                strictness=2,
+            ),
+            [],
+        )
+
+        # 5. Different file -> never warn
+        b_other_file = _make_finding("F-002", fp="fp_b", file="src/other.py", severity="P1", category="security", status="open", round_introduced=2)
+        self.assertEqual(
+            detect_local_oscillation_warnings(
+                prior_state=self._make_state(1, [a_open]),
+                current_findings=[a_addressed, b_other_file],
+                round_num=2,
+                mode="INCREMENTAL",
+                strictness=2,
+            ),
+            [],
+        )
+
+        # 6. Different category -> never warn
+        b_other_cat = _make_finding("F-002", fp="fp_b", file="src/redact.py", severity="P1", category="logic", status="open", round_introduced=2)
+        self.assertEqual(
+            detect_local_oscillation_warnings(
+                prior_state=self._make_state(1, [a_open]),
+                current_findings=[a_addressed, b_other_cat],
+                round_num=2,
+                mode="INCREMENTAL",
+                strictness=2,
+            ),
+            [],
+        )
+
+        # 7. Same fingerprint -> never warn
+        b_same_fp = _make_finding("F-002", fp="fp_a", file="src/redact.py", severity="P1", category="security", status="open", round_introduced=2)
+        self.assertEqual(
+            detect_local_oscillation_warnings(
+                prior_state=self._make_state(1, [a_open]),
+                current_findings=[a_addressed, b_same_fp],
+                round_num=2,
+                mode="INCREMENTAL",
+                strictness=2,
+            ),
+            [],
+        )
+
+        # 8. New finding B is P0 -> P0 is never flagged as oscillation
+        b_p0 = _make_finding("F-002", fp="fp_b", file="src/redact.py", severity="P0", category="security", status="open", round_introduced=2)
+        self.assertEqual(
+            detect_local_oscillation_warnings(
+                prior_state=self._make_state(1, [a_open]),
+                current_findings=[a_addressed, b_p0],
+                round_num=2,
+                mode="INCREMENTAL",
+                strictness=2,
+            ),
+            [],
+        )
+
+        # 9. Carried-over open B from earlier round -> never warn
+        b_old = _make_finding("F-002", fp="fp_b", file="src/redact.py", severity="P1", category="security", status="open", round_introduced=1)
+        self.assertEqual(
+            detect_local_oscillation_warnings(
+                prior_state=self._make_state(1, [a_open, b_old]),
+                current_findings=[a_addressed, b_old],
+                round_num=2,
+                mode="INCREMENTAL",
+                strictness=2,
+            ),
+            [],
+        )
+
+    def test_strictness_levels_control_p2_oscillation_eligibility(self) -> None:
+        from core.scoring import detect_local_oscillation_warnings
+
+        p2_in_open = _make_finding("F-001", fp="fp_1", file="src/redact.py", severity="P2", category="security", diff_scope="in_diff", status="open", round_introduced=1)
+        p2_in_addr = _make_finding("F-001", fp="fp_1", file="src/redact.py", severity="P2", category="security", diff_scope="in_diff", status="addressed", round_introduced=1)
+        p2_in_new = _make_finding("F-002", fp="fp_2", file="src/redact.py", severity="P2", category="security", diff_scope="in_diff", status="open", round_introduced=2)
+        p2_out_new = _make_finding("F-003", fp="fp_3", file="src/redact.py", severity="P2", category="security", diff_scope="outside_diff", status="open", round_introduced=2)
+
+        # strictness=1: in_diff P2 is blocking -> triggers; outside_diff P2 is advisory -> ignored
+        w_s1 = detect_local_oscillation_warnings(
+            prior_state=self._make_state(1, [p2_in_open]),
+            current_findings=[p2_in_addr, p2_in_new, p2_out_new],
+            round_num=2,
+            mode="INCREMENTAL",
+            strictness=1,
+        )
+        self.assertEqual(len(w_s1), 1)
+        self.assertIn("F-001 → F-002", w_s1[0])
+        self.assertNotIn("F-003", w_s1[0])
+
+        # strictness=2 / strictness=3: P2 is non-blocking -> no warning
+        for level in (2, 3):
+            self.assertEqual(
+                detect_local_oscillation_warnings(
+                    prior_state=self._make_state(1, [p2_in_open]),
+                    current_findings=[p2_in_addr, p2_in_new],
+                    round_num=2,
+                    mode="INCREMENTAL",
+                    strictness=level,
+                ),
+                [],
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

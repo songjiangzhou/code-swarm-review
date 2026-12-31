@@ -62,6 +62,7 @@ from core.models import (
 )
 from core.publish_ops import (
     clamp_inline_comments_to_diff,
+    collect_publish_slices_and_warnings,
     extract_right_side_hunk_ranges,
     hydrate_inline_comment_urls,
     load_cluster_aliases,
@@ -643,15 +644,10 @@ def _cmd_publish(args: argparse.Namespace) -> int:
         existing_out = prior_state.outside_diff_comment_id if capabilities.supports_comment_edit else None
         outside_comment_id = adapter.post_pr_comment(pr_key, outside_body, existing_comment_id=existing_out)
 
-    checked_slices: list[str] = []
-    warnings = list(preflight.get("warnings") or [])
-    slices_path = preflight_path.parent / "slices.json"
-    if slices_path.is_file():
-        slices_data = _read_json(slices_path)
-        for sl in slices_data.get("slices", []):
-            files_preview = ", ".join(str(p) for p in sl.get("files", []))
-            checked_slices.append(f"{sl.get('slice_id', 'slice')}: {files_preview}")
-        warnings.extend(str(w) for w in slices_data.get("warnings", []))
+    checked_slices, warnings = collect_publish_slices_and_warnings(
+        preflight_path, preflight, final_data,
+        prior_state=prior_state, findings=findings, round_num=round_num, strictness=base_config.strictness,
+    )
 
     total_count = len(findings)
     resolved_count = sum(
