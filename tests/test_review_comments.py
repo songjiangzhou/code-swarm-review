@@ -8,6 +8,7 @@ from core.fingerprints import encode_finding_tag, encode_state_tag
 from core.models import PRComment, PRInfo, Reaction, ReviewThread
 from core.review_comments import (
     extract_review_items,
+    format_dismiss_reply_body,
     normalize_vote,
     validate_resolution_targets,
     validate_triage_decisions,
@@ -335,6 +336,31 @@ class TestReviewCommentsEngine(unittest.TestCase):
         self.assertEqual(forward[0]["comment_id"], "c-summary-r2")
         self.assertEqual(forward[0]["created_at"], "2026-12-27T11:00:00Z")
         self.assertEqual(forward, reverse)
+
+    def test_format_dismiss_reply_body_formats_csr_and_non_csr_items(self) -> None:
+        csr_p1 = {"finding_id": "F-001", "severity": "P1"}
+        csr_p2 = {"finding_id": "F-002", "severity": "P2"}
+
+        self.assertEqual(
+            format_dismiss_reply_body(None, "上游已校验\n无需重复", csr_p1),
+            "dismiss F-001: 上游已校验 无需重复",
+        )
+        self.assertEqual(
+            format_dismiss_reply_body("dismiss F-001: 已有前置守卫", "ignored", csr_p1),
+            "dismiss F-001: 已有前置守卫",
+        )
+        self.assertEqual(
+            format_dismiss_reply_body(None, "", csr_p2),
+            "dismiss F-002: 作者标记不采纳",
+        )
+        self.assertEqual(
+            format_dismiss_reply_body("保持现有命名一致", "fallback", None),
+            "保持现有命名一致",
+        )
+        self.assertEqual(
+            format_dismiss_reply_body(None, "", None),
+            "作者标记不采纳",
+        )
 
 
 if __name__ == "__main__":

@@ -15,11 +15,8 @@ from core.io_ops import atomic_write_text
 from core.models import (
     AutoApproveDecision,
     DiffHunk,
-    FeedbackRecord,
     FileDiff,
     InlineComment,
-    MemoryPattern,
-    NoiseMemory,
     Pass1Finding,
     Pass2Verdict,
     PRComment,
@@ -125,30 +122,6 @@ class TestModelsAndConfig(unittest.TestCase):
         )
         self.assertEqual(ReviewState.from_dict(to_dict(state)), state)
 
-        memory = NoiseMemory(
-            patterns={
-                "style:*.py:unused-import": MemoryPattern(
-                    pattern_key="style:*.py:unused-import",
-                    category="style",
-                    path_glob="*.py",
-                    pattern_slug="unused-import",
-                    summary="Unused import nit",
-                    status="suppressed",
-                    shown=4,
-                    adopted=0,
-                    dismissed=3,
-                    ignored=1,
-                    thumbs_up=0,
-                    thumbs_down=1,
-                    sample_prs=["12"],
-                    rationales=["handled by ruff"],
-                )
-            },
-            processed_findings=["12:F-1"],
-            false_positive_calibration=[{"fp": "fp-1", "note": "guard upstream"}],
-        )
-        self.assertEqual(NoiseMemory.from_dict(to_dict(memory)), memory)
-
         # Verify remaining models instantiate and roundtrip cleanly
         caps = SCMCapabilities()
         self.assertEqual(SCMCapabilities.from_dict(to_dict(caps)), caps)
@@ -184,18 +157,6 @@ class TestModelsAndConfig(unittest.TestCase):
         self.assertEqual(ScoreResult.from_dict(to_dict(sr)), sr)
         aad = AutoApproveDecision(should_approve=True, reasons=[])
         self.assertEqual(AutoApproveDecision.from_dict(to_dict(aad)), aad)
-        fb = FeedbackRecord(
-            pr_id="1",
-            finding_id="F-1",
-            fp="fp1",
-            severity="P2",
-            category="style",
-            path_glob="*.py",
-            pattern_slug="slug",
-            summary="sum",
-            outcome="ADOPTED",
-        )
-        self.assertEqual(FeedbackRecord.from_dict(to_dict(fb)), fb)
 
     def test_missing_config_uses_safe_defaults(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -207,8 +168,6 @@ class TestModelsAndConfig(unittest.TestCase):
             self.assertTrue(cfg.auto_approve.enabled)
             self.assertEqual(cfg.auto_approve.max_risk, "CRITICAL")
             self.assertEqual(cfg.auto_approve.exclude_paths, [])
-            self.assertEqual(cfg.memory.dismiss_threshold, 3)
-            self.assertEqual(cfg.memory.ignore_threshold, 5)
             self.assertEqual(cfg.strictness, 2)
             self.assertIsNone(cfg.pass2_model)
             self.assertEqual(cfg.max_concurrency, 4)
@@ -345,8 +304,6 @@ class TestModelsAndConfig(unittest.TestCase):
     def test_from_dict_rejects_invalid_types_and_non_optional_nulls(self):
         # Non-optional list/dict/dataclass/primitive fields must reject None
         with self.assertRaises(ValueError):
-            NoiseMemory.from_dict({"patterns": None})
-        with self.assertRaises(ValueError):
             ReviewState.from_dict(
                 {
                     "round": 1,
@@ -360,14 +317,6 @@ class TestModelsAndConfig(unittest.TestCase):
             CSRConfig.from_dict({"scm": None})
 
         # Container & nested dataclass type mismatches must raise ValueError
-        with self.assertRaises(ValueError):
-            NoiseMemory.from_dict({"patterns": "not-a-dict"})
-        with self.assertRaises(ValueError):
-            NoiseMemory.from_dict({"patterns": {"k": "not-a-memory-pattern"}})
-        with self.assertRaises(ValueError):
-            NoiseMemory.from_dict({"processed_findings": "not-a-list"})
-        with self.assertRaises(ValueError):
-            NoiseMemory.from_dict({"processed_findings": [123]})
         with self.assertRaises(ValueError):
             CSRConfig.from_dict({"scm": "not-a-dict"})
         with self.assertRaises(ValueError):
@@ -475,10 +424,6 @@ class TestModelsAndConfig(unittest.TestCase):
             {"ignore_patterns": [123]},
             {"pass2_model": 123},
             {"pass2_model": True},
-            {"memory": {"dismiss_threshold": 0}},
-            {"memory": {"dismiss_threshold": -1}},
-            {"memory": {"ignore_threshold": 0}},
-            {"memory": {"ignore_threshold": -2}},
             {"max_concurrency": 0},
             {"max_concurrency": -4},
             {"strictness": 0},

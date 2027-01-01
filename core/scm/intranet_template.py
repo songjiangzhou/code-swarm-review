@@ -50,8 +50,8 @@ class IntranetSCMAdapter(SCMAdapter):
           grouped top-level comment while preserving ``<!-- csr:finding ... -->``.
         - ``supports_suggestions=False``: suggestion blocks render as standard
           fenced code blocks instead of platform-native suggestion widgets.
-        - ``supports_reactions=False``: Skill 2 relies on ``dismiss <ID>: ...``
-          replies and commit-diff adoption checks instead of +/-1 reactions.
+        - ``supports_reactions=False``: dismissal relies on ``dismiss <ID>: ...``
+          replies instead of +/-1 reactions.
         - ``supports_thread_resolution=False``: convergence relies on replies,
           commit diffs, and ``<!-- csr:state ... -->`` markers.
         - ``supports_comment_edit=False``: ``post_pr_comment`` posts a new
@@ -90,8 +90,8 @@ class IntranetSCMAdapter(SCMAdapter):
         """Return unified diff text for the PR or ``base_sha..head_sha`` commit range.
 
         When both ``base_sha`` and ``head_sha`` are provided, return the diff
-        between those two commits (used for incremental reviews and Skill 2's
-        squash/rebase-safe adoption check). Otherwise return the full PR diff.
+        between those two commits (used for incremental reviews). Otherwise return
+        the full PR diff.
         """
         raise NotImplementedError("Implement get_pr_diff() for your intranet Git platform")
 
@@ -159,21 +159,6 @@ class IntranetSCMAdapter(SCMAdapter):
         ``merged_at`` falls inclusively between ``since_iso`` and ``until_iso``.
         """
         raise NotImplementedError("Implement list_merged_prs() for your intranet Git platform")
-
-    def add_comment_reaction(
-        self,
-        pr_ref: str,
-        comment_id: str,
-        reaction: str,
-        *,
-        is_review_comment: bool = True,
-    ) -> None:
-        """Add a ``+1`` or ``-1`` reaction to a review or PR comment.
-
-        If ``supports_reactions=False``, raise ``SCMError`` when called directly
-        (CLI callers automatically degrade to thread/PR replies).
-        """
-        raise NotImplementedError("Implement add_comment_reaction() for your intranet Git platform")
 
     def reply_review_thread(
         self,

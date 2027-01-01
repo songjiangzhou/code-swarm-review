@@ -192,45 +192,6 @@ class InMemorySCMAdapter(SCMAdapter):
                 matched.append(pr)
         return matched
 
-    @staticmethod
-    def _normalize_reaction(reaction: str) -> str:
-        token = reaction.strip().lower()
-        if token in ("+1", "thumbs_up", "up", "👍"):
-            return "+1"
-        if token in ("-1", "thumbs_down", "down", "👎"):
-            return "-1"
-        raise ValueError(f"Unsupported reaction: {reaction!r}")
-
-    def add_comment_reaction(
-        self,
-        pr_ref: str,
-        comment_id: str,
-        reaction: str,
-        *,
-        is_review_comment: bool = True,
-    ) -> None:
-        pr = self._require_pr(pr_ref)
-        if not self._capabilities.supports_reactions:
-            raise SCMError("add_comment_reaction is not supported by this adapter")
-        normalized = self._normalize_reaction(reaction)
-        target_comment: PRComment | None = None
-        if is_review_comment:
-            for thread in self._review_threads.get(pr.id, []):
-                for comment in thread.comments:
-                    if comment.id == comment_id:
-                        target_comment = comment
-                        break
-                if target_comment is not None:
-                    break
-        else:
-            for comment in self._pr_comments.get(pr.id, []):
-                if comment.id == comment_id:
-                    target_comment = comment
-                    break
-        if target_comment is None:
-            raise SCMError(f"Comment not found for reaction: {comment_id!r}")
-        target_comment.reactions.append(Reaction(content=normalized, user_login="csr-actor"))
-
     def reply_review_thread(self, pr_ref: str, thread_id: str, body: str) -> str:
         pr = self._require_pr(pr_ref)
         if not body.strip():
@@ -434,31 +395,6 @@ class SCMAdapterContractMixin:
             self.assertGreaterEqual(len(threads), 1)
             target_thread = threads[0]
             self.assertGreaterEqual(len(target_thread.comments), 1)
-            root_comment = target_thread.comments[0]
-
-            if caps.supports_reactions:
-                self.adapter.add_comment_reaction(
-                    self.pr_ref, root_comment.id, "+1", is_review_comment=True
-                )
-                self.adapter.add_comment_reaction(
-                    self.pr_ref, root_comment.id, "-1", is_review_comment=True
-                )
-                refreshed = self.adapter.list_review_threads(self.pr_ref)
-                updated_root = next(
-                    c
-                    for t in refreshed
-                    if t.id == target_thread.id
-                    for c in t.comments
-                    if c.id == root_comment.id
-                )
-                rx_contents = {r.content.strip().lower() for r in updated_root.reactions}
-                self.assertTrue(rx_contents & {"+1", "thumbs_up"})
-                self.assertTrue(rx_contents & {"-1", "thumbs_down"})
-            else:
-                with self.assertRaises(SCMError):
-                    self.adapter.add_comment_reaction(
-                        self.pr_ref, root_comment.id, "+1", is_review_comment=True
-                    )
 
             reply_id = self.adapter.reply_review_thread(
                 self.pr_ref, target_thread.id, "Fixed in local commit"
@@ -485,40 +421,7 @@ class SCMAdapterContractMixin:
                     self.adapter.resolve_review_thread(self.pr_ref, target_thread.id)
         else:
             comment_id = self.adapter.post_pr_comment(self.pr_ref, "Contract top-level comment")
-            if caps.supports_reactions:
-                self.adapter.add_comment_reaction(
-                    self.pr_ref, comment_id, "+1", is_review_comment=False
-                )
-                self.adapter.add_comment_reaction(
-                    self.pr_ref, comment_id, "-1", is_review_comment=False
-                )
-                comments = self.adapter.list_pr_comments(self.pr_ref)
-                updated_comment = next(c for c in comments if c.id == comment_id)
-                rx_contents = {r.content.strip().lower() for r in updated_comment.reactions}
-                self.assertTrue(rx_contents & {"+1", "thumbs_up"})
-                self.assertTrue(rx_contents & {"-1", "thumbs_down"})
-            else:
-                with self.assertRaises(SCMError):
-                    self.adapter.add_comment_reaction(
-                        self.pr_ref, comment_id, "+1", is_review_comment=False
-                    )
-
-        no_reactions = self.create_adapter_with_capabilities(
-            SCMCapabilities(supports_reactions=False)
-        )
-        if no_reactions is not None:
-            no_rx_threads = no_reactions.list_review_threads(self.pr_ref)
-            if no_rx_threads:
-                with self.assertRaises(SCMError):
-                    no_reactions.add_comment_reaction(
-                        self.pr_ref, no_rx_threads[0].comments[0].id, "+1", is_review_comment=True
-                    )
-            else:
-                cid = no_reactions.post_pr_comment(self.pr_ref, "No reactions seed")
-                with self.assertRaises(SCMError):
-                    no_reactions.add_comment_reaction(
-                        self.pr_ref, cid, "+1", is_review_comment=False
-                    )
+            self.assertTrue(comment_id)
 
         no_resolve = self.create_adapter_with_capabilities(
             SCMCapabilities(supports_thread_resolution=False)
@@ -646,28 +549,15 @@ class TestInMemorySCMAdapterContract(SCMAdapterContractMixin, unittest.TestCase)
         return _seed_contract_adapter(capabilities=capabilities)
 
 
-class _EnumReactionNoSeedInMemoryAdapter(InMemorySCMAdapter):
-    """Contract test adapter returning THUMBS_UP/THUMBS_DOWN without pre-seeded threads."""
-
-    def add_comment_reaction(
-        self,
-        pr_ref: str,
-        comment_id: str,
-        reaction: str,
-        *,
-        is_review_comment: bool = True,
-    ) -> None:
-        mapped = "THUMBS_UP" if reaction == "+1" else ("THUMBS_DOWN" if reaction == "-1" else reaction)
-        super().add_comment_reaction(
-            pr_ref, comment_id, mapped, is_review_comment=is_review_comment
-        )
+class _NoSeedInMemoryAdapter(InMemorySCMAdapter):
+    """Contract test adapter without pre-seeded threads."""
 
 
 def _seed_no_threads_adapter(
     capabilities: SCMCapabilities | None = None,
-) -> _EnumReactionNoSeedInMemoryAdapter:
+) -> _NoSeedInMemoryAdapter:
     base = _seed_contract_adapter(capabilities=capabilities)
-    adapter = _EnumReactionNoSeedInMemoryAdapter(repo_root=".", capabilities=capabilities)
+    adapter = _NoSeedInMemoryAdapter(repo_root=".", capabilities=capabilities)
     adapter._prs = base._prs
     adapter._full_diffs = base._full_diffs
     adapter._range_diffs = base._range_diffs
@@ -752,8 +642,6 @@ class TestPluginLoader(unittest.TestCase):
         with self.assertRaises(NotImplementedError):
             adapter.get_pr("42")
         with self.assertRaises(NotImplementedError):
-            adapter.add_comment_reaction("42", "c-1", "+1")
-        with self.assertRaises(NotImplementedError):
             adapter.reply_review_thread("42", "t-1", "fixed")
         with self.assertRaises(NotImplementedError):
             adapter.resolve_review_thread("42", "t-1")
@@ -799,8 +687,6 @@ class TestPluginLoader(unittest.TestCase):
                 return []
 
         legacy = _LegacyAdapter()
-        with self.assertRaises(SCMError):
-            legacy.add_comment_reaction("42", "c-1", "+1")
         with self.assertRaises(SCMError):
             legacy.reply_review_thread("42", "t-1", "fixed")
         with self.assertRaises(SCMError):

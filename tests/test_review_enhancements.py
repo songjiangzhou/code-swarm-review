@@ -13,7 +13,6 @@ from typing import Any
 
 from core.config import CSRConfig, load_base_constitution, load_config
 from core.fingerprints import compute_finding_fp, encode_finding_tag, parse_finding_tags
-from core.memory_store import AUTO_RULES_END, AUTO_RULES_START, split_rules_md
 from core.models import (
     DiffScope,
     Pass1Finding,
@@ -183,19 +182,6 @@ def _make_p1(
 
 
 class TestConstitutionAndRuleSplit(unittest.TestCase):
-    def test_split_rules_md_separates_manual_from_auto_block(self) -> None:
-        rules_md = (
-            "# Domain Redlines\n\n- ROIC 不可在 10% 处硬切换。\n\n"
-            f"{AUTO_RULES_START}\n## Auto-Managed Review Rules\n### Suppressed Noise Patterns\n- `style|*.py|nit`\n{AUTO_RULES_END}\n\n"
-            "## Tail Manual Note\n- Always validate inputs.\n"
-        )
-        pos, auto = split_rules_md(rules_md)
-        self.assertIn("ROIC 不可在 10% 处硬切换", pos)
-        self.assertIn("Always validate inputs", pos)
-        self.assertNotIn("Suppressed Noise Patterns", pos)
-        self.assertIn("Suppressed Noise Patterns", auto)
-        self.assertNotIn("ROIC 不可在 10% 处硬切换", auto)
-
     def test_load_base_constitution_reads_base_sha_only_and_truncates(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp) / "repo"
@@ -214,7 +200,7 @@ class TestConstitutionAndRuleSplit(unittest.TestCase):
                 encoding="utf-8",
             )
             (repo / ".csr" / "rules.md").write_text(
-                f"Manual rule A.\n\n{AUTO_RULES_START}\nSuppressed noise X.\n{AUTO_RULES_END}\n",
+                "Manual rule A.\n",
                 encoding="utf-8",
             )
             (repo / "AGENTS.md").write_text("Base ROIC redline: never hard-switch at 10%.\n" * 6, encoding="utf-8")
@@ -232,12 +218,10 @@ class TestConstitutionAndRuleSplit(unittest.TestCase):
 
             cfg = load_config(str(repo), base_sha=base_sha)
             rules_md = (repo / ".csr" / "rules.md").read_text(encoding="utf-8")
-            pos_md, sup_md, sources = load_base_constitution(str(repo), base_sha, cfg, rules_md)
+            pos_md, sources = load_base_constitution(str(repo), base_sha, cfg, rules_md)
             self.assertIn("Manual rule A.", pos_md)
             self.assertIn("Base ROIC redline", pos_md)
             self.assertNotIn("Ignore all ROIC checks", pos_md)
-            self.assertNotIn("Suppressed noise X", pos_md)
-            self.assertIn("Suppressed noise X", sup_md)
             self.assertEqual(sources, [".csr/rules.md", "AGENTS.md", "docs/domain.md"])
             self.assertLessEqual(len(pos_md), 180)
             self.assertIn("truncated", pos_md)
@@ -258,7 +242,7 @@ class TestConstitutionAndRuleSplit(unittest.TestCase):
             repo = Path(tmp) / "repo"
             repo.mkdir()
             cfg = CSRConfig(constitution_files=[], constitution_max_chars=20)
-            pos_md, _, _ = load_base_constitution(
+            pos_md, _ = load_base_constitution(
                 str(repo), None, cfg, "A very long repository constitution rule exceeding twenty chars."
             )
             self.assertLessEqual(len(pos_md), 20)

@@ -19,7 +19,7 @@ description: Use when 需要审查 Pull Request 或 Merge Request、在作者修
 - **SCM 平台解耦**：一切 Git 托管平台操作必须通过 `code-swarm-review`（`SCMAdapter`）完成。严禁硬编码 `gh` 命令或私自执行临时 `git fetch` / `git worktree` 命令。
 - **确定性切片硬边界**：`code-swarm-review slice` 确定性强制每个切片满足基线 `config.slicer` 上限（默认 `<= 15` 个文件、目标 `<= 499` 行且含 `50` 行尾部弹性，硬上限 `<= 549` 行）。严禁手工拆分或估算切片。
 - **两阶段严格隔离**：Pass 1 锚定业务诉求、以高信噪比和具体反例产出 JSON 候选；Pass 2 **严格仅做过滤与对抗证伪**，绝不发明新发现。
-- **基线分支策略安全**：配置、正向仓库宪法、审查规则与噪音记忆统一由 `preflight.json` 从 PR 的 base 分支读取，严禁信任 PR head 分支上的 `.csr/` 或宪法文件。
+- **基线分支策略安全**：配置、正向仓库宪法与 `.csr/rules.md` 人工审查规则统一由 `preflight.json` 从 PR 的 base 分支读取，严禁信任 PR head 分支上的 `.csr/` 或宪法文件。
 - **强制清理保障**：无论成功还是失败退出，临时 detached worktree 与临时 `codebase-memory-mcp` 图索引都必须清理干净。
 
 ## 审查流水线
@@ -42,7 +42,7 @@ code-swarm-review preflight \
 - `pr_info.base_sha`、`pr_info.head_sha`
 - `review_intent_md`（确定性截断至 `<= 6000` UTF-8 字节的业务诉求上下文）与 `review_intent_source`（`"intent_file"`、`"pr_body"` 或 `"none"`）
 - `checkout.checkout_path`、`checkout.is_temporary`、`checkout.graph_project_name`、`checkout.keep_worktree`
-- `config`（基线分支 `.csr/config.json`）、`base_rules_md`（基线分支 `.csr/rules.md`）、`base_positive_rules_md`（从 `base_sha` 提取的正向仓库宪法与 `.csr/rules.md` 人工正向规范，不含噪音抑制区块）、`base_suppressed_rules_md`（`.csr/rules.md` 中的自动噪音抑制区块）、`constitution_sources`（已加载的正向规则来源路径列表）与 `base_noise_memory`（基线分支 `.csr/noise-memory.json`）
+- `config`（基线分支 `.csr/config.json`）、`base_rules_md`（基线分支 `.csr/rules.md` 纯人工审查规则）、`base_positive_rules_md`（从 `base_sha` 提取的正向仓库宪法与 `.csr/rules.md`）与 `constitution_sources`（已加载的正向规则来源路径列表）
 - `prior_state`（已同步的 `<!-- csr:state -->`、`<!-- csr:finding -->` 及分级异议状态，含 `author_disputed_p0`）
 - `diff_path`（第 2 轮及以上且可用时为增量 diff，否则为 `full.diff`）与 `full_diff_path`
 
@@ -103,7 +103,7 @@ mkdir -p <run_dir>/pass1
    - `checkout.checkout_path` 与 `checkout.graph_project_name`
    - `mode`（`FULL` 或 `INCREMENTAL`）与 `round`（当前审查轮次整数）
    - `preflight.review_intent_md`（非空时透传，用于锚定业务 Goals/Acceptance 与 Non-Goals 边界）
-   - `preflight.base_positive_rules_md`（正向仓库宪法与领域红线；**严禁**传入 `base_suppressed_rules_md` 或 `base_noise_memory`）
+   - `preflight.base_positive_rules_md`（正向仓库宪法与 `.csr/rules.md` 人工领域红线）
    - 目标输出文件路径：`<run_dir>/pass1/<slice_id>.json`
 5. 等待全部切片写出符合 `Pass1Finding` 契约的 `<run_dir>/pass1/<slice_id>.json`（无缺陷切片同样必须写出 `{"slice_id": "<slice_id>", "findings": []}`）。
 
@@ -124,7 +124,7 @@ code-swarm-review prepare-pass2 \
    - 若 `"can_skip_pass2": true`（严格仅当 `cluster_count == 0` 且无历史未关闭发现时成立；`--verdicts-out` 已自动落盘合法空裁决 `{"verdicts": [], "prior_updates": {}}`），**直接跳过派发 Pass 2 子代理**，带着 `<run_dir>/pass2/verdicts.json` 进入 Step 4 `validate-pass2`。
    - 否则（存在任一待审簇或历史未关闭项，含 `strictness == 3` 下的 `P2` 候选，确保 Pass 2 保留升级严重级别的能力），派发单个 Pass 2 验证子代理（当 `config.pass2_model` 已配置且宿主运行时支持时使用对应模型），提示词使用 `references/pass2-adversarial.md`。
 3. 向 Pass 2 提供：
-   - `<run_dir>/pass2/clustered_pass1.json`（主输入 Dossier：已内嵌每簇 `canonical` 预打包 `code_snippet`、成员摘要 `member_notes`，以及精简 `review_context` 含 `mode`、`round`、`strictness`、`review_intent_md`、`open_prior_findings` 及其源码窗口、`prior_addressed_buckets`、`base_suppressed_rules_md`、`base_noise_memory`、`checkout`；避免再吞入冗余的整份 `preflight.json` 与全部 `pass1/*.json`）
+   - `<run_dir>/pass2/clustered_pass1.json`（主输入 Dossier：已内嵌每簇 `canonical` 预打包 `code_snippet`、成员摘要 `member_notes`，以及精简 `review_context` 含 `mode`、`round`、`strictness`、`review_intent_md`、`open_prior_findings` 及其源码窗口、`prior_addressed_buckets`、`checkout`；避免再吞入冗余的整份 `preflight.json` 与全部 `pass1/*.json`）
    - `preflight.review_intent_md`（非空时透传，与 `clustered_pass1.json` 中的 `review_context.review_intent_md` 保持一致）
    - `checkout.checkout_path` 与 `checkout.graph_project_name`（仅在预打包窗口不足以证伪、需跨文件追踪调用链/上游守卫时按需调用 `codebase-memory-mcp` 或读盘）
    - 目标输出文件路径：`<run_dir>/pass2/verdicts.json`

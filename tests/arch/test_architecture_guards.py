@@ -31,7 +31,6 @@ MODULE_LAYERS: dict[str, str] = {
     "core.io_ops": "L1",
     "core.config": "L1",
     "core.worktree": "L1",
-    "core.memory_store": "L1",
     "core.scm": "L1",
     # L2: Pure deterministic engines (offline, zero IO/subprocess/wall-clock)
     "core.slicing_graph": "L2",
@@ -43,7 +42,6 @@ MODULE_LAYERS: dict[str, str] = {
     "core.state": "L2",
     "core.review_comments": "L2",
     "core.scoring": "L2",
-    "core.memory": "L2",
     "core.renderer": "L2",
     # L3: External SCM platform adapters
     "core.scm.github_queries": "L3",
@@ -74,7 +72,6 @@ L2_ORDER: dict[str, int] = {
     "core.state": 2,
     "core.review_comments": 3,
     "core.scoring": 3,
-    "core.memory": 3,
     "core.renderer": 4,
 }
 
@@ -262,7 +259,7 @@ class TestArchitectureGuards(unittest.TestCase):
                 ):
                     violations.append(
                         f"[ARCH-002] {rel}:{lineno} 违规 L2 反向依赖 `{mod}` -> `{resolved}`。"
-                        "根因：L2 内部须遵循 slicer -> state -> scoring/memory -> renderer 单向序；"
+                        "根因：L2 内部须遵循 slicer -> state -> scoring/review_comments -> renderer 单向序；"
                         "替代路径：提取公共纯函数至下游或 L0。"
                     )
             graph[mod] = deps
@@ -309,7 +306,7 @@ class TestArchitectureGuards(unittest.TestCase):
                         ):
                             violations.append(
                                 f"[ARCH-003] {rel}:{node.lineno}（{layer} 纯化层）禁止导入 `{alias.name}`。"
-                                "根因：L0/L2 必须 100% 离线确定性；替代路径：将 IO/子进程迁至 L1（git_ops/io_ops/memory_store）并由 L4 注入数据。"
+                                "根因：L0/L2 必须 100% 离线确定性；替代路径：将 IO/子进程迁至 L1（git_ops/io_ops）并由 L4 注入数据。"
                             )
                         elif top == "pathlib":
                             violations.append(
@@ -341,7 +338,7 @@ class TestArchitectureGuards(unittest.TestCase):
                     if isinstance(node.func, ast.Name) and node.func.id == "open":
                         violations.append(
                             f"[ARCH-003] {rel}:{node.lineno}（{layer} 纯化层）禁止调用 `open()`。"
-                            "根因：纯计算层禁止直接文件 IO；替代路径：移至 core/io_ops.py 或 core/memory_store.py。"
+                            "根因：纯计算层禁止直接文件 IO；替代路径：移至 core/io_ops.py。"
                         )
                     elif isinstance(node.func, ast.Attribute):
                         if node.func.attr in PURE_FORBIDDEN_IO_METHODS:
@@ -547,7 +544,7 @@ class TestArchitectureGuards(unittest.TestCase):
     def test_arch_008_skills_contract(self) -> None:
         violations: list[str] = []
         name_re = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
-        expected_skills = ("csr-swarm-review", "csr-review-feedback-sync", "csr-pr-comment-resolver")
+        expected_skills = ("csr-swarm-review", "csr-pr-comment-resolver")
         skills_dir = REPO_ROOT / "skills"
         actual_dirs = sorted(p.name for p in skills_dir.iterdir() if p.is_dir()) if skills_dir.is_dir() else []
 

@@ -144,15 +144,6 @@ query($id: ID!, $cursor: String!) {
   }
 }"""
 
-ADD_REACTION_MUTATION = """\
-mutation($subjectId: ID!, $content: ReactionContent!) {
-  addReaction(input: {subjectId: $subjectId, content: $content}) {
-    reaction {
-      content
-    }
-  }
-}"""
-
 ADD_THREAD_REPLY_MUTATION = """\
 mutation($threadId: ID!, $body: String!) {
   addPullRequestReviewThreadReply(input: {pullRequestReviewThreadId: $threadId, body: $body}) {
@@ -259,25 +250,6 @@ def normalize_reaction_content(raw: str) -> str:
         return REACTION_CONTENT_MAP[upper]
     return stripped.lower()
 
-
-def normalize_write_reaction(raw: str) -> str:
-    """Normalize a thumbs-up or thumbs-down write reaction to ``+1`` or ``-1``."""
-    if not isinstance(raw, str) or not raw.strip():
-        raise ValueError(f"Invalid reaction value: {raw!r}")
-    token = raw.strip().lower()
-    if token in ("+1", "thumbs_up", "up", "👍"):
-        return "+1"
-    if token in ("-1", "thumbs_down", "down", "👎"):
-        return "-1"
-    raise ValueError(f"Unsupported reaction {raw!r}; expected '+1' or '-1'")
-
-
-def reaction_to_graphql_enum(normalized_reaction: str) -> str:
-    if normalized_reaction == "+1":
-        return "THUMBS_UP"
-    if normalized_reaction == "-1":
-        return "THUMBS_DOWN"
-    raise ValueError(f"Unsupported normalized reaction: {normalized_reaction!r}")
 
 def parse_json(raw: str, context: str) -> Any:
     try:

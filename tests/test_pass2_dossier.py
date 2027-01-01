@@ -30,8 +30,6 @@ def _make_preflight(
     mode: str = "FULL",
     strictness: int = 2,
     prior_findings: list[dict[str, Any]] | None = None,
-    base_suppressed_rules_md: str = "- suppress demo noise",
-    base_noise_memory: dict[str, Any] | None = None,
 ) -> Path:
     diff_path = tmp_path / "full.diff"
     diff_path.write_text(
@@ -95,9 +93,7 @@ def _make_preflight(
         "full_diff_path": str(diff_path),
         "base_rules_md": "# Rules\n",
         "base_positive_rules_md": "# Positive\n",
-        "base_suppressed_rules_md": base_suppressed_rules_md,
         "constitution_sources": [],
-        "base_noise_memory": base_noise_memory or {"version": 1, "patterns": []},
         "warnings": [],
     }
     preflight_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
@@ -319,8 +315,6 @@ class TestPass2DossierPureL2(unittest.TestCase):
                     }
                 ]
             },
-            "base_suppressed_rules_md": "suppressed",
-            "base_noise_memory": {"version": 1, "patterns": []},
             "checkout": {"checkout_path": "/tmp/demo", "graph_project_name": "demo"},
         }
 
@@ -537,7 +531,8 @@ class TestPreparePass2CLI(unittest.TestCase):
             ctx = dossier["review_context"]
             self.assertEqual(ctx["mode"], "INCREMENTAL")
             self.assertEqual(ctx["strictness"], 2)
-            self.assertEqual(ctx["base_suppressed_rules_md"], "- suppress demo noise")
+            self.assertNotIn("base_suppressed_rules_md", ctx)
+            self.assertNotIn("base_noise_memory", ctx)
             self.assertEqual(ctx["checkout"]["checkout_path"], str(checkout))
             self.assertEqual(len(ctx["open_prior_findings"]), 1)
             open_item = ctx["open_prior_findings"][0]
@@ -832,8 +827,6 @@ class TestPreparePass2CLI(unittest.TestCase):
                     },
                 ],
             },
-            "base_suppressed_rules_md": "",
-            "base_noise_memory": {"version": 1, "patterns": []},
             "checkout": {"checkout_path": "/tmp/demo", "graph_project_name": "demo"},
         }
 

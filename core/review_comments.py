@@ -40,24 +40,23 @@ def format_comment_label_ref(entry: dict[str, Any]) -> str:
     return str(entry["item_id"])
 
 
-def format_degraded_vote_detail(
-    vote: str, explicit_reply: str | None, reason: str, csr_finding: Any
+def format_dismiss_reply_body(
+    explicit_reply: str | None, reason: str, csr_finding: Any
 ) -> str:
-    """Format degraded vote detail, emitting ``dismiss <ID>: <reason>`` for CSR downvotes."""
-    detail = explicit_reply or reason
-    if vote != "down" or not isinstance(csr_finding, dict):
-        return detail
-    fid = str(csr_finding.get("finding_id") or "").strip()
-    if not fid:
-        return detail
-    if any(cmd_fid.upper() == fid.upper() for cmd_fid, _ in parse_dismiss_commands(detail)):
-        return detail
-    single_line = " ".join(detail.splitlines()).strip()
-    if single_line:
-        return f"dismiss {fid}: {single_line}"
-    if str(csr_finding.get("severity") or "").upper() == "P2":
-        return f"dismiss {fid}: 作者标记不采纳"
-    return detail
+    """Format explicit text dismissal reply, emitting ``dismiss <ID>: <reason>`` for CSR items."""
+    detail = (explicit_reply or reason or "").strip()
+    if isinstance(csr_finding, dict):
+        fid = str(csr_finding.get("finding_id") or "").strip()
+        if fid:
+            if detail and any(
+                cmd_fid.upper() == fid.upper() for cmd_fid, _ in parse_dismiss_commands(detail)
+            ):
+                return detail
+            single_line = " ".join(detail.splitlines()).strip()
+            if single_line:
+                return f"dismiss {fid}: {single_line}"
+            return f"dismiss {fid}: 作者标记不采纳"
+    return detail or "作者标记不采纳"
 
 
 def _count_reactions(comment: PRComment) -> tuple[int, int, list[dict[str, Any]]]:

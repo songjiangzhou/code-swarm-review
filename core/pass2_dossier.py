@@ -305,8 +305,6 @@ def build_pass2_dossier(
             "review_intent_md": str(preflight.get("review_intent_md", "")),
             "open_prior_findings": enriched_priors,
             "prior_addressed_buckets": prior_addressed_buckets,
-            "base_suppressed_rules_md": str(preflight.get("base_suppressed_rules_md", "")),
-            "base_noise_memory": preflight.get("base_noise_memory", {}),
             "checkout": checkout_ctx,
         },
         "clusters": enriched_clusters,

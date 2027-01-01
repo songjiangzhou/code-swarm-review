@@ -1,25 +1,22 @@
 """Deterministic property-based & adversarial invariant tests (pure stdlib).
 
-Exercises 5 core invariants over 300+ fixed-seed randomized rounds:
+Exercises 4 core invariants over 240+ fixed-seed randomized rounds:
 1. slicer: <=10 files, <=499 diff lines, exact changed-line conservation, determinism.
 2. scoring / auto_approve: monotonicity, strictness 1-3 & score==5 iff no blocking,
    hard-deny on draft / author_disputed_p0 / head drift / excluded paths.
 3. state: tiered dismissal authority (PR author can never self-dismiss P0),
    Pass 2 output is strictly a filtered subset of Pass 1.
 4. fingerprints + renderer: lossless round-trip under Markdown/HTML injection & special chars.
-5. memory: out-of-order & duplicate FeedbackRecord idempotent convergence, has_p0 never suppressed.
 """
 
 from __future__ import annotations
 
 import random
-import tempfile
 import unittest
 from collections import Counter
-from pathlib import Path
 from typing import Any
 
-from core.config import AutoApproveConfig, MemoryConfig
+from core.config import AutoApproveConfig
 from core.fingerprints import (
     compute_finding_fp,
     encode_finding_tag,
@@ -27,11 +24,7 @@ from core.fingerprints import (
     parse_finding_tags,
     parse_state_tag,
 )
-from core.memory import update_noise_memory
-from core.memory_store import AUTO_RULES_END, AUTO_RULES_START, sync_auto_rules_md
 from core.models import (
-    FeedbackRecord,
-    NoiseMemory,
     Pass1Finding,
     Pass2Verdict,
     PRComment,
@@ -82,12 +75,6 @@ _CATEGORIES = (
 _SEVERITIES = ("P0", "P1", "P2")
 _SCOPES = ("in_diff", "outside_diff")
 _STATUSES = ("open", "still_open", "author_disputed_p0", "addressed", "dismissed")
-_OUTCOMES = (
-    "ADOPTED",
-    "DISMISSED_EXPLICIT",
-    "DISPUTED_FALSE_POSITIVE",
-    "IGNORED_IMPLICIT",
-)
 _REASON_CODES = (
     "upstream_guarded",
     "factually_incorrect",
@@ -1255,167 +1242,6 @@ class TestFingerprintsRendererPropertyInvariants(unittest.TestCase):
             self.assertEqual(synced.findings[0].claim, in_diff_f.claim.strip())
             self.assertEqual(synced.findings[1].fp, out_diff_f.fp)
             self.assertEqual(synced.findings[1].title, out_diff_f.title.strip())
-
-
-class TestMemoryPropertyInvariants(unittest.TestCase):
-    def _random_records(
-        self,
-        rng: random.Random,
-        *,
-        round_idx: int,
-        force_p0_pattern: bool = False,
-    ) -> list[FeedbackRecord]:
-        patterns = [
-            ("style", "src/*.py", "nit-pattern"),
-            ("performance", "src/db/*.py", "n-plus-one"),
-            ("security", "src/auth/*.py", "missing-guard"),
-        ]
-        n = rng.randint(4, 15)
-        records: list[FeedbackRecord] = []
-        for i in range(n):
-            cat, glob, slug = rng.choice(patterns)
-            sev = "P0" if (force_p0_pattern and i == n - 1) else rng.choice(_SEVERITIES)
-            if force_p0_pattern and i == n - 1:
-                cat, glob, slug = patterns[0]
-            outcome = rng.choice(_OUTCOMES)
-            records.append(
-                FeedbackRecord(
-                    pr_id=str(1000 + round_idx * 100 + i),
-                    finding_id=f"F-{(i % 5) + 1:03d}",
-                    fp=f"{round_idx:04x}{i:08x}",
-                    severity=sev,
-                    category=cat,
-                    path_glob=glob,
-                    pattern_slug=slug,
-                    summary=f"Summary for {slug}",
-                    outcome=outcome,
-                    thumbs_up=rng.randint(0, 2),
-                    thumbs_down=rng.randint(0, 2),
-                    human_rationale=f"rationale-{i % 3}",
-                )
-            )
-        return records
-
-    def test_memory_status_order_independence_on_mixed_outcomes(self) -> None:
-        """Adversarial F-006 check: mixed IGNORED/DISMISSED/ADOPTED orders must yield identical status."""
-        rng = _make_rng(8)
-        for round_idx in range(ROUNDS_PER_INVARIANT):
-            ignore_th = rng.randint(2, 4)
-            dismiss_th = rng.randint(2, 5)
-            cfg = MemoryConfig(dismiss_threshold=dismiss_th, ignore_threshold=ignore_th)
-            outcomes = (
-                ["IGNORED_IMPLICIT"] * ignore_th
-                + ["DISMISSED_EXPLICIT"] * rng.randint(1, dismiss_th - 1)
-                + ["ADOPTED"] * rng.randint(1, 2)
-            )
-            base_records = [
-                FeedbackRecord(
-                    pr_id=str(5000 + round_idx * 50 + idx),
-                    finding_id=f"F-{idx + 1:03d}",
-                    fp=f"f6{round_idx:04x}{idx:06x}",
-                    severity="P2",
-                    category="style",
-                    path_glob="src/*.py",
-                    pattern_slug="mixed-order-pattern",
-                    summary="Mixed outcome ordering test",
-                    outcome=outcome,
-                    thumbs_up=0,
-                    thumbs_down=0,
-                    human_rationale="",
-                )
-                for idx, outcome in enumerate(outcomes)
-            ]
-            # Compare canonical order (ignores first, adopts last) vs reversed (adopts first) vs random shuffle.
-            rev_records = list(reversed(base_records))
-            shuffled_records = list(base_records)
-            rng.shuffle(shuffled_records)
-
-            mem_fwd, _ = update_noise_memory(NoiseMemory(), base_records, cfg)
-            mem_rev, _ = update_noise_memory(NoiseMemory(), rev_records, cfg)
-            mem_shuf, _ = update_noise_memory(NoiseMemory(), shuffled_records, cfg)
-
-            pkey = "style|src/*.py|mixed-order-pattern"
-            self.assertEqual(mem_fwd.patterns[pkey].status, mem_rev.patterns[pkey].status)
-            self.assertEqual(mem_fwd.patterns[pkey].status, mem_shuf.patterns[pkey].status)
-
-    def test_memory_idempotency_permutation_convergence_and_p0_never_suppressed(self) -> None:
-        rng = _make_rng(7)
-        with tempfile.TemporaryDirectory() as tmp:
-            rules_path = Path(tmp) / "rules.md"
-            for round_idx in range(ROUNDS_PER_INVARIANT):
-                cfg = MemoryConfig(
-                    dismiss_threshold=rng.randint(1, 4),
-                    ignore_threshold=rng.randint(2, 5),
-                )
-                unique_records = self._random_records(
-                    rng, round_idx=round_idx, force_p0_pattern=(round_idx % 2 == 0)
-                )
-
-                # Build two different shuffled orders and a duplicated batch.
-                order_a = list(unique_records)
-                order_b = list(unique_records)
-                rng.shuffle(order_a)
-                rng.shuffle(order_b)
-                duped_a = list(order_a) + rng.sample(order_a, k=max(1, len(order_a) // 2))
-                rng.shuffle(duped_a)
-
-                mem_a, _ = update_noise_memory(NoiseMemory(), order_a, cfg)
-                mem_b, _ = update_noise_memory(NoiseMemory(), order_b, cfg)
-                mem_dup, _ = update_noise_memory(NoiseMemory(), duped_a, cfg)
-
-                # Replaying already-processed records must be strictly idempotent.
-                mem_replay, changed_replay = update_noise_memory(mem_a, order_b, cfg)
-                self.assertEqual(to_dict(mem_replay), to_dict(mem_a))
-                self.assertEqual(changed_replay, [])
-
-                # Exact convergence of processed set, calibration set, and per-pattern counters.
-                self.assertEqual(set(mem_a.processed_findings), set(mem_b.processed_findings))
-                self.assertEqual(set(mem_a.processed_findings), set(mem_dup.processed_findings))
-                self.assertEqual(len(mem_dup.processed_findings), len(unique_records))
-                self.assertEqual(set(mem_a.patterns.keys()), set(mem_b.patterns.keys()))
-                self.assertEqual(set(mem_a.patterns.keys()), set(mem_dup.patterns.keys()))
-
-                cal_keys_a = {(e["pr_id"], e["finding_id"]) for e in mem_a.false_positive_calibration}
-                cal_keys_b = {(e["pr_id"], e["finding_id"]) for e in mem_b.false_positive_calibration}
-                cal_keys_dup = {(e["pr_id"], e["finding_id"]) for e in mem_dup.false_positive_calibration}
-                self.assertEqual(cal_keys_a, cal_keys_b)
-                self.assertEqual(cal_keys_a, cal_keys_dup)
-
-                for pkey, pat_a in mem_a.patterns.items():
-                    pat_b = mem_b.patterns[pkey]
-                    pat_d = mem_dup.patterns[pkey]
-                    for other in (pat_b, pat_d):
-                        self.assertEqual(pat_a.status, other.status)
-                        self.assertEqual(pat_a.shown, other.shown)
-                        self.assertEqual(pat_a.adopted, other.adopted)
-                        self.assertEqual(pat_a.dismissed, other.dismissed)
-                        self.assertEqual(pat_a.ignored, other.ignored)
-                        self.assertEqual(pat_a.thumbs_up, other.thumbs_up)
-                        self.assertEqual(pat_a.thumbs_down, other.thumbs_down)
-                        self.assertEqual(pat_a.has_p0, other.has_p0)
-                        self.assertEqual(set(pat_a.sample_prs), set(other.sample_prs))
-                        self.assertEqual(set(pat_a.rationales), set(other.rationales))
-
-                    # Hard invariant: has_p0 is NEVER suppressed in any permutation.
-                    if pat_a.has_p0:
-                        self.assertEqual(pat_a.status, "active")
-                        self.assertEqual(pat_b.status, "active")
-                        self.assertEqual(pat_d.status, "active")
-
-                # Verify sync_auto_rules_md never suppresses any has_p0 pattern and keeps human text.
-                if round_idx % 10 == 0:
-                    human_prefix = "# Human Rules\n\n- Keep locks ordered.\n"
-                    rules_path.write_text(human_prefix, encoding="utf-8")
-                    rendered = sync_auto_rules_md(str(rules_path), mem_a)
-                    self.assertIn(human_prefix.strip(), rendered)
-                    self.assertIn(AUTO_RULES_START, rendered)
-                    self.assertIn(AUTO_RULES_END, rendered)
-                    suppressed_section = rendered.split("### Suppressed Noise Patterns", 1)[1].split(
-                        "### P0 False-Positive Calibration", 1
-                    )[0]
-                    for pkey, pat in mem_a.patterns.items():
-                        if pat.has_p0:
-                            self.assertNotIn(f"`{pkey}`", suppressed_section)
 
 
 class TestReviewCommentsPropertyInvariants(unittest.TestCase):

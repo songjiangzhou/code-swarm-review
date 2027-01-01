@@ -109,7 +109,6 @@ class TestWikiIndexAndPrDocs(unittest.TestCase):
                 "docs/intranet-adapter-guide.md",
                 "README.md",
                 "skills/csr-swarm-review/SKILL.md",
-                "skills/csr-review-feedback-sync/SKILL.md",
                 "skills/csr-pr-comment-resolver/SKILL.md",
             },
         )
@@ -136,7 +135,6 @@ class TestWikiIndexAndPrDocs(unittest.TestCase):
             "docs/intranet-adapter-guide.md",
             "README.md",
             "skills/csr-swarm-review/SKILL.md",
-            "skills/csr-review-feedback-sync/SKILL.md",
             "skills/csr-pr-comment-resolver/SKILL.md",
         }
         spec_path = "docs/superpowers/specs/2026-12-25-rfc.md"
@@ -391,7 +389,6 @@ class TestVerifyStampAndHooks(unittest.TestCase):
             "docs/intranet-adapter-guide.md",
             "README.md",
             "skills/csr-swarm-review/SKILL.md",
-            "skills/csr-review-feedback-sync/SKILL.md",
             "skills/csr-pr-comment-resolver/SKILL.md",
         }
         health = check_pr_docs.evaluate_wiki_health(

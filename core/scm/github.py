@@ -19,9 +19,7 @@ from core.models import (
 )
 from core.scm.base import SCMAdapter, SCMError
 from core.scm.github_queries import (
-    ADD_REACTION_MUTATION,
     ADD_THREAD_REPLY_MUTATION,
-    COMMENT_ID_RE,
     COMMENT_REACTIONS_QUERY,
     MERGED_PR_PAGE_LIMIT,
     PR_NUMBER_RE,
@@ -33,11 +31,9 @@ from core.scm.github_queries import (
     THREAD_COMMENTS_QUERY,
     as_dict,
     normalize_reaction_content,
-    normalize_write_reaction,
     parse_iso,
     parse_json,
     parse_paginated_json_array,
-    reaction_to_graphql_enum,
     validate_branch,
     validate_comment_id,
     validate_node_id,
@@ -857,47 +853,6 @@ class GitHubAdapter(SCMAdapter):
             rest_data = self._fetch_rest_pr(owner, repo, number)
             results.append(self._build_pr_info(view_data, rest_data))
         return results
-
-    def add_comment_reaction(
-        self,
-        pr_ref: str,
-        comment_id: str,
-        reaction: str,
-        *,
-        is_review_comment: bool = True,
-    ) -> None:
-        number = self._extract_pr_number(pr_ref)
-        normalized = normalize_write_reaction(reaction)
-        if not isinstance(comment_id, str) or not comment_id:
-            raise ValueError(f"Invalid GitHub comment ID: {comment_id!r}")
-        if COMMENT_ID_RE.match(comment_id):
-            owner, repo = self._resolve_repo()
-            endpoint = (
-                f"repos/{owner}/{repo}/pulls/comments/{comment_id}/reactions"
-                if is_review_comment
-                else f"repos/{owner}/{repo}/issues/comments/{comment_id}/reactions"
-            )
-            payload = json.dumps({"content": normalized})
-            self._run(
-                ["gh", "api", "-X", "POST", endpoint, "--input", "-"],
-                stdin_text=payload,
-            )
-            return
-
-        node_id = validate_node_id(comment_id, "comment_id")
-        gql_content = reaction_to_graphql_enum(normalized)
-        payload_data = self._run_graphql(
-            ADD_REACTION_MUTATION,
-            {"subjectId": node_id, "content": gql_content},
-            f"graphql addReaction on PR {number} comment {node_id}",
-        )
-        reaction_obj = _as_dict(_as_dict(payload_data.get("data")).get("addReaction")).get(
-            "reaction"
-        )
-        if not isinstance(reaction_obj, dict):
-            raise SCMError(
-                f"Missing addReaction data in GraphQL response for comment {node_id}"
-            )
 
     def reply_review_thread(
         self,
