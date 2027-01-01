@@ -1,4 +1,4 @@
-"""CLI subcommands for fetching, reacting to, and resolving PR review comments."""
+"""CLI subcommands for fetching, dismissing, and resolving PR review comments."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from core.publish_ops import validate_bootstrap_plugin
 from core.review_comments import (
     extract_review_items,
     format_comment_label_ref,
-    format_degraded_vote_detail,
+    format_dismiss_reply_body,
     validate_resolution_targets,
     validate_triage_decisions,
 )
@@ -150,7 +150,7 @@ def _cmd_fetch_comments(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_apply_reactions(args: argparse.Namespace) -> int:
+def _cmd_dismiss_comments(args: argparse.Namespace) -> int:
     repo_root = _resolve_repo_root(args.repo_root)
     comments_path = Path(args.comments)
     pr_key, items, manifest_provider = _load_comments_manifest(comments_path)
@@ -158,6 +158,20 @@ def _cmd_apply_reactions(args: argparse.Namespace) -> int:
         Path(args.decisions), container_key="decisions", label="decisions"
     )
     decisions = validate_triage_decisions(items, raw_decisions)
+
+    # Pre-format and validate all down-item bodies fail-closed before any remote write.
+    planned_dismissals: list[tuple[dict[str, Any], str, str]] = []
+    skipped_up_count = 0
+    for dec in decisions:
+        if str(dec["vote"]) != "down":
+            skipped_up_count += 1
+            continue
+        reason = str(dec.get("reason") or "")
+        explicit_reply = dec.get("reply_body")
+        csr_finding = dec.get("csr_finding")
+        label_ref = format_comment_label_ref(dec)
+        body = format_dismiss_reply_body(explicit_reply, reason, csr_finding)
+        planned_dismissals.append((dec, label_ref, body))
 
     effective_provider = args.provider if args.provider is not None else manifest_provider
     adapter = _load_validated_adapter(
@@ -170,95 +184,47 @@ def _cmd_apply_reactions(args: argparse.Namespace) -> int:
     out_path = (
         Path(args.out).resolve()
         if args.out
-        else (comments_path.resolve().parent / "reactions.json")
+        else (comments_path.resolve().parent / "dismiss-result.json")
     )
     results: list[dict[str, Any]] = []
-    up_count = 0
-    down_count = 0
     degraded_count = 0
-    reply_count = 0
 
-    for dec in decisions:
-        vote = str(dec["vote"])
-        reaction_token = "+1" if vote == "up" else "-1"
-        kind = str(dec["kind"])
+    for dec, label_ref, body in planned_dismissals:
         thread_id = dec.get("thread_id")
         comment_id = dec.get("comment_id")
         shared_comment = bool(dec.get("shared_comment", False))
-        reason = str(dec.get("reason") or "")
-        explicit_reply = dec.get("reply_body")
-        csr_finding = dec.get("csr_finding")
-        label_ref = format_comment_label_ref(dec)
         degraded = False
-        replied = False
-        reply_id: str | None = None
 
-        can_react = (
-            caps.supports_reactions
-            and not shared_comment
-            and isinstance(comment_id, str)
-            and bool(comment_id.strip())
-        )
-        if can_react:
-            adapter.add_comment_reaction(
-                pr_key,
-                str(comment_id),
-                reaction_token,
-                is_review_comment=(kind == "review_thread"),
-            )
-            if isinstance(explicit_reply, str) and explicit_reply:
-                if isinstance(thread_id, str) and thread_id and caps.supports_inline_comments:
-                    reply_id = adapter.reply_review_thread(pr_key, thread_id, explicit_reply)
-                else:
-                    reply_id = adapter.post_pr_comment(
-                        pr_key, f"[{label_ref}]\n{explicit_reply}"
-                    )
-                replied = True
-                reply_count += 1
+        if (
+            not shared_comment
+            and isinstance(thread_id, str)
+            and thread_id
+            and caps.supports_inline_comments
+        ):
+            reply_id = adapter.reply_review_thread(pr_key, thread_id, body)
         else:
             degraded = True
-            label = "👍 采纳" if vote == "up" else "👎 不采纳"
-            detail = format_degraded_vote_detail(vote, explicit_reply, reason, csr_finding)
-            if (
-                not shared_comment
-                and isinstance(thread_id, str)
-                and thread_id
-                and caps.supports_inline_comments
-            ):
-                body = f"[{label}]\n{detail}" if detail else f"[{label}]"
-                reply_id = adapter.reply_review_thread(pr_key, thread_id, body)
-            else:
-                prefix = f"[{label_ref}] [{label}]"
-                body = f"{prefix}\n{detail}" if detail else prefix
-                reply_id = adapter.post_pr_comment(pr_key, body)
             degraded_count += 1
-            replied = True
-            reply_count += 1
+            reply_id = adapter.post_pr_comment(pr_key, f"[{label_ref}]\n{body}")
 
-        if vote == "up":
-            up_count += 1
-        else:
-            down_count += 1
         results.append(
             {
                 "item_id": dec["item_id"],
                 "thread_id": thread_id,
                 "comment_id": comment_id,
-                "vote": vote,
-                "reaction": reaction_token,
+                "vote": "down",
                 "degraded": degraded,
-                "replied": replied,
+                "replied": True,
                 "reply_id": reply_id,
+                "reply_body": body,
             }
         )
 
     payload: dict[str, Any] = {
         "pr_key": pr_key,
-        "applied_count": len(results),
-        "up_count": up_count,
-        "down_count": down_count,
+        "dismissed_count": len(results),
+        "skipped_up_count": skipped_up_count,
         "degraded_count": degraded_count,
-        "reply_count": reply_count,
         "results": results,
     }
     write_json_file(out_path, payload)
@@ -266,11 +232,9 @@ def _cmd_apply_reactions(args: argparse.Namespace) -> int:
         {
             "out_path": str(out_path),
             "pr_key": pr_key,
-            "applied_count": len(results),
-            "up_count": up_count,
-            "down_count": down_count,
+            "dismissed_count": len(results),
+            "skipped_up_count": skipped_up_count,
             "degraded_count": degraded_count,
-            "reply_count": reply_count,
         }
     )
     return 0
@@ -403,7 +367,7 @@ def _add_common_resolve_args(parser: argparse.ArgumentParser, out_label: str) ->
 def register_resolve_subcommands(
     subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
 ) -> None:
-    """Register PR comment triage, reaction, and resolution CLI subcommands."""
+    """Register PR comment triage, dismissal, and resolution CLI subcommands."""
     p_fetch = subparsers.add_parser(
         "fetch-comments",
         help="Fetch actionable PR review comments and thread metadata.",
@@ -422,14 +386,14 @@ def register_resolve_subcommands(
     _add_common_resolve_args(p_fetch, "comments.json")
     p_fetch.set_defaults(func=_cmd_fetch_comments)
 
-    p_react = subparsers.add_parser(
-        "apply-reactions",
-        help="Apply thumbs-up (+1) and thumbs-down (-1) reactions from triage decisions.",
+    p_dismiss = subparsers.add_parser(
+        "dismiss-comments",
+        help="Post explicit text dismissal replies (without reactions) for downvoted triage decisions.",
     )
-    p_react.add_argument("--comments", required=True, help="Path to comments.json manifest.")
-    p_react.add_argument("--decisions", required=True, help="Path to triage decisions JSON.")
-    _add_common_resolve_args(p_react, "reactions.json")
-    p_react.set_defaults(func=_cmd_apply_reactions)
+    p_dismiss.add_argument("--comments", required=True, help="Path to comments.json manifest.")
+    p_dismiss.add_argument("--decisions", required=True, help="Path to triage decisions JSON.")
+    _add_common_resolve_args(p_dismiss, "dismiss-result.json")
+    p_dismiss.set_defaults(func=_cmd_dismiss_comments)
 
     p_resolve = subparsers.add_parser(
         "resolve-comments",

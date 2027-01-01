@@ -12,13 +12,6 @@ Severity = Literal["P0", "P1", "P2"]
 DiffScope = Literal["in_diff", "outside_diff"]
 FindingStatus = Literal["open", "still_open", "author_disputed_p0", "addressed", "dismissed"]
 Pass2VerdictKind = Literal["CONFIRMED", "REJECTED"]
-FeedbackOutcome = Literal[
-    "ADOPTED",
-    "DISMISSED_EXPLICIT",
-    "DISPUTED_FALSE_POSITIVE",
-    "IGNORED_IMPLICIT",
-]
-PatternStatus = Literal["active", "suppressed"]
 RiskLevel = Literal["LOW", "MEDIUM", "HIGH", "CRITICAL"]
 Strictness = Literal[1, 2, 3]
 InlineSide = Literal["LEFT", "RIGHT"]
@@ -376,45 +369,3 @@ class ScoreResult(SerializableModel):
 class AutoApproveDecision(SerializableModel):
     should_approve: bool
     reasons: list[str]
-
-
-@dataclass
-class FeedbackRecord(SerializableModel):
-    pr_id: str
-    finding_id: str
-    fp: str
-    severity: Severity
-    category: str
-    path_glob: str
-    pattern_slug: str
-    summary: str
-    outcome: FeedbackOutcome
-    thumbs_up: int = 0
-    thumbs_down: int = 0
-    human_rationale: str = ""
-
-
-@dataclass
-class MemoryPattern(SerializableModel):
-    pattern_key: str
-    category: str
-    path_glob: str
-    pattern_slug: str
-    summary: str
-    status: PatternStatus = "active"
-    shown: int = 0
-    adopted: int = 0
-    dismissed: int = 0
-    ignored: int = 0
-    thumbs_up: int = 0
-    thumbs_down: int = 0
-    sample_prs: list[str] = field(default_factory=list)
-    rationales: list[str] = field(default_factory=list)
-    has_p0: bool = False
-
-
-@dataclass
-class NoiseMemory(SerializableModel):
-    patterns: dict[str, MemoryPattern] = field(default_factory=dict)
-    processed_findings: list[str] = field(default_factory=list)
-    false_positive_calibration: list[dict[str, Any]] = field(default_factory=list)

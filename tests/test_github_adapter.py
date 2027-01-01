@@ -1081,10 +1081,6 @@ class TestGitHubAdapter(unittest.TestCase):
         with self.assertRaises(ValueError):
             adapter.post_pr_comment("42", "hi", existing_comment_id="101\n")
         with self.assertRaises(ValueError):
-            adapter.add_comment_reaction("42", "901\n", "+1")
-        with self.assertRaises(ValueError):
-            adapter.add_comment_reaction("42", "PRRC_kwDO123\n", "+1")
-        with self.assertRaises(ValueError):
             adapter.reply_review_thread("42", "PRRT_kwDO123\n", "fixed")
         with self.assertRaises(ValueError):
             adapter.resolve_review_thread("42", "PRRT_kwDO123\n")
@@ -1544,55 +1540,6 @@ class TestGitHubAdapter(unittest.TestCase):
             with self.assertRaises(SCMError):
                 adapter.get_pr_diff("43", base_sha=linear_head, head_sha=rebased_head)
 
-    def test_add_comment_reaction_graphql_and_rest_routing(self) -> None:
-        def handler(args: list[str], stdin_text: str | None) -> str:
-            if args[:3] == ["gh", "api", "graphql"]:
-                self.assertIn("addReaction", " ".join(args))
-                return json.dumps({"data": {"addReaction": {"reaction": {"content": "THUMBS_UP"}}}})
-            if (
-                args[:5]
-                == ["gh", "api", "-X", "POST", "repos/octo/repo/pulls/comments/901/reactions"]
-            ):
-                self.assertEqual(json.loads(stdin_text or "{}"), {"content": "+1"})
-                return json.dumps({"id": 1, "content": "+1"})
-            if (
-                args[:5]
-                == ["gh", "api", "-X", "POST", "repos/octo/repo/issues/comments/902/reactions"]
-            ):
-                self.assertEqual(json.loads(stdin_text or "{}"), {"content": "-1"})
-                return json.dumps({"id": 2, "content": "-1"})
-            raise AssertionError(f"Unexpected command: {args}")
-
-        adapter, runner = self._make_adapter(handler, options={"repo": "octo/repo"})
-        # GraphQL Node ID (from list_review_threads) -> GraphQL addReaction mutation
-        adapter.add_comment_reaction("42", "PRRC_kwDO12345", "thumbs_up", is_review_comment=True)
-        adapter.add_comment_reaction(
-            "https://github.com/octo/repo/pull/42", "PRRC_kwDO12345", "-1", is_review_comment=True
-        )
-        # Numeric REST IDs -> pull review comment vs issue comment reaction endpoints
-        adapter.add_comment_reaction("42", "901", "+1", is_review_comment=True)
-        adapter.add_comment_reaction("42", "902", "thumbs_down", is_review_comment=False)
-
-        self.assertEqual(len(runner.calls), 4)
-        self.assertIn("subjectId=PRRC_kwDO12345", runner.calls[0][0])
-        self.assertIn("content=THUMBS_UP", runner.calls[0][0])
-        self.assertIn("content=THUMBS_DOWN", runner.calls[1][0])
-
-    def test_add_comment_reaction_validation_and_cross_repo_url_rejection(self) -> None:
-        adapter, _ = self._make_adapter(
-            lambda args, stdin: "{}", options={"repo": "octo/repo"}
-        )
-        with self.assertRaises(ValueError):
-            adapter.add_comment_reaction("42", "PRRC_kwDO123", "rocket")
-        with self.assertRaises(ValueError):
-            adapter.add_comment_reaction("42", "", "+1")
-        with self.assertRaises(ValueError):
-            adapter.add_comment_reaction("42", "bad id with spaces", "+1")
-        with self.assertRaises(SCMError):
-            adapter.add_comment_reaction(
-                "https://github.com/other/repo/pull/42", "PRRC_kwDO123", "+1"
-            )
-
     def test_reply_review_thread_success_and_error_cases(self) -> None:
         def handler(args: list[str], stdin_text: str | None) -> str:
             if args[:3] == ["gh", "api", "graphql"]:
@@ -1665,18 +1612,6 @@ class TestGitHubAdapter(unittest.TestCase):
             adapter.resolve_review_thread(
                 "https://github.com/other/repo/pull/42", "PRRT_ok"
             )
-
-    def test_add_comment_reaction_accepts_legacy_base64_node_id_with_plus_and_slash(self) -> None:
-        legacy_node_id = "MDI0OlB1bGxS+ZXF1ZXN0/123=="
-
-        def handler(args: list[str], stdin_text: str | None) -> str:
-            if args[:3] == ["gh", "api", "graphql"]:
-                self.assertIn(f"subjectId={legacy_node_id}", args)
-                return json.dumps({"data": {"addReaction": {"reaction": {"content": "THUMBS_UP"}}}})
-            raise AssertionError(f"Unexpected command: {args}")
-
-        adapter, _ = self._make_adapter(handler, options={"repo": "octo/repo"})
-        adapter.add_comment_reaction("42", legacy_node_id, "+1")
 
 
 if __name__ == "__main__":

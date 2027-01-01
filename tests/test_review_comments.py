@@ -8,6 +8,7 @@ from core.fingerprints import encode_finding_tag, encode_state_tag
 from core.models import PRComment, PRInfo, Reaction, ReviewThread
 from core.review_comments import (
     extract_review_items,
+    format_dismiss_reply_body,
     normalize_vote,
     validate_resolution_targets,
     validate_triage_decisions,
@@ -335,6 +336,54 @@ class TestReviewCommentsEngine(unittest.TestCase):
         self.assertEqual(forward[0]["comment_id"], "c-summary-r2")
         self.assertEqual(forward[0]["created_at"], "2026-12-27T11:00:00Z")
         self.assertEqual(forward, reverse)
+
+    def test_format_dismiss_reply_body_formats_csr_and_non_csr_items(self) -> None:
+        csr_p1 = {"finding_id": "F-001", "severity": "P1"}
+        csr_p2 = {"finding_id": "F-002", "severity": "P2"}
+
+        self.assertEqual(
+            format_dismiss_reply_body(None, "上游已校验\n无需重复", csr_p1),
+            "dismiss F-001: 上游已校验 无需重复",
+        )
+        self.assertEqual(
+            format_dismiss_reply_body("dismiss F-001: 已有前置守卫", "ignored", csr_p1),
+            "dismiss F-001: 已有前置守卫",
+        )
+        self.assertEqual(
+            format_dismiss_reply_body(None, "", csr_p2),
+            "dismiss F-002: 作者标记不采纳",
+        )
+        self.assertEqual(
+            format_dismiss_reply_body("保持现有命名一致", "fallback", None),
+            "保持现有命名一致",
+        )
+        self.assertEqual(
+            format_dismiss_reply_body(None, "", None),
+            "作者标记不采纳",
+        )
+
+    def test_format_dismiss_reply_body_rejects_foreign_or_non_csr_dismiss_commands(self) -> None:
+        csr_p1 = {"finding_id": "F-002", "severity": "P1"}
+
+        # Case-insensitive self-ID dismiss command is allowed.
+        self.assertEqual(
+            format_dismiss_reply_body("dismiss f-002: 上游已有守卫", "ignored", csr_p1),
+            "dismiss f-002: 上游已有守卫",
+        )
+
+        # CSR reply containing another finding ID must be rejected.
+        with self.assertRaises(ValueError):
+            format_dismiss_reply_body(
+                "dismiss F-002: 理由\ndismiss F-001: 顺带消掉",
+                "ignored",
+                csr_p1,
+            )
+
+        # Non-CSR item carrying any dismiss command must be rejected.
+        with self.assertRaises(ValueError):
+            format_dismiss_reply_body("dismiss F-001: 非 CSR 评论夹带驳回", "ignored", None)
+        with self.assertRaises(ValueError):
+            format_dismiss_reply_body(None, "dismiss F-001: 通过 reason 夹带驳回", None)
 
 
 if __name__ == "__main__":

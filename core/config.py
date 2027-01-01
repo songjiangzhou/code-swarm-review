@@ -13,12 +13,10 @@ from core.config_schema import (
     VALID_RISK_LEVELS,
     AutoApproveConfig,
     CSRConfig,
-    MemoryConfig,
     SCMConfig,
     SlicerConfig,
 )
 from core.git_ops import run_git, validate_base_sha
-from core.memory_store import split_rules_md
 from core.models import RiskLevel, Strictness
 
 __all__ = [
@@ -28,7 +26,6 @@ __all__ = [
     "VALID_RISK_LEVELS",
     "AutoApproveConfig",
     "CSRConfig",
-    "MemoryConfig",
     "SCMConfig",
     "SlicerConfig",
     "load_base_constitution",
@@ -58,7 +55,7 @@ def read_base_file(repo_root: str, base_sha: str | None, rel_path: str) -> str |
 
     When ``base_sha`` is provided, validates ``base_sha`` and verifies the commit
     object before reading; never falls back to the working-tree file so PR
-    changes cannot tamper with review configuration, rules, or noise memory.
+    changes cannot tamper with review configuration or rules.
     Only regular file blobs (modes 100644/100755) are read from git trees, and
     disk reads reject symlinks escaping ``repo_root``.
     """
@@ -241,16 +238,6 @@ def load_config(repo_root: str, base_sha: str | None = None) -> CSRConfig:
         exclude_paths=exclude_paths,
     )
 
-    mem_data = _require_dict(data.get("memory"), "memory")
-    memory = MemoryConfig(
-        dismiss_threshold=_require_positive_int(
-            mem_data.get("dismiss_threshold", 3), "memory.dismiss_threshold"
-        ),
-        ignore_threshold=_require_positive_int(
-            mem_data.get("ignore_threshold", 5), "memory.ignore_threshold"
-        ),
-    )
-
     slicer_data = _require_dict(data.get("slicer"), "slicer")
     slicer = SlicerConfig(
         max_files=_require_positive_int(
@@ -291,7 +278,6 @@ def load_config(repo_root: str, base_sha: str | None = None) -> CSRConfig:
     return CSRConfig(
         scm=scm,
         auto_approve=auto_approve,
-        memory=memory,
         slicer=slicer,
         ignore_patterns=resolved_ignores,
         strictness=_require_strictness(data.get("strictness", 2), "strictness"),
@@ -310,14 +296,14 @@ def load_base_constitution(
     base_sha: str | None,
     config: CSRConfig,
     base_rules_md: str,
-) -> tuple[str, str, list[str]]:
-    """Load positive repository rules from ``base_sha`` separated from auto-suppressed rules.
+) -> tuple[str, list[str]]:
+    """Load positive repository rules from ``base_sha``.
 
-    Returns ``(base_positive_rules_md, base_suppressed_rules_md, constitution_sources)``.
+    Returns ``(base_positive_rules_md, constitution_sources)``.
     All files are read strictly via ``read_base_file(..., base_sha, ...)`` so PR head
     edits can never tamper with positive repository rules.
     """
-    manual_rules_md, auto_rules_md = split_rules_md(base_rules_md)
+    manual_rules_md = base_rules_md.strip()
     sections: list[str] = []
     sources: list[str] = []
 
@@ -345,4 +331,4 @@ def load_base_constitution(
             combined = combined[:max_chars]
         else:
             combined = combined[: max_chars - len(suffix)].rstrip() + suffix
-    return combined, auto_rules_md, sources
+    return combined, sources

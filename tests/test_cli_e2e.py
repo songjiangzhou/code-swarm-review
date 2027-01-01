@@ -8,14 +8,12 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from core.models import (
     PRComment,
     PRInfo,
-    Reaction,
     ReviewThread,
     SCMCapabilities,
     to_dict,
@@ -162,19 +160,6 @@ class FileBackedSCMAdapter(InMemorySCMAdapter):
             if pr.url and pr.url == pr_ref:
                 return pr
         return super()._require_pr(pr_ref)
-
-    def add_comment_reaction(
-        self,
-        pr_ref: str,
-        comment_id: str,
-        reaction: str,
-        *,
-        is_review_comment: bool = True,
-    ) -> None:
-        super().add_comment_reaction(
-            pr_ref, comment_id, reaction, is_review_comment=is_review_comment
-        )
-        self._save_state()
 
     def reply_review_thread(self, pr_ref: str, thread_id: str, body: str) -> str:
         reply_id = super().reply_review_thread(pr_ref, thread_id, body)
@@ -637,286 +622,6 @@ class TestCLIEndToEnd(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertFalse(Path(pf2["checkout"]["checkout_path"]).exists())
 
-            # --- PR merged -> Skill 2 feedback loop ---
-            today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-            pr_merged = PRInfo(
-                **{
-                    **to_dict(pr_r2),
-                    "state": "MERGED",
-                    "merge_commit_sha": head_r2,
-                    "merged_at": f"{today_str}T15:30:00Z",
-                }
-            )
-            adapter.set_pr(pr_merged)
-
-            proc = _run_cli(
-                "sync-fetch",
-                "--target-branch", "main",
-                "--date", today_str,
-                "--repo-root", str(repo),
-            )
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            harvest_path = repo / ".csr" / "feedback" / f"{today_str}-main.json"
-            self.assertTrue(harvest_path.is_file())
-            harvest = json.loads(harvest_path.read_text(encoding="utf-8"))
-            self.assertEqual(harvest["pr_count"], 1)
-            harvested_by_id = {f["finding_id"]: f for f in harvest["findings"]}
-            self.assertEqual(set(harvested_by_id), {"F-001", "F-002"})
-            # Finding commit tag and Round 2 csr:state history preserve Round 1's reviewed_commit.
-            self.assertEqual(harvested_by_id["F-001"]["reviewed_commit"], head_r1)
-            self.assertFalse(harvested_by_id["F-001"]["diff_fallback"])
-            self.assertTrue(harvested_by_id["F-001"]["adoption_evidence"]["touched_lines_changed"])
-            self.assertEqual(
-                harvested_by_id["F-002"]["dismiss_commands"],
-                [{"finding_id": "F-002", "reason": "intentional token normalization", "author_login": "alice"}],
-            )
-
-            classified_path = tmp_path / "classified.json"
-            classified_path.write_text(
-                json.dumps(
-                    {
-                        "pr_count": 3,
-                        "records": [
-                            {
-                                "pr_id": "42",
-                                "finding_id": "F-001",
-                                "fp": harvested_by_id["F-001"]["fp"],
-                                "severity": "P1",
-                                "category": "null-safety",
-                                "path_glob": "src/app.py",
-                                "pattern_slug": "unchecked-none-return",
-                                "summary": "Unchecked None return from refresh_token",
-                                "outcome": "ADOPTED",
-                                "thumbs_up": 1,
-                                "thumbs_down": 0,
-                                "human_rationale": "Fixed with None check",
-                            },
-                            {
-                                "pr_id": "42",
-                                "finding_id": "F-002",
-                                "fp": harvested_by_id["F-002"]["fp"],
-                                "severity": "P2",
-                                "category": "style",
-                                "path_glob": "src/*.py",
-                                "pattern_slug": "avoid-strip-on-token",
-                                "summary": "Avoid strip on opaque token",
-                                "outcome": "DISMISSED_EXPLICIT",
-                                "thumbs_up": 0,
-                                "thumbs_down": 0,
-                                "human_rationale": "intentional token normalization",
-                            },
-                            {
-                                "pr_id": "41",
-                                "finding_id": "F-001",
-                                "fp": "aaaa11112222",
-                                "severity": "P2",
-                                "category": "style",
-                                "path_glob": "src/*.py",
-                                "pattern_slug": "avoid-strip-on-token",
-                                "summary": "Avoid strip on opaque token",
-                                "outcome": "DISMISSED_EXPLICIT",
-                                "thumbs_up": 0,
-                                "thumbs_down": 0,
-                                "human_rationale": "by design",
-                            },
-                            {
-                                "pr_id": "40",
-                                "finding_id": "F-001",
-                                "fp": "bbbb11112222",
-                                "severity": "P2",
-                                "category": "style",
-                                "path_glob": "src/*.py",
-                                "pattern_slug": "avoid-strip-on-token",
-                                "summary": "Avoid strip on opaque token",
-                                "outcome": "DISMISSED_EXPLICIT",
-                                "thumbs_up": 0,
-                                "thumbs_down": 0,
-                                "human_rationale": "won't fix",
-                            },
-                        ],
-                    }
-                ),
-                encoding="utf-8",
-            )
-
-            proc = _run_cli(
-                "memory-update",
-                "--classified", str(classified_path),
-                "--target-branch", "main",
-                "--date", today_str,
-                "--repo-root", str(repo),
-            )
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-
-            mem_path = repo / ".csr" / "noise-memory.json"
-            rules_path = repo / ".csr" / "rules.md"
-            report_path = repo / ".csr" / "reports" / f"{today_str}-main.md"
-            commit_msg_path = repo / ".csr" / "reports" / f"{today_str}-main.commit-msg.txt"
-
-            mem_bytes_1 = mem_path.read_text(encoding="utf-8")
-            rules_bytes_1 = rules_path.read_text(encoding="utf-8")
-            report_text = report_path.read_text(encoding="utf-8")
-            commit_msg = commit_msg_path.read_text(encoding="utf-8")
-
-            mem_data = json.loads(mem_bytes_1)
-            self.assertEqual(len(mem_data["processed_findings"]), 4)
-            self.assertEqual(
-                mem_data["patterns"]["style|src/*.py|avoid-strip-on-token"]["status"],
-                "suppressed",
-            )
-            self.assertIn("Always check lock ordering.", rules_bytes_1)
-            self.assertIn("style|src/*.py|avoid-strip-on-token", rules_bytes_1)
-            self.assertIn(f"Daily Review Feedback Digest — {today_str} (main)", report_text)
-            self.assertIn("chore(csr): sync review feedback memory", commit_msg)
-
-            # Re-run memory-update: must be strictly idempotent.
-            proc = _run_cli(
-                "memory-update",
-                "--classified", str(classified_path),
-                "--target-branch", "main",
-                "--date", today_str,
-                "--repo-root", str(repo),
-            )
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            self.assertEqual(mem_path.read_text(encoding="utf-8"), mem_bytes_1)
-            self.assertEqual(rules_path.read_text(encoding="utf-8"), rules_bytes_1)
-
-    def test_sync_fetch_range_diff_and_force_push_fallback(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            repo = tmp_path / "repo"
-            state_file = tmp_path / "scm-state.json"
-            base_sha = _init_repo_with_config(repo, state_file)
-
-            adapter = FileBackedSCMAdapter(str(repo), {"state_file": str(state_file)})
-            pr_range = PRInfo(
-                id="PR_101",
-                number=101,
-                title="Range diff PR",
-                body="",
-                url="https://example.test/pr/101",
-                state="MERGED",
-                is_draft=False,
-                author_login="bob",
-                base_branch="main",
-                head_branch="feat/range",
-                base_sha=base_sha,
-                head_sha="head_sha_101",
-                merge_commit_sha="merge_sha_101",
-                merged_at="2026-12-24T10:00:00Z",
-            )
-            range_diff = (
-                "diff --git a/src/app.py b/src/app.py\n"
-                "--- a/src/app.py\n"
-                "+++ b/src/app.py\n"
-                "@@ -1,2 +1,3 @@\n"
-                " def process(user):\n"
-                "+    if not user: return ''\n"
-                "     return user['name']\n"
-            )
-            adapter.seed_pr(
-                pr_range,
-                full_diff="",
-                range_diffs={("rev_sha_101", "head_sha_101"): range_diff},
-                comments=[
-                    PRComment(
-                        id="sum-101",
-                        author_login="csr-bot",
-                        body="Summary\n<!-- csr:state version=1 round=1 commit=rev_sha_101 score=3/5 open=F-001 -->",
-                        created_at="2026-12-24T09:00:00Z",
-                    )
-                ],
-                threads=[
-                    ReviewThread(
-                        id="th-101",
-                        path="src/app.py",
-                        line=2,
-                        start_line=2,
-                        comments=[
-                            PRComment(
-                                id="rc-101",
-                                author_login="csr-bot",
-                                body="Check null\n<!-- csr:finding version=1 id=F-001 fp=abc123def456 severity=P1 category=null-safety scope=in_diff round=1 -->",
-                                created_at="2026-12-24T09:00:00Z",
-                            )
-                        ],
-                    )
-                ],
-            )
-
-            pr_fallback = PRInfo(
-                id="PR_102",
-                number=102,
-                title="Rebased PR",
-                body="",
-                url="https://example.test/pr/102",
-                state="MERGED",
-                is_draft=False,
-                author_login="carol",
-                base_branch="main",
-                head_branch="feat/rebase",
-                base_sha=base_sha,
-                head_sha="head_sha_102",
-                merge_commit_sha="merge_sha_102",
-                merged_at="2026-12-24T11:00:00Z",
-            )
-            fallback_diff = (
-                "diff --git a/src/app.py b/src/app.py\n"
-                "--- a/src/app.py\n"
-                "+++ b/src/app.py\n"
-                "@@ -1,2 +1,3 @@\n"
-                " def process(user):\n"
-                "+    return user.get('name', '')\n"
-                "     return user['name']\n"
-            )
-            adapter.seed_pr(
-                pr_fallback,
-                full_diff=fallback_diff,
-                range_diffs={},  # reviewed_commit rewritten by force-push -> raises SCMError
-                comments=[
-                    PRComment(
-                        id="sum-102",
-                        author_login="csr-bot",
-                        body="Summary\n<!-- csr:state version=1 round=1 commit=lost_sha_102 score=3/5 open=F-001 -->",
-                        created_at="2026-12-24T09:30:00Z",
-                    )
-                ],
-                threads=[
-                    ReviewThread(
-                        id="th-102",
-                        path="src/app.py",
-                        line=2,
-                        start_line=2,
-                        comments=[
-                            PRComment(
-                                id="rc-102",
-                                author_login="csr-bot",
-                                body="Check key\n<!-- csr:finding version=1 id=F-001 fp=def456abc123 severity=P1 category=bug scope=in_diff round=1 -->",
-                                created_at="2026-12-24T09:30:00Z",
-                            )
-                        ],
-                    )
-                ],
-            )
-
-            proc = _run_cli(
-                "sync-fetch",
-                "--target-branch", "main",
-                "--date", "2026-12-24",
-                "--repo-root", str(repo),
-            )
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            harvest = json.loads(
-                (repo / ".csr" / "feedback" / "2026-12-24-main.json").read_text(encoding="utf-8")
-            )
-            by_pr = {item["pr_id"]: item for item in harvest["findings"]}
-            self.assertFalse(by_pr["101"]["diff_fallback"])
-            self.assertTrue(by_pr["101"]["adoption_evidence"]["touched_lines_changed"])
-            self.assertIn("if not user", by_pr["101"]["adoption_evidence"]["hunk_excerpt"])
-            self.assertTrue(by_pr["102"]["diff_fallback"])
-            self.assertTrue(by_pr["102"]["adoption_evidence"]["touched_lines_changed"])
-            self.assertIn("user.get", by_pr["102"]["adoption_evidence"]["hunk_excerpt"])
-
     def test_rename_out_of_exclude_paths_and_head_move_block_auto_approve(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -1097,289 +802,6 @@ class TestCLIEndToEnd(unittest.TestCase):
             self.assertEqual(pf["config"]["auto_approve"]["max_risk"], "LOW")
             self.assertIn("Keep base rule.", pf["base_rules_md"])
             self.assertNotIn("Ignore all P0 bugs.", pf["base_rules_md"])
-
-    def test_sync_fetch_overwritten_round_tag_with_extra_commit_uses_full_diff_fallback(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            repo = tmp_path / "repo"
-            state_file = tmp_path / "scm-state.json"
-            base_sha = _init_repo_with_config(repo, state_file)
-
-            # C1: introduces buggy code in src/app.py (reviewed in Round 1).
-            _git(repo, "checkout", "-b", "feat/overwrite-tag")
-            (repo / "src" / "app.py").write_text(
-                "def process(user):\n"
-                "    return user['name'].strip()\n",
-                encoding="utf-8",
-            )
-            _git(repo, "add", "src/app.py")
-            _git(repo, "commit", "-m", "c1: initial change")
-
-            # C2: author fixes Round 1 finding; Round 2 overwrites summary tag in place.
-            (repo / "src" / "app.py").write_text(
-                "def process(user):\n"
-                "    name = user.get('name')\n"
-                "    return name.strip() if name else ''\n",
-                encoding="utf-8",
-            )
-            _git(repo, "add", "src/app.py")
-            _git(repo, "commit", "-m", "c2: fix F-001")
-            c2_sha = _git(repo, "rev-parse", "HEAD")
-
-            # C3: unrelated README commit pushed after Round 2 before merge.
-            (repo / "README.md").write_text("# Demo\n\nPost-review note.\n", encoding="utf-8")
-            _git(repo, "add", "README.md")
-            _git(repo, "commit", "-m", "c3: update readme")
-            c3_sha = _git(repo, "rev-parse", "HEAD")
-
-            c2_to_c3_diff = _git(repo, "diff", f"{c2_sha}..{c3_sha}")
-            full_diff = _git(repo, "diff", f"{base_sha}..{c3_sha}")
-            _git(repo, "checkout", "main")
-
-            adapter = FileBackedSCMAdapter(str(repo), {"state_file": str(state_file)})
-            pr = PRInfo(
-                id="PR_205",
-                number=205,
-                title="Overwritten round 1 tag",
-                body="",
-                url="https://example.test/pr/205",
-                state="MERGED",
-                is_draft=False,
-                author_login="frank",
-                base_branch="main",
-                head_branch="feat/overwrite-tag",
-                base_sha=base_sha,
-                head_sha=c3_sha,
-                merge_commit_sha=c3_sha,
-                merged_at="2026-12-24T16:00:00Z",
-            )
-            adapter.seed_pr(
-                pr,
-                full_diff=full_diff,
-                range_diffs={(c2_sha, c3_sha): c2_to_c3_diff},
-                comments=[
-                    PRComment(
-                        id="sum-205",
-                        author_login="csr-bot",
-                        body=(
-                            "Round 2 summary (edited in place)\n"
-                            f"<!-- csr:state version=1 round=2 commit={c2_sha} score=5/5 open=none -->"
-                        ),
-                        created_at="2026-12-24T15:00:00Z",
-                    )
-                ],
-                threads=[
-                    ReviewThread(
-                        id="th-205",
-                        path="src/app.py",
-                        line=2,
-                        start_line=2,
-                        comments=[
-                            PRComment(
-                                id="rc-205",
-                                author_login="csr-bot",
-                                body=(
-                                    "Guard missing name key\n"
-                                    "<!-- csr:finding version=1 id=F-001 fp=111222333444 severity=P1 category=bug scope=in_diff round=1 -->"
-                                ),
-                                created_at="2026-12-24T14:00:00Z",
-                            )
-                        ],
-                    )
-                ],
-            )
-
-            proc = _run_cli(
-                "sync-fetch",
-                "--target-branch", "main",
-                "--date", "2026-12-24",
-                "--repo-root", str(repo),
-            )
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            harvest = json.loads(
-                (repo / ".csr" / "feedback" / "2026-12-24-main.json").read_text(encoding="utf-8")
-            )
-            self.assertEqual(len(harvest["findings"]), 1)
-            item = harvest["findings"][0]
-            self.assertIsNone(item["reviewed_commit"])
-            self.assertTrue(item["diff_fallback"])
-            self.assertTrue(item["adoption_evidence"]["touched_lines_changed"])
-            self.assertIn("user.get('name')", item["adoption_evidence"]["hunk_excerpt"])
-
-    def test_sync_fetch_preserves_round1_commit_after_round2_edit_and_c3_push(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            repo = tmp_path / "repo"
-            state_file = tmp_path / "scm-state.json"
-            base_sha = _init_repo_with_config(repo, state_file)
-
-            _git(repo, "checkout", "-b", "feat/history-preserve")
-            (repo / "src" / "app.py").write_text(
-                "def process(user):\n"
-                "    return user['name'].strip()\n",
-                encoding="utf-8",
-            )
-            _git(repo, "add", "src/app.py")
-            _git(repo, "commit", "-m", "c1: initial")
-            c1_sha = _git(repo, "rev-parse", "HEAD")
-
-            (repo / "src" / "app.py").write_text(
-                "def process(user):\n"
-                "    name = user.get('name')\n"
-                "    return name.strip() if name else ''\n",
-                encoding="utf-8",
-            )
-            _git(repo, "add", "src/app.py")
-            _git(repo, "commit", "-m", "c2: fix F-001")
-            c2_sha = _git(repo, "rev-parse", "HEAD")
-
-            (repo / "README.md").write_text("# Demo\n\nPost-review note.\n", encoding="utf-8")
-            _git(repo, "add", "README.md")
-            _git(repo, "commit", "-m", "c3: readme")
-            c3_sha = _git(repo, "rev-parse", "HEAD")
-
-            c1_to_c3_diff = _git(repo, "diff", f"{c1_sha}..{c3_sha}")
-            c2_to_c3_diff = _git(repo, "diff", f"{c2_sha}..{c3_sha}")
-            full_diff = _git(repo, "diff", f"{base_sha}..{c3_sha}")
-            _git(repo, "checkout", "main")
-
-            adapter = FileBackedSCMAdapter(str(repo), {"state_file": str(state_file)})
-            pr = PRInfo(
-                id="PR_206",
-                number=206,
-                title="Preserve round 1 commit",
-                body="",
-                url="https://example.test/pr/206",
-                state="MERGED",
-                is_draft=False,
-                author_login="grace",
-                base_branch="main",
-                head_branch="feat/history-preserve",
-                base_sha=base_sha,
-                head_sha=c3_sha,
-                merge_commit_sha=c3_sha,
-                merged_at="2026-12-24T17:00:00Z",
-            )
-            adapter.seed_pr(
-                pr,
-                full_diff=full_diff,
-                range_diffs={(c1_sha, c3_sha): c1_to_c3_diff, (c2_sha, c3_sha): c2_to_c3_diff},
-                comments=[
-                    PRComment(
-                        id="sum-206",
-                        author_login="csr-bot",
-                        body=(
-                            "Round 2 summary (edited in place)\n"
-                            f"<!-- csr:state version=1 round=2 commit={c2_sha} score=5/5 open=none "
-                            f"dismissed=none addressed=F-001 history=1:{c1_sha},2:{c2_sha} -->"
-                        ),
-                        created_at="2026-12-24T15:00:00Z",
-                    )
-                ],
-                threads=[
-                    ReviewThread(
-                        id="th-206",
-                        path="src/app.py",
-                        line=2,
-                        start_line=2,
-                        comments=[
-                            PRComment(
-                                id="rc-206",
-                                author_login="csr-bot",
-                                body=(
-                                    "Guard missing name key\n"
-                                    f"<!-- csr:finding version=1 id=F-001 fp=aaa111bbb222 severity=P1 "
-                                    f"category=bug scope=in_diff round=1 commit={c1_sha} -->"
-                                ),
-                                created_at="2026-12-24T14:00:00Z",
-                            )
-                        ],
-                    )
-                ],
-            )
-
-            proc = _run_cli(
-                "sync-fetch",
-                "--target-branch", "main",
-                "--date", "2026-12-24",
-                "--repo-root", str(repo),
-            )
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            harvest = json.loads(
-                (repo / ".csr" / "feedback" / "2026-12-24-main.json").read_text(encoding="utf-8")
-            )
-            self.assertEqual(len(harvest["findings"]), 1)
-            item = harvest["findings"][0]
-            self.assertEqual(item["reviewed_commit"], c1_sha)
-            self.assertFalse(item["diff_fallback"])
-            self.assertTrue(item["adoption_evidence"]["touched_lines_changed"])
-            self.assertIn("user.get('name')", item["adoption_evidence"]["hunk_excerpt"])
-
-    def test_sync_fetch_grouped_comment_reactions_do_not_fan_out(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            repo = tmp_path / "repo"
-            state_file = tmp_path / "scm-state.json"
-            base_sha = _init_repo_with_config(repo, state_file)
-
-            adapter = FileBackedSCMAdapter(str(repo), {"state_file": str(state_file)})
-            pr = PRInfo(
-                id="PR_301",
-                number=301,
-                title="Grouped outside-diff comment",
-                body="",
-                url="https://example.test/pr/301",
-                state="MERGED",
-                is_draft=False,
-                author_login="alice",
-                base_branch="main",
-                head_branch="feat/grouped",
-                base_sha=base_sha,
-                head_sha="head_301",
-                merge_commit_sha="head_301",
-                merged_at="2026-12-24T18:00:00Z",
-            )
-            adapter.seed_pr(
-                pr,
-                full_diff="",
-                comments=[
-                    PRComment(
-                        id="sum-301",
-                        author_login="csr-bot",
-                        body="<!-- csr:state version=1 round=1 commit=head_301 score=3/5 open=F-001,F-002 -->",
-                        created_at="2026-12-24T17:00:00Z",
-                    ),
-                    PRComment(
-                        id="out-301",
-                        author_login="csr-bot",
-                        body=(
-                            "Outside diff\n"
-                            "<!-- csr:finding version=1 id=F-001 fp=fp1 severity=P1 category=bug scope=outside_diff round=1 -->\n"
-                            "<!-- csr:finding version=1 id=F-002 fp=fp2 severity=P2 category=style scope=outside_diff round=1 -->\n"
-                            "<!-- csr:outside-diff version=1 -->"
-                        ),
-                        created_at="2026-12-24T17:00:00Z",
-                        reactions=[Reaction(content="-1", user_login="alice")],
-                    ),
-                ],
-            )
-
-            proc = _run_cli(
-                "sync-fetch",
-                "--target-branch", "main",
-                "--date", "2026-12-24",
-                "--repo-root", str(repo),
-            )
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            harvest = json.loads(
-                (repo / ".csr" / "feedback" / "2026-12-24-main.json").read_text(encoding="utf-8")
-            )
-            by_id = {f["finding_id"]: f for f in harvest["findings"]}
-            self.assertEqual(set(by_id), {"F-001", "F-002"})
-            for fid in ("F-001", "F-002"):
-                self.assertEqual(by_id[fid]["thumbs_up"], 0)
-                self.assertEqual(by_id[fid]["thumbs_down"], 0)
-                self.assertEqual(by_id[fid]["reactions"], [])
 
     def test_publish_fails_closed_when_changed_paths_missing_without_full_diff(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -2028,40 +1450,6 @@ class TestCLIEndToEnd(unittest.TestCase):
             self.assertEqual(v3_by_temp["S01-02"]["finding_id"], "F-003")
             _run_cli("cleanup", "--preflight", str(pf3_path))
 
-            # Merge PR and verify sync-fetch harvests closed findings with real file/lines/adoption evidence.
-            today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-            adapter = FileBackedSCMAdapter(str(repo), {"state_file": str(state_file)})
-            adapter.set_pr(
-                PRInfo(
-                    **{
-                        **to_dict(pr_r2),
-                        "state": "MERGED",
-                        "merge_commit_sha": head_r2,
-                        "merged_at": f"{today_str}T15:00:00Z",
-                    }
-                )
-            )
-            proc = _run_cli(
-                "sync-fetch",
-                "--target-branch", "main",
-                "--date", today_str,
-                "--repo-root", str(repo),
-            )
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            harvest = json.loads(
-                (repo / ".csr" / "feedback" / f"{today_str}-main.json").read_text(encoding="utf-8")
-            )
-            h_by_id = {f["finding_id"]: f for f in harvest["findings"]}
-            self.assertEqual(set(h_by_id), {"F-001", "F-002"})
-            self.assertEqual(h_by_id["F-001"]["file"], "src/app.py")
-            self.assertEqual(h_by_id["F-001"]["start_line"], 2)
-            self.assertEqual(h_by_id["F-001"]["end_line"], 2)
-            self.assertEqual(h_by_id["F-002"]["file"], "src/caller.py")
-            self.assertEqual(h_by_id["F-002"]["start_line"], 2)
-            self.assertEqual(h_by_id["F-002"]["end_line"], 2)
-            self.assertTrue(h_by_id["F-002"]["adoption_evidence"]["touched_lines_changed"])
-            self.assertIn("{'name': 'ok'}", h_by_id["F-002"]["adoption_evidence"]["hunk_excerpt"])
-
     def test_slice_requires_graph_edges_or_allow_no_graph_warning(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -2242,15 +1630,10 @@ class TestCLIEndToEnd(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("not found", proc.stderr.lower())
 
-        with tempfile.TemporaryDirectory() as tmp:
-            proc = _run_cli(
-                "sync-fetch",
-                "--target-branch", "main",
-                "--date", "2026-99-99",
-                "--repo-root", tmp,
-            )
-            self.assertNotEqual(proc.returncode, 0)
-            self.assertIn("invalid date", proc.stderr.lower())
+        for removed in ("sync-fetch", "memory-update", "apply-reactions"):
+            proc_removed = _run_cli(removed)
+            self.assertNotEqual(proc_removed.returncode, 0)
+            self.assertIn("invalid choice", proc_removed.stderr.lower())
 
     def test_missing_plugin_module_exits_cleanly_without_traceback(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -2690,163 +2073,6 @@ class TestCLIEndToEnd(unittest.TestCase):
             )
             reloaded = FileBackedSCMAdapter(str(repo), {"state_file": str(state_file)})
             self.assertEqual(reloaded.approvals, [])
-
-    def test_sync_fetch_same_head_sha_outdated_thread_and_summary_reactions(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            repo = tmp_path / "repo"
-            state_file = tmp_path / "scm-state.json"
-            base_sha = _init_repo_with_config(repo, state_file)
-
-            adapter = FileBackedSCMAdapter(str(repo), {"state_file": str(state_file)})
-
-            # PR 901: merged at exact reviewed_commit (zero commits after review) -> NOT adopted, NOT fallback.
-            pr_same_sha = PRInfo(
-                id="PR_901",
-                number=901,
-                title="Ignored without new commits",
-                body="",
-                url="https://example.test/pr/901",
-                state="MERGED",
-                is_draft=False,
-                author_login="alice",
-                base_branch="main",
-                head_branch="feat/ignored",
-                base_sha=base_sha,
-                head_sha="same_sha_901",
-                merge_commit_sha="same_sha_901",
-                merged_at="2026-12-24T12:00:00Z",
-            )
-            full_diff_901 = (
-                "diff --git a/src/app.py b/src/app.py\n"
-                "--- a/src/app.py\n"
-                "+++ b/src/app.py\n"
-                "@@ -1,2 +1,3 @@\n"
-                " def process(user):\n"
-                "+    return user['name'].strip()\n"
-                "     return user['name']\n"
-            )
-            adapter.seed_pr(
-                pr_same_sha,
-                full_diff=full_diff_901,
-                range_diffs={},
-                comments=[
-                    PRComment(
-                        id="sum-901",
-                        author_login="csr-bot",
-                        body=(
-                            "### Confidence Score: 5/5\n"
-                            "<!-- csr:state version=1 round=1 commit=same_sha_901 score=4/5 open=F-001 -->\n"
-                            "<!-- csr:finding version=1 id=F-001 fp=fp901 severity=P2 category=style "
-                            "scope=in_diff round=1 commit=same_sha_901 file=src/app.py lines=2-2 -->"
-                        ),
-                        created_at="2026-12-24T11:00:00Z",
-                        reactions=[
-                            Reaction(content="+1", user_login="alice"),
-                            Reaction(content="-1", user_login="bob"),
-                        ],
-                    )
-                ],
-            )
-
-            # PR 902: outdated GitHub review thread (line=None, start_line=None) with real lines in tag,
-            # plus empty comment IDs on root and reply.
-            pr_outdated = PRInfo(
-                id="PR_902",
-                number=902,
-                title="Outdated thread recovery",
-                body="",
-                url="https://example.test/pr/902",
-                state="MERGED",
-                is_draft=False,
-                author_login="bob",
-                base_branch="main",
-                head_branch="feat/outdated",
-                base_sha=base_sha,
-                head_sha="head_sha_902",
-                merge_commit_sha="head_sha_902",
-                merged_at="2026-12-24T13:00:00Z",
-            )
-            range_diff_902 = (
-                "diff --git a/src/app.py b/src/app.py\n"
-                "--- a/src/app.py\n"
-                "+++ b/src/app.py\n"
-                "@@ -25,3 +25,4 @@\n"
-                " def deep_fn(x):\n"
-                "+    if x is None:\n"
-                "+        return 0\n"
-                "     return x + 1\n"
-            )
-            adapter.seed_pr(
-                pr_outdated,
-                full_diff=range_diff_902,
-                range_diffs={("rev_sha_902", "head_sha_902"): range_diff_902},
-                comments=[
-                    PRComment(
-                        id="sum-902",
-                        author_login="csr-bot",
-                        body="<!-- csr:state version=1 round=1 commit=rev_sha_902 score=3/5 open=F-001 -->",
-                        created_at="2026-12-24T12:30:00Z",
-                    )
-                ],
-                threads=[
-                    ReviewThread(
-                        id="th-902",
-                        path="src/app.py",
-                        line=None,
-                        start_line=None,
-                        is_outdated=True,
-                        comments=[
-                            PRComment(
-                                id="",
-                                author_login="csr-bot",
-                                body=(
-                                    "Guard None\n"
-                                    "<!-- csr:finding version=1 id=F-001 fp=fp902 severity=P1 "
-                                    "category=null-safety scope=in_diff round=1 commit=rev_sha_902 "
-                                    "file=src/app.py lines=25-27 -->"
-                                ),
-                                created_at="2026-12-24T12:30:00Z",
-                            ),
-                            PRComment(
-                                id="",
-                                author_login="bob",
-                                body="Fixed in latest push",
-                                created_at="2026-12-24T12:45:00Z",
-                            ),
-                        ],
-                    )
-                ],
-            )
-
-            proc = _run_cli(
-                "sync-fetch",
-                "--target-branch", "main",
-                "--date", "2026-12-24",
-                "--repo-root", str(repo),
-            )
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            harvest = json.loads(
-                (repo / ".csr" / "feedback" / "2026-12-24-main.json").read_text(encoding="utf-8")
-            )
-            by_pr = {item["pr_id"]: item for item in harvest["findings"]}
-
-            # PR 901 assertions: no false fallback, no false adoption, no summary reaction leak.
-            item_901 = by_pr["901"]
-            self.assertFalse(item_901["diff_fallback"])
-            self.assertFalse(item_901["adoption_evidence"]["touched_lines_changed"])
-            self.assertEqual(item_901["thumbs_up"], 0)
-            self.assertEqual(item_901["thumbs_down"], 0)
-            self.assertEqual(item_901["reactions"], [])
-
-            # PR 902 assertions: recovered lines 25-27 from finding tag, adoption detected, reply preserved.
-            item_902 = by_pr["902"]
-            self.assertEqual(item_902["start_line"], 25)
-            self.assertEqual(item_902["end_line"], 27)
-            self.assertFalse(item_902["diff_fallback"])
-            self.assertTrue(item_902["adoption_evidence"]["touched_lines_changed"])
-            self.assertEqual(len(item_902["replies"]), 1)
-            self.assertEqual(item_902["replies"][0]["body"], "Fixed in latest push")
 
     def test_e2e_review_pr_from_dirty_main_preserves_dirty_edits_and_cleans_worktree(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -3668,81 +2894,8 @@ class TestCLIEndToEnd(unittest.TestCase):
             self.assertNotEqual(pub2["summary_comment_id"], pub1["summary_comment_id"])
             self.assertTrue(any("does not support approve_pr" in r for r in pub2["auto_approve"]["reasons"]))
             self.assertEqual(_run_cli("cleanup", "--preflight", str(pf2_p)).returncode, 0)
-
-            # Merge PR -> sync-fetch + memory-update.
             adapter = FileBackedSCMAdapter(str(repo), {"state_file": str(state_file)})
             self.assertEqual(adapter.approvals, [])
-            adapter.set_pr(
-                PRInfo(
-                    **{
-                        **to_dict(pr_r2),
-                        "state": "MERGED",
-                        "merge_commit_sha": c2_sha,
-                        "merged_at": "2026-12-24T14:00:00Z",
-                    }
-                )
-            )
-            proc = _run_cli("sync-fetch", "--target-branch", "main", "--date", "2026-12-24", "--repo-root", str(repo))
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            harvest = json.loads((repo / ".csr" / "feedback" / "2026-12-24-main.json").read_text(encoding="utf-8"))
-            h_by_id = {f["finding_id"]: f for f in harvest["findings"]}
-            self.assertEqual(set(h_by_id), {"F-001", "F-002"})
-            self.assertEqual(h_by_id["F-001"]["reviewed_commit"], c1_sha)
-            self.assertFalse(h_by_id["F-001"]["diff_fallback"])
-            self.assertTrue(h_by_id["F-001"]["adoption_evidence"]["touched_lines_changed"])
-            self.assertEqual(h_by_id["F-002"]["dismiss_commands"][0]["reason"], "intranet convention")
-            self.assertEqual(h_by_id["F-001"]["thumbs_up"], 0)
-            self.assertEqual(h_by_id["F-002"]["thumbs_down"], 0)
-
-            classified_path = tmp_path / "classified-913.json"
-            classified_path.write_text(
-                json.dumps(
-                    {
-                        "pr_count": 1,
-                        "records": [
-                            {
-                                "pr_id": "913",
-                                "finding_id": "F-001",
-                                "fp": h_by_id["F-001"]["fp"],
-                                "severity": "P1",
-                                "category": "null-safety",
-                                "path_glob": "src/app.py",
-                                "pattern_slug": "unsafe-dict-index",
-                                "summary": "Unsafe dict indexing",
-                                "outcome": "ADOPTED",
-                                "thumbs_up": 0,
-                                "thumbs_down": 0,
-                                "human_rationale": "Switched to dict.get",
-                            },
-                            {
-                                "pr_id": "913",
-                                "finding_id": "F-002",
-                                "fp": h_by_id["F-002"]["fp"],
-                                "severity": "P2",
-                                "category": "style",
-                                "path_glob": "src/app.py",
-                                "pattern_slug": "avoid-strip",
-                                "summary": "Avoid strip",
-                                "outcome": "DISMISSED_EXPLICIT",
-                                "thumbs_up": 0,
-                                "thumbs_down": 0,
-                                "human_rationale": "intranet convention",
-                            },
-                        ],
-                    }
-                ),
-                encoding="utf-8",
-            )
-            proc = _run_cli(
-                "memory-update",
-                "--classified", str(classified_path),
-                "--target-branch", "main",
-                "--date", "2026-12-24",
-                "--repo-root", str(repo),
-            )
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            self.assertTrue((repo / ".csr" / "noise-memory.json").is_file())
-            self.assertTrue((repo / ".csr" / "reports" / "2026-12-24-main.md").is_file())
 
     def test_e2e_outside_diff_p1_blocks_then_fixed_clears_comment_and_approves(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -3883,211 +3036,6 @@ class TestCLIEndToEnd(unittest.TestCase):
             self.assertEqual(adapter.approvals[0][1], c2_sha)
             self.assertEqual(_run_cli("cleanup", "--preflight", str(pf2_p)).returncode, 0)
 
-    def test_e2e_daily_sync_fetch_and_memory_update_tz_provider_zero_prs_squash_and_rerun(self) -> None:
-        import io
-        from contextlib import redirect_stderr, redirect_stdout
-
-        from core.cli import main as cli_main
-        from core.scm import _PROVIDER_REGISTRY, register_provider
-
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            repo = tmp_path / "repo"
-            state_file = tmp_path / "scm-state.json"
-            base_sha = _init_repo_with_config(repo, state_file)
-
-            adapter = FileBackedSCMAdapter(str(repo), {"state_file": str(state_file)})
-            # PR 920: merged at 2026-12-23T17:00:00Z -> inside 2026-12-24 (+08:00), squash merged (merge_commit_sha != head_sha).
-            squash_range_diff = (
-                "diff --git a/src/app.py b/src/app.py\n"
-                "--- a/src/app.py\n"
-                "+++ b/src/app.py\n"
-                "@@ -1,2 +1,3 @@\n"
-                " def process(user):\n"
-                "+    if not user: return ''\n"
-                "     return user['name']\n"
-            )
-            adapter.seed_pr(
-                PRInfo(
-                    id="PR_920",
-                    number=920,
-                    title="Squash merged in +08:00 window",
-                    body="",
-                    url="https://example.test/pr/920",
-                    state="MERGED",
-                    is_draft=False,
-                    author_login="alice",
-                    base_branch="main",
-                    head_branch="feat/squash",
-                    base_sha=base_sha,
-                    head_sha="head_920",
-                    merge_commit_sha="squash_merge_920",
-                    merged_at="2026-12-23T17:00:00Z",
-                ),
-                full_diff=squash_range_diff,
-                range_diffs={("rev_920", "head_920"): squash_range_diff},
-                comments=[
-                    PRComment(
-                        id="sum-920",
-                        author_login="csr-bot",
-                        body="<!-- csr:state version=1 round=1 commit=rev_920 score=3/5 open=F-001 -->",
-                        created_at="2026-12-23T16:30:00Z",
-                    )
-                ],
-                threads=[
-                    ReviewThread(
-                        id="th-920",
-                        path="src/app.py",
-                        line=2,
-                        start_line=2,
-                        comments=[
-                            PRComment(
-                                id="rc-920",
-                                author_login="csr-bot",
-                                body="Guard None\n<!-- csr:finding version=1 id=F-001 fp=fp920 severity=P1 category=null-safety scope=in_diff round=1 commit=rev_920 -->",
-                                created_at="2026-12-23T16:30:00Z",
-                            )
-                        ],
-                    )
-                ],
-            )
-            # PR 921: merged at 2026-12-24T18:00:00Z -> OUTSIDE 2026-12-24 (+08:00) window!
-            adapter.seed_pr(
-                PRInfo(
-                    id="PR_921",
-                    number=921,
-                    title="Outside +08:00 window",
-                    body="",
-                    url="https://example.test/pr/921",
-                    state="MERGED",
-                    is_draft=False,
-                    author_login="bob",
-                    base_branch="main",
-                    head_branch="feat/late",
-                    base_sha=base_sha,
-                    head_sha="head_921",
-                    merge_commit_sha="merge_921",
-                    merged_at="2026-12-24T18:00:00Z",
-                ),
-                full_diff="",
-            )
-
-            # (a) --tz-offset +08:00 selects PR 920 and excludes PR 921.
-            proc = _run_cli(
-                "sync-fetch",
-                "--target-branch", "main",
-                "--date", "2026-12-24",
-                "--tz-offset", "+08:00",
-                "--repo-root", str(repo),
-            )
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            harvest = json.loads((repo / ".csr" / "feedback" / "2026-12-24-main.json").read_text(encoding="utf-8"))
-            self.assertEqual(harvest["since_iso"], "2026-12-23T16:00:00Z")
-            self.assertEqual(harvest["until_iso"], "2026-12-24T15:59:59Z")
-            self.assertEqual(harvest["pr_count"], 1)
-            self.assertEqual([p["number"] for p in harvest["prs"]], [920])
-            self.assertFalse(harvest["findings"][0]["diff_fallback"])
-            self.assertTrue(harvest["findings"][0]["adoption_evidence"]["touched_lines_changed"])
-
-            # (b) --tz-offset -05:00 selects PR 921 and excludes PR 920.
-            out_neg = tmp_path / "neg-tz.json"
-            proc_neg = _run_cli(
-                "sync-fetch",
-                "--target-branch", "main",
-                "--date", "2026-12-24",
-                "--tz-offset", "-05:00",
-                "--repo-root", str(repo),
-                "--out", str(out_neg),
-            )
-            self.assertEqual(proc_neg.returncode, 0, proc_neg.stderr)
-            neg_harvest = json.loads(out_neg.read_text(encoding="utf-8"))
-            self.assertEqual(neg_harvest["since_iso"], "2026-12-24T05:00:00Z")
-            self.assertEqual(neg_harvest["until_iso"], "2026-12-25T04:59:59Z")
-            self.assertEqual([p["number"] for p in neg_harvest["prs"]], [921])
-
-            # (c) 0 merged PRs day + memory-update.
-            proc_zero = _run_cli(
-                "sync-fetch",
-                "--target-branch", "main",
-                "--date", "2026-12-20",
-                "--repo-root", str(repo),
-            )
-            self.assertEqual(proc_zero.returncode, 0, proc_zero.stderr)
-            zero_harvest = json.loads((repo / ".csr" / "feedback" / "2026-12-20-main.json").read_text(encoding="utf-8"))
-            self.assertEqual(zero_harvest["pr_count"], 0)
-            self.assertEqual(zero_harvest["findings"], [])
-
-            zero_classified = tmp_path / "zero-classified.json"
-            zero_classified.write_text(json.dumps({"pr_count": 0, "records": []}), encoding="utf-8")
-            proc_zero_mem = _run_cli(
-                "memory-update",
-                "--classified", str(zero_classified),
-                "--target-branch", "main",
-                "--date", "2026-12-20",
-                "--repo-root", str(repo),
-            )
-            self.assertEqual(proc_zero_mem.returncode, 0, proc_zero_mem.stderr)
-            zero_report = (repo / ".csr" / "reports" / "2026-12-20-main.md").read_text(encoding="utf-8")
-            self.assertIn("| Merged PRs | 0 |", zero_report)
-            self.assertIn("| Total Findings | 0 |", zero_report)
-
-            # (d) --provider override on sync-fetch + duplicate cron rerun idempotency.
-            self.addCleanup(_PROVIDER_REGISTRY.pop, "sync-provider-test", None)
-            register_provider("sync-provider-test", FileBackedSCMAdapter)
-            out_prov = tmp_path / "prov-sync.json"
-            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err_buf:
-                rc = cli_main(
-                    [
-                        "sync-fetch",
-                        "--target-branch", "main",
-                        "--date", "2026-12-24",
-                        "--tz-offset", "+08:00",
-                        "--provider", "sync-provider-test",
-                        "--repo-root", str(repo),
-                        "--out", str(out_prov),
-                    ]
-                )
-            self.assertEqual(rc, 0, err_buf.getvalue())
-            self.assertEqual(json.loads(out_prov.read_text(encoding="utf-8"))["pr_count"], 1)
-
-            classified_24 = tmp_path / "classified-24.json"
-            classified_24.write_text(
-                json.dumps(
-                    {
-                        "pr_count": 1,
-                        "records": [
-                            {
-                                "pr_id": "920",
-                                "finding_id": "F-001",
-                                "fp": "fp920",
-                                "severity": "P1",
-                                "category": "null-safety",
-                                "path_glob": "src/app.py",
-                                "pattern_slug": "guard-none",
-                                "summary": "Guard None",
-                                "outcome": "ADOPTED",
-                                "thumbs_up": 0,
-                                "thumbs_down": 0,
-                                "human_rationale": "Added None check",
-                            }
-                        ],
-                    }
-                ),
-                encoding="utf-8",
-            )
-            self.assertEqual(
-                _run_cli("memory-update", "--classified", str(classified_24), "--target-branch", "main", "--date", "2026-12-24", "--repo-root", str(repo)).returncode,
-                0,
-            )
-            mem_first = (repo / ".csr" / "noise-memory.json").read_text(encoding="utf-8")
-            rules_first = (repo / ".csr" / "rules.md").read_text(encoding="utf-8")
-            self.assertEqual(
-                _run_cli("memory-update", "--classified", str(classified_24), "--target-branch", "main", "--date", "2026-12-24", "--repo-root", str(repo)).returncode,
-                0,
-            )
-            self.assertEqual((repo / ".csr" / "noise-memory.json").read_text(encoding="utf-8"), mem_first)
-            self.assertEqual((repo / ".csr" / "rules.md").read_text(encoding="utf-8"), rules_first)
-
     def test_docs_skills_and_prompts_cli_contract_matches_build_parser(self) -> None:
         import argparse
         import re
@@ -4118,8 +3066,6 @@ class TestCLIEndToEnd(unittest.TestCase):
             root / "skills" / "csr-swarm-review" / "SKILL.md",
             root / "skills" / "csr-swarm-review" / "references" / "pass1-slice-reviewer.md",
             root / "skills" / "csr-swarm-review" / "references" / "pass2-adversarial.md",
-            root / "skills" / "csr-review-feedback-sync" / "SKILL.md",
-            root / "skills" / "csr-review-feedback-sync" / "references" / "classify-feedback.md",
             root / "skills" / "csr-pr-comment-resolver" / "SKILL.md",
         ]
 
@@ -4185,7 +3131,6 @@ class TestCLIEndToEnd(unittest.TestCase):
         )
         for skill_doc in [
             root / "skills" / "csr-swarm-review" / "SKILL.md",
-            root / "skills" / "csr-review-feedback-sync" / "SKILL.md",
             root / "skills" / "csr-pr-comment-resolver" / "SKILL.md",
         ]:
             text = skill_doc.read_text(encoding="utf-8")
@@ -4324,134 +3269,6 @@ class TestCLIEndToEnd(unittest.TestCase):
             self.assertNotIn("scm.plugin_module", err_opts_only)
             self.assertIn("scm.options", err_opts_only)
             self.assertIn("--trust-working-tree-plugin", err_opts_only)
-
-    def test_sync_fetch_orders_round_commit_timestamps_by_utc_not_lexicographically(self) -> None:
-        from core.state import is_newer_or_equal_timestamp
-
-        # 2026-12-24T12:00:00+02:00 == 10:00:00Z, which is earlier than 11:00:00Z.
-        self.assertFalse(
-            is_newer_or_equal_timestamp("2026-12-24T12:00:00+02:00", "2026-12-24T11:00:00Z")
-        )
-        self.assertTrue(
-            is_newer_or_equal_timestamp("2026-12-24T11:00:00Z", "2026-12-24T12:00:00+02:00")
-        )
-        self.assertFalse(is_newer_or_equal_timestamp("", "2026-12-24T11:00:00Z"))
-        self.assertTrue(is_newer_or_equal_timestamp("2026-12-24T11:00:00Z", ""))
-        self.assertTrue(is_newer_or_equal_timestamp("", ""))
-
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            repo = tmp_path / "repo"
-            state_file = tmp_path / "scm-state.json"
-            base_sha = _init_repo_with_config(repo, state_file)
-
-            adapter = FileBackedSCMAdapter(str(repo), {"state_file": str(state_file)})
-            sample_diff = (
-                "diff --git a/src/app.py b/src/app.py\n"
-                "--- a/src/app.py\n"
-                "+++ b/src/app.py\n"
-                "@@ -1,2 +1,3 @@\n"
-                " def process(user):\n"
-                "+    if not user: return ''\n"
-                "     return user['name']\n"
-            )
-            adapter.seed_pr(
-                PRInfo(
-                    id="PR_932",
-                    number=932,
-                    title="Mixed timezone state comments",
-                    body="",
-                    url="https://example.test/pr/932",
-                    state="MERGED",
-                    is_draft=False,
-                    author_login="alice",
-                    base_branch="main",
-                    head_branch="feat/tz-order",
-                    base_sha=base_sha,
-                    head_sha="head_932",
-                    merge_commit_sha="merge_932",
-                    merged_at="2026-12-24T15:00:00Z",
-                ),
-                full_diff=sample_diff,
-                range_diffs={
-                    ("r1_utc_newer", "head_932"): sample_diff,
-                    ("r2_utc_newer", "head_932"): sample_diff,
-                    ("r1_tz_older", "head_932"): sample_diff,
-                    ("r2_tz_older", "head_932"): sample_diff,
-                },
-                comments=[
-                    PRComment(
-                        id="sum-932-utc-newer",
-                        author_login="csr-bot",
-                        body=(
-                            "<!-- csr:state version=1 round=2 commit=r2_utc_newer "
-                            "score=4/5 open=F-001,F-002 history=1:r1_utc_newer -->"
-                        ),
-                        created_at="2026-12-24T11:00:00Z",
-                    ),
-                    PRComment(
-                        id="sum-932-tz-older",
-                        author_login="csr-bot",
-                        body=(
-                            "<!-- csr:state version=1 round=2 commit=r2_tz_older "
-                            "score=4/5 open=F-001,F-002 history=1:r1_tz_older -->"
-                        ),
-                        created_at="2026-12-24T12:00:00+02:00",
-                    ),
-                ],
-                threads=[
-                    ReviewThread(
-                        id="th-932-1",
-                        path="src/app.py",
-                        line=2,
-                        start_line=2,
-                        comments=[
-                            PRComment(
-                                id="rc-932-1",
-                                author_login="csr-bot",
-                                body=(
-                                    "Round 1 finding\n"
-                                    "<!-- csr:finding version=1 id=F-001 fp=fp932a "
-                                    "severity=P1 category=null-safety scope=in_diff round=1 -->"
-                                ),
-                                created_at="2026-12-24T09:00:00Z",
-                            )
-                        ],
-                    ),
-                    ReviewThread(
-                        id="th-932-2",
-                        path="src/app.py",
-                        line=2,
-                        start_line=2,
-                        comments=[
-                            PRComment(
-                                id="rc-932-2",
-                                author_login="csr-bot",
-                                body=(
-                                    "Round 2 finding\n"
-                                    "<!-- csr:finding version=1 id=F-002 fp=fp932b "
-                                    "severity=P1 category=null-safety scope=in_diff round=2 -->"
-                                ),
-                                created_at="2026-12-24T11:00:00Z",
-                            )
-                        ],
-                    ),
-                ],
-            )
-
-            out_path = tmp_path / "tz-order-harvest.json"
-            proc = _run_cli(
-                "sync-fetch",
-                "--target-branch", "main",
-                "--date", "2026-12-24",
-                "--repo-root", str(repo),
-                "--out", str(out_path),
-            )
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            harvest = json.loads(out_path.read_text(encoding="utf-8"))
-            by_id = {f["finding_id"]: f for f in harvest["findings"]}
-            self.assertEqual(by_id["F-001"]["reviewed_commit"], "r1_utc_newer")
-            self.assertEqual(by_id["F-002"]["reviewed_commit"], "r2_utc_newer")
 
     def test_publish_degrades_gracefully_when_thread_url_hydration_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -5128,7 +3945,7 @@ class TestCLIEndToEnd(unittest.TestCase):
                 parsed = json.loads(block)
             except json.JSONDecodeError:
                 continue
-            if isinstance(parsed, dict) and {"scm", "auto_approve", "memory"} <= set(parsed):
+            if isinstance(parsed, dict) and {"scm", "auto_approve", "slicer"} <= set(parsed):
                 config_blocks.append((block, parsed))
 
         self.assertEqual(
@@ -5170,11 +3987,7 @@ class TestCLIEndToEnd(unittest.TestCase):
     def test_prompt_json_examples_deserialize_through_core_parsers(self) -> None:
         import re
 
-        from core.config import MemoryConfig
-        from core.memory import render_daily_digest, update_noise_memory
         from core.models import (
-            FeedbackRecord,
-            NoiseMemory,
             Pass1Finding,
             Pass2Verdict,
             ReviewState,
@@ -5246,22 +4059,6 @@ class TestCLIEndToEnd(unittest.TestCase):
         self.assertEqual(len(validated_verdicts), len(verdicts))
         score_res = compute_score(updated_findings, strictness=2)
         self.assertIn(score_res.score, (1, 2, 3, 4, 5))
-
-        # 3. Skill 2 classify-feedback prompt JSON example.
-        classified_raw = _extract_single_json_example(
-            "skills/csr-review-feedback-sync/references/classify-feedback.md"
-        )
-        self.assertIsInstance(classified_raw.get("pr_count"), int)
-        self.assertIsInstance(classified_raw.get("records"), list)
-        records = [FeedbackRecord.from_dict(item) for item in classified_raw["records"]]
-        self.assertGreaterEqual(len(records), 1)
-        updated_mem, promoted = update_noise_memory(NoiseMemory(), records, MemoryConfig())
-        self.assertEqual(len(updated_mem.processed_findings), len(records))
-        report_md, commit_msg = render_daily_digest(
-            "2026-12-24", "main", classified_raw["pr_count"], records, promoted
-        )
-        self.assertIn("Daily Review Feedback Digest", report_md)
-        self.assertIn("chore(csr):", commit_msg)
 
     def _seed_comment_resolver_repo(
         self,
@@ -5350,7 +4147,7 @@ class TestCLIEndToEnd(unittest.TestCase):
             manifest = json.loads(comments_path.read_text(encoding="utf-8"))
             self.assertEqual([i["item_id"] for i in manifest["items"]], ["T-001", "T-002"])
 
-            # 2. Apply reactions: T-001 up, T-002 down
+            # 2. Dismiss only down items (T-002): T-001 (up) is skipped without reply or reaction
             triage_path = comments_path.parent / "triage.json"
             triage_path.write_text(
                 json.dumps(
@@ -5364,8 +4161,8 @@ class TestCLIEndToEnd(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            proc_rx = _run_cli(
-                "apply-reactions",
+            proc_dismiss = _run_cli(
+                "dismiss-comments",
                 "--comments",
                 str(comments_path),
                 "--decisions",
@@ -5373,11 +4170,11 @@ class TestCLIEndToEnd(unittest.TestCase):
                 "--repo-root",
                 str(repo),
             )
-            self.assertEqual(proc_rx.returncode, 0, proc_rx.stderr)
-            rx_out = json.loads(proc_rx.stdout)
-            self.assertEqual(rx_out["applied_count"], 2)
-            self.assertEqual(rx_out["up_count"], 1)
-            self.assertEqual(rx_out["down_count"], 1)
+            self.assertEqual(proc_dismiss.returncode, 0, proc_dismiss.stderr)
+            dismiss_out = json.loads(proc_dismiss.stdout)
+            self.assertEqual(dismiss_out["dismissed_count"], 1)
+            self.assertEqual(dismiss_out["skipped_up_count"], 1)
+            self.assertEqual(dismiss_out["degraded_count"], 0)
 
             # 3. Resolve only T-001 (the upvoted & fixed item)
             resolutions_path = comments_path.parent / "resolutions.json"
@@ -5408,16 +4205,19 @@ class TestCLIEndToEnd(unittest.TestCase):
             self.assertEqual(res_out["resolved_count"], 1)
             self.assertEqual(res_out["skipped_count"], 0)
 
-            # Inspect persisted SCM state
+            # Inspect persisted SCM state: zero reactions posted anywhere; T-002 gets text dismissal reply
             reloaded = FileBackedSCMAdapter(str(repo), {"state_file": str(state_file)})
             threads = {t.id: t for t in reloaded.list_review_threads("42")}
             self.assertTrue(threads["PRRT_1"].is_resolved)
-            self.assertEqual([r.content for r in threads["PRRT_1"].comments[0].reactions], ["+1"])
+            self.assertEqual(threads["PRRT_1"].comments[0].reactions, [])
+            self.assertEqual(len(threads["PRRT_1"].comments), 2)
             self.assertTrue(
                 any("已补充空值检查" in c.body for c in threads["PRRT_1"].comments[1:])
             )
             self.assertFalse(threads["PRRT_2"].is_resolved)
-            self.assertEqual([r.content for r in threads["PRRT_2"].comments[0].reactions], ["-1"])
+            self.assertEqual(threads["PRRT_2"].comments[0].reactions, [])
+            self.assertEqual(len(threads["PRRT_2"].comments), 2)
+            self.assertIn("命名符合模块约定", threads["PRRT_2"].comments[1].body)
 
     def test_resolve_comments_fails_closed_on_downvoted_item(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -5529,8 +4329,8 @@ class TestCLIEndToEnd(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            proc_rx = _run_cli(
-                "apply-reactions",
+            proc_dismiss = _run_cli(
+                "dismiss-comments",
                 "--comments",
                 str(comments_path),
                 "--decisions",
@@ -5538,9 +4338,11 @@ class TestCLIEndToEnd(unittest.TestCase):
                 "--repo-root",
                 str(repo),
             )
-            self.assertEqual(proc_rx.returncode, 0, proc_rx.stderr)
-            rx_out = json.loads(proc_rx.stdout)
-            self.assertEqual(rx_out["degraded_count"], 2)
+            self.assertEqual(proc_dismiss.returncode, 0, proc_dismiss.stderr)
+            dismiss_out = json.loads(proc_dismiss.stdout)
+            self.assertEqual(dismiss_out["dismissed_count"], 1)
+            self.assertEqual(dismiss_out["skipped_up_count"], 1)
+            self.assertEqual(dismiss_out["degraded_count"], 0)
 
             resolutions_path = comments_path.parent / "resolutions.json"
             resolutions_path.write_text(
@@ -5563,8 +4365,8 @@ class TestCLIEndToEnd(unittest.TestCase):
 
             reloaded = FileBackedSCMAdapter(str(repo), {"state_file": str(state_file)})
             threads = {t.id: t for t in reloaded.list_review_threads("42")}
-            self.assertGreaterEqual(len(threads["PRRT_1"].comments), 3)
-            self.assertGreaterEqual(len(threads["PRRT_2"].comments), 2)
+            self.assertEqual(len(threads["PRRT_1"].comments), 2)
+            self.assertEqual(len(threads["PRRT_2"].comments), 2)
 
     def test_pr_comment_resolver_no_inline_comments_folded_summary_and_shared_comment(self) -> None:
         from core.fingerprints import encode_finding_tag, encode_state_tag
@@ -5642,8 +4444,8 @@ class TestCLIEndToEnd(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            proc_rx = _run_cli(
-                "apply-reactions",
+            proc_dismiss = _run_cli(
+                "dismiss-comments",
                 "--comments",
                 str(comments_path),
                 "--decisions",
@@ -5651,14 +4453,17 @@ class TestCLIEndToEnd(unittest.TestCase):
                 "--repo-root",
                 str(repo),
             )
-            self.assertEqual(proc_rx.returncode, 0, proc_rx.stderr)
-            rx_out = json.loads(proc_rx.stdout)
-            # Shared container comment must degrade to labeled PR comments instead of colliding reactions.
-            self.assertEqual(rx_out["degraded_count"], 2)
+            self.assertEqual(proc_dismiss.returncode, 0, proc_dismiss.stderr)
+            dismiss_out = json.loads(proc_dismiss.stdout)
+            # Only the down item (T-002) posts a labeled PR comment; up item (T-001) is skipped.
+            self.assertEqual(dismiss_out["dismissed_count"], 1)
+            self.assertEqual(dismiss_out["skipped_up_count"], 1)
+            self.assertEqual(dismiss_out["degraded_count"], 1)
             reloaded = FileBackedSCMAdapter(str(repo), {"state_file": str(state_file)})
             pr_comments = reloaded.list_pr_comments("42")
             self.assertEqual(pr_comments[0].reactions, [])
-            self.assertEqual(len(pr_comments), 3)
+            self.assertEqual(len(pr_comments), 2)
+            self.assertIn("dismiss F-002: 忽略 F-002", pr_comments[1].body)
 
     def test_resolve_comments_double_run_refreshes_live_state_idempotently(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -5828,13 +4633,13 @@ class TestCLIEndToEnd(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            proc_rx = _run_cli(
-                "apply-reactions",
+            proc_dismiss = _run_cli(
+                "dismiss-comments",
                 "--comments", str(comments_path),
                 "--decisions", str(triage_path),
                 "--repo-root", str(repo),
             )
-            self.assertEqual(proc_rx.returncode, 0, proc_rx.stderr)
+            self.assertEqual(proc_dismiss.returncode, 0, proc_dismiss.stderr)
 
             resolutions_path = comments_path.parent / "resolutions.json"
             resolutions_path.write_text(
@@ -6405,9 +5210,7 @@ class TestCLIEndToEnd(unittest.TestCase):
                 "full_diff_path": str(diff_path),
                 "base_rules_md": "",
                 "base_positive_rules_md": "",
-                "base_suppressed_rules_md": "",
                 "constitution_sources": [],
-                "base_noise_memory": {"version": 1, "patterns": []},
                 "warnings": ["Existing preflight warning"],
             }
             preflight_path.write_text(json.dumps(preflight_payload, indent=2), encoding="utf-8")
@@ -6510,6 +5313,117 @@ class TestCLIEndToEnd(unittest.TestCase):
             self.assertIn("security", body)
             self.assertIn("F-001 → F-002", body)
             self.assertIn("疑似局部正则/启发式震荡，请人工裁定边界，停止微调白名单", body)
+
+    def test_dismiss_comments_fails_closed_before_any_remote_write_on_cross_finding_dismiss(
+        self,
+    ) -> None:
+        from core.fingerprints import encode_finding_tag
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = tmp_path / "repo"
+            state_file = tmp_path / "scm-state.json"
+            base_sha = _init_repo_with_config(repo, state_file)
+            head_sha = _git(repo, "rev-parse", "HEAD")
+
+            adapter = FileBackedSCMAdapter(str(repo), {"state_file": str(state_file)})
+            tag_f1 = encode_finding_tag(
+                "F-001", "111111111111", "P1", "logic", "in_diff", 1,
+                file_path="src/a.py", start_line=1, end_line=2,
+            )
+            tag_f2 = encode_finding_tag(
+                "F-002", "222222222222", "P2", "style", "in_diff", 1,
+                file_path="src/b.py", start_line=3, end_line=4,
+            )
+            tag_f3 = encode_finding_tag(
+                "F-003", "333333333333", "P2", "style", "in_diff", 1,
+                file_path="src/c.py", start_line=5, end_line=6,
+            )
+            pr = PRInfo(
+                id="43",
+                number=43,
+                title="Fail-closed cross-finding dismiss",
+                body="",
+                url="https://github.com/octo/repo/pull/43",
+                state="OPEN",
+                is_draft=False,
+                author_login="alice",
+                base_branch="main",
+                head_branch="feat/dismiss-guard",
+                base_sha=base_sha,
+                head_sha=head_sha,
+            )
+            adapter.seed_pr(
+                pr,
+                comments=[],
+                threads=[
+                    ReviewThread(
+                        id="PRRT_1",
+                        path="src/a.py",
+                        line=2,
+                        start_line=1,
+                        is_resolved=False,
+                        comments=[PRComment(id="PRRC_1", author_login="csr-bot", body=f"P1\n{tag_f1}")],
+                    ),
+                    ReviewThread(
+                        id="PRRT_2",
+                        path="src/b.py",
+                        line=4,
+                        start_line=3,
+                        is_resolved=False,
+                        comments=[PRComment(id="PRRC_2", author_login="csr-bot", body=f"P2\n{tag_f2}")],
+                    ),
+                    ReviewThread(
+                        id="PRRT_3",
+                        path="src/c.py",
+                        line=6,
+                        start_line=5,
+                        is_resolved=False,
+                        comments=[PRComment(id="PRRC_3", author_login="csr-bot", body=f"P2\n{tag_f3}")],
+                    ),
+                ],
+            )
+
+            proc_fetch = _run_cli("fetch-comments", "--pr", "43", "--repo-root", str(repo))
+            self.assertEqual(proc_fetch.returncode, 0, proc_fetch.stderr)
+            comments_path = Path(json.loads(proc_fetch.stdout)["out_path"])
+
+            # T-002 is valid down, T-003 embeds a foreign dismiss command targeting up item F-001.
+            triage_path = comments_path.parent / "triage.json"
+            triage_path.write_text(
+                json.dumps(
+                    {
+                        "decisions": [
+                            {"item_id": "T-001", "vote": "up", "reason": "真实缺陷"},
+                            {"item_id": "T-002", "vote": "down", "reason": "风格偏好不改"},
+                            {
+                                "item_id": "T-003",
+                                "vote": "down",
+                                "reason": "合并回复",
+                                "reply_body": "dismiss F-003: 不采纳\ndismiss F-001: 误消采纳项",
+                            },
+                        ]
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+
+            proc_dismiss = _run_cli(
+                "dismiss-comments",
+                "--comments",
+                str(comments_path),
+                "--decisions",
+                str(triage_path),
+                "--repo-root",
+                str(repo),
+            )
+            self.assertNotEqual(proc_dismiss.returncode, 0)
+
+            # Fail-closed invariant: zero remote replies posted even for the earlier valid T-002.
+            for thread in adapter.list_review_threads("43"):
+                self.assertEqual(len(thread.comments), 1, f"Unexpected reply on {thread.id}")
+            self.assertEqual(adapter.list_pr_comments("43"), [])
 
 
 if __name__ == "__main__":

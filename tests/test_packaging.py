@@ -15,7 +15,7 @@ from typing import Any
 from unittest import mock
 
 import core
-from core.cli import _normalize_argv, build_parser, main
+from core.cli import build_parser, main
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -286,23 +286,6 @@ class TestPackagingMetadataAndEntrypoint(unittest.TestCase):
             self.assertTrue(out_path.is_file())
             payload = json.loads(out_path.read_text(encoding="utf-8"))
             self.assertEqual(payload.get("raw_count"), 0)
-
-        with mock.patch.object(
-            sys,
-            "argv",
-            [
-                "code-swarm-review",
-                "sync-fetch",
-                "--target-branch",
-                "main",
-                "--tz-offset",
-                "-08:00",
-            ],
-        ):
-            self.assertEqual(
-                _normalize_argv(None),
-                ["sync-fetch", "--target-branch", "main", "--tz-offset=-08:00"],
-            )
 
 
 if __name__ == "__main__":
