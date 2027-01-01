@@ -48,7 +48,7 @@ def __init__(self, repo_root: str, options: dict[str, Any] | None = None) -> Non
 | `supports_comment_edit` | 通过 `existing_comment_id` 原地更新顶层总结与 Outside-Diff 评论 | `post_pr_comment` 每轮发布新的顶层评论；状态同步自动读取最新的 `<!-- csr:state ... -->` 评论 |
 | `supports_approve` | 当评分达到 `5/5` 且满足全部策略护栏时调用 `approve_pr`（若适配器覆盖了 `get_viewer_login` 且认证用户为 PR 作者本人，将优雅跳过并记录 `skipped_self_pr`） | 干净跳过 `approve_pr`，但仍正常发布 `5/5` 可合并结论 |
 
-> **可选与写回方法向后兼容**：`get_viewer_login()`（默认返回 `None`）以及写回方法 `reply_review_thread`、`resolve_review_thread`（默认抛出 `SCMError`）均在 `SCMAdapter` 基类中提供了非抽象默认实现，现有仅实现原 9 个抽象方法的零 Fork 内网插件无需立即改动即可继续运行；如需支持自审预检、`auto_resolve_addressed` 或 `pr-comment-resolver` 线程回复与 resolve，按能力开关覆写对应方法即可。
+> **可选与写回方法向后兼容**：`get_viewer_login()`（默认返回 `None`）以及写回方法 `reply_review_thread`、`resolve_review_thread`（默认抛出 `SCMError`）均在 `SCMAdapter` 基类中提供了非抽象默认实现，现有已实现全部 10 个抽象方法（含 `list_merged_prs`，仍为必需抽象方法）的零 Fork 内网插件无需立即改动即可继续运行；如需支持自审预检、`auto_resolve_addressed` 或 `pr-comment-resolver` 线程回复与 resolve，按能力开关覆写对应方法即可。
 
 复用 [`SCMAdapterContractMixin`](../tests/test_scm_contract.py) 验证 PR 元数据归一化、head 拉取与区间 diff、评论指纹往返解析、已合并 PR 日期窗口过滤、写回回复/线程 resolve 以及平台能力降级：
 

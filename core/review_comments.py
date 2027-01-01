@@ -43,20 +43,42 @@ def format_comment_label_ref(entry: dict[str, Any]) -> str:
 def format_dismiss_reply_body(
     explicit_reply: str | None, reason: str, csr_finding: Any
 ) -> str:
-    """Format explicit text dismissal reply, emitting ``dismiss <ID>: <reason>`` for CSR items."""
+    """Format explicit text dismissal reply, emitting ``dismiss <ID>: <reason>`` for CSR items.
+
+    Rejects replies whose parsed ``dismiss <ID>: <reason>`` commands target any finding ID
+    other than this item's own CSR finding ID, and forbids dismiss commands on non-CSR items.
+    """
     detail = (explicit_reply or reason or "").strip()
+    fid = ""
     if isinstance(csr_finding, dict):
         fid = str(csr_finding.get("finding_id") or "").strip()
-        if fid:
-            if detail and any(
-                cmd_fid.upper() == fid.upper() for cmd_fid, _ in parse_dismiss_commands(detail)
-            ):
-                return detail
+
+    if fid:
+        if detail and any(
+            cmd_fid.upper() == fid.upper() for cmd_fid, _ in parse_dismiss_commands(detail)
+        ):
+            body = detail
+        else:
             single_line = " ".join(detail.splitlines()).strip()
-            if single_line:
-                return f"dismiss {fid}: {single_line}"
-            return f"dismiss {fid}: 作者标记不采纳"
-    return detail or "作者标记不采纳"
+            body = f"dismiss {fid}: {single_line}" if single_line else f"dismiss {fid}: 作者标记不采纳"
+        foreign_ids = sorted(
+            {cmd_fid for cmd_fid, _ in parse_dismiss_commands(body) if cmd_fid.upper() != fid.upper()}
+        )
+        if foreign_ids:
+            raise ValueError(
+                f"Dismiss reply for {fid} must not include dismiss commands for other findings: "
+                f"{', '.join(foreign_ids)}"
+            )
+        return body
+
+    body = detail or "作者标记不采纳"
+    embedded_ids = sorted({cmd_fid for cmd_fid, _ in parse_dismiss_commands(body)})
+    if embedded_ids:
+        raise ValueError(
+            "Dismiss reply for non-CSR review item must not include CSR dismiss commands: "
+            f"{', '.join(embedded_ids)}"
+        )
+    return body
 
 
 def _count_reactions(comment: PRComment) -> tuple[int, int, list[dict[str, Any]]]:

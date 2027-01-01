@@ -159,6 +159,20 @@ def _cmd_dismiss_comments(args: argparse.Namespace) -> int:
     )
     decisions = validate_triage_decisions(items, raw_decisions)
 
+    # Pre-format and validate all down-item bodies fail-closed before any remote write.
+    planned_dismissals: list[tuple[dict[str, Any], str, str]] = []
+    skipped_up_count = 0
+    for dec in decisions:
+        if str(dec["vote"]) != "down":
+            skipped_up_count += 1
+            continue
+        reason = str(dec.get("reason") or "")
+        explicit_reply = dec.get("reply_body")
+        csr_finding = dec.get("csr_finding")
+        label_ref = format_comment_label_ref(dec)
+        body = format_dismiss_reply_body(explicit_reply, reason, csr_finding)
+        planned_dismissals.append((dec, label_ref, body))
+
     effective_provider = args.provider if args.provider is not None else manifest_provider
     adapter = _load_validated_adapter(
         repo_root,
@@ -173,23 +187,12 @@ def _cmd_dismiss_comments(args: argparse.Namespace) -> int:
         else (comments_path.resolve().parent / "dismiss-result.json")
     )
     results: list[dict[str, Any]] = []
-    skipped_up_count = 0
     degraded_count = 0
 
-    for dec in decisions:
-        vote = str(dec["vote"])
-        if vote != "down":
-            skipped_up_count += 1
-            continue
-
+    for dec, label_ref, body in planned_dismissals:
         thread_id = dec.get("thread_id")
         comment_id = dec.get("comment_id")
         shared_comment = bool(dec.get("shared_comment", False))
-        reason = str(dec.get("reason") or "")
-        explicit_reply = dec.get("reply_body")
-        csr_finding = dec.get("csr_finding")
-        label_ref = format_comment_label_ref(dec)
-        body = format_dismiss_reply_body(explicit_reply, reason, csr_finding)
         degraded = False
 
         if (

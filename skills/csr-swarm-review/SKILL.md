@@ -126,6 +126,7 @@ code-swarm-review prepare-pass2 \
 3. 向 Pass 2 提供：
    - `<run_dir>/pass2/clustered_pass1.json`（主输入 Dossier：已内嵌每簇 `canonical` 预打包 `code_snippet`、成员摘要 `member_notes`，以及精简 `review_context` 含 `mode`、`round`、`strictness`、`review_intent_md`、`open_prior_findings` 及其源码窗口、`prior_addressed_buckets`、`checkout`；避免再吞入冗余的整份 `preflight.json` 与全部 `pass1/*.json`）
    - `preflight.review_intent_md`（非空时透传，与 `clustered_pass1.json` 中的 `review_context.review_intent_md` 保持一致）
+   - `preflight.base_rules_md`（非空时透传，供核对基线分支 `.csr/rules.md` 人工规则中的非 `P0` 豁免）
    - `checkout.checkout_path` 与 `checkout.graph_project_name`（仅在预打包窗口不足以证伪、需跨文件追踪调用链/上游守卫时按需调用 `codebase-memory-mcp` 或读盘）
    - 目标输出文件路径：`<run_dir>/pass2/verdicts.json`
 4. Pass 2 **只能**针对 `<run_dir>/pass1/*.json` 中存在的 `temp_id`（通常为 `clustered_pass1.json` 中的代表项 `canonical_temp_id`）输出 `CONFIRMED` / `REJECTED` 裁决，并对 `review_context.open_prior_findings` 中的未关闭项输出 `prior_updates`（`"addressed"` 或 `"still_open"`）。同模式兄弟点位拒为 `duplicate` 时填写 `merged_into`，并对高危及带代码建议的 `CONFIRMED` 项执行修复建议前向核验（可选填写 `refined_suggested_fix` / `drop_suggested_fix_code`）。Pass 2 **严禁**新增任何发现。

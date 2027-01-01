@@ -362,6 +362,29 @@ class TestReviewCommentsEngine(unittest.TestCase):
             "作者标记不采纳",
         )
 
+    def test_format_dismiss_reply_body_rejects_foreign_or_non_csr_dismiss_commands(self) -> None:
+        csr_p1 = {"finding_id": "F-002", "severity": "P1"}
+
+        # Case-insensitive self-ID dismiss command is allowed.
+        self.assertEqual(
+            format_dismiss_reply_body("dismiss f-002: 上游已有守卫", "ignored", csr_p1),
+            "dismiss f-002: 上游已有守卫",
+        )
+
+        # CSR reply containing another finding ID must be rejected.
+        with self.assertRaises(ValueError):
+            format_dismiss_reply_body(
+                "dismiss F-002: 理由\ndismiss F-001: 顺带消掉",
+                "ignored",
+                csr_p1,
+            )
+
+        # Non-CSR item carrying any dismiss command must be rejected.
+        with self.assertRaises(ValueError):
+            format_dismiss_reply_body("dismiss F-001: 非 CSR 评论夹带驳回", "ignored", None)
+        with self.assertRaises(ValueError):
+            format_dismiss_reply_body(None, "dismiss F-001: 通过 reason 夹带驳回", None)
+
 
 if __name__ == "__main__":
     unittest.main()

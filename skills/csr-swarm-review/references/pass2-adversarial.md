@@ -21,6 +21,7 @@
     - `open_prior_findings`：待复核的历史未关闭发现列表（已过滤为 `status in {"open", "still_open", "author_disputed_p0"}`，每条及每处 `related_locations` 均附带预打包 `code_snippet`；同时用于识别上一轮未结项、本轮才确认修复的区域）
     - `prior_addressed_buckets`：按规范化 `(file, category)` 精简汇总的历史 `addressed` 原阻塞项（含 `addressed_count` 与每项 `id`、`round_introduced`），供识别多轮反复修改的局部热点区域
     - `checkout`（`checkout_path`、`graph_project_name`）
+- `preflight.base_rules_md`（由协调者在非空时透传的基线分支 `.csr/rules.md` 人工规则原文，仅用于核对非 `P0` 候选是否命中明确豁免并据此判定 `noise_suppressed`）
 - `out_path`：目标 JSON 路径（例如 `<run_dir>/pass2/verdicts.json`）
 
 ## 验证流程

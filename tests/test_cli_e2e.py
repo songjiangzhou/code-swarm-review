@@ -5314,6 +5314,117 @@ class TestCLIEndToEnd(unittest.TestCase):
             self.assertIn("F-001 → F-002", body)
             self.assertIn("疑似局部正则/启发式震荡，请人工裁定边界，停止微调白名单", body)
 
+    def test_dismiss_comments_fails_closed_before_any_remote_write_on_cross_finding_dismiss(
+        self,
+    ) -> None:
+        from core.fingerprints import encode_finding_tag
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = tmp_path / "repo"
+            state_file = tmp_path / "scm-state.json"
+            base_sha = _init_repo_with_config(repo, state_file)
+            head_sha = _git(repo, "rev-parse", "HEAD")
+
+            adapter = FileBackedSCMAdapter(str(repo), {"state_file": str(state_file)})
+            tag_f1 = encode_finding_tag(
+                "F-001", "111111111111", "P1", "logic", "in_diff", 1,
+                file_path="src/a.py", start_line=1, end_line=2,
+            )
+            tag_f2 = encode_finding_tag(
+                "F-002", "222222222222", "P2", "style", "in_diff", 1,
+                file_path="src/b.py", start_line=3, end_line=4,
+            )
+            tag_f3 = encode_finding_tag(
+                "F-003", "333333333333", "P2", "style", "in_diff", 1,
+                file_path="src/c.py", start_line=5, end_line=6,
+            )
+            pr = PRInfo(
+                id="43",
+                number=43,
+                title="Fail-closed cross-finding dismiss",
+                body="",
+                url="https://github.com/octo/repo/pull/43",
+                state="OPEN",
+                is_draft=False,
+                author_login="alice",
+                base_branch="main",
+                head_branch="feat/dismiss-guard",
+                base_sha=base_sha,
+                head_sha=head_sha,
+            )
+            adapter.seed_pr(
+                pr,
+                comments=[],
+                threads=[
+                    ReviewThread(
+                        id="PRRT_1",
+                        path="src/a.py",
+                        line=2,
+                        start_line=1,
+                        is_resolved=False,
+                        comments=[PRComment(id="PRRC_1", author_login="csr-bot", body=f"P1\n{tag_f1}")],
+                    ),
+                    ReviewThread(
+                        id="PRRT_2",
+                        path="src/b.py",
+                        line=4,
+                        start_line=3,
+                        is_resolved=False,
+                        comments=[PRComment(id="PRRC_2", author_login="csr-bot", body=f"P2\n{tag_f2}")],
+                    ),
+                    ReviewThread(
+                        id="PRRT_3",
+                        path="src/c.py",
+                        line=6,
+                        start_line=5,
+                        is_resolved=False,
+                        comments=[PRComment(id="PRRC_3", author_login="csr-bot", body=f"P2\n{tag_f3}")],
+                    ),
+                ],
+            )
+
+            proc_fetch = _run_cli("fetch-comments", "--pr", "43", "--repo-root", str(repo))
+            self.assertEqual(proc_fetch.returncode, 0, proc_fetch.stderr)
+            comments_path = Path(json.loads(proc_fetch.stdout)["out_path"])
+
+            # T-002 is valid down, T-003 embeds a foreign dismiss command targeting up item F-001.
+            triage_path = comments_path.parent / "triage.json"
+            triage_path.write_text(
+                json.dumps(
+                    {
+                        "decisions": [
+                            {"item_id": "T-001", "vote": "up", "reason": "真实缺陷"},
+                            {"item_id": "T-002", "vote": "down", "reason": "风格偏好不改"},
+                            {
+                                "item_id": "T-003",
+                                "vote": "down",
+                                "reason": "合并回复",
+                                "reply_body": "dismiss F-003: 不采纳\ndismiss F-001: 误消采纳项",
+                            },
+                        ]
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+
+            proc_dismiss = _run_cli(
+                "dismiss-comments",
+                "--comments",
+                str(comments_path),
+                "--decisions",
+                str(triage_path),
+                "--repo-root",
+                str(repo),
+            )
+            self.assertNotEqual(proc_dismiss.returncode, 0)
+
+            # Fail-closed invariant: zero remote replies posted even for the earlier valid T-002.
+            for thread in adapter.list_review_threads("43"):
+                self.assertEqual(len(thread.comments), 1, f"Unexpected reply on {thread.id}")
+            self.assertEqual(adapter.list_pr_comments("43"), [])
+
 
 if __name__ == "__main__":
     unittest.main()
